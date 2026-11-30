@@ -1,0 +1,4727 @@
+﻿"use client";
+
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import katex from "katex";
+import "katex/dist/katex.min.css";
+import TeachersNotebook from "./notebook/TeachersNotebook";
+import { sanitizeLatexForSaMath } from "./notebook/LessonMarkdownRenderer";
+import { EalPrompt } from "./notebook/EalToken";
+import type { WorkspaceTheme } from "./notebook/theme";
+import { getApiBaseUrl } from "../lib/api";
+import {
+  STAGE_LABELS,
+  type EalTokenDef,
+  type NotebookPhase,
+  type NotebookStep,
+  toNotebookExample,
+} from "./notebook/types";
+
+// ---------------------------------------------------------------------------
+// TypeScript Contracts (Mirroring FastAPI Pydantic Schemas)
+// ---------------------------------------------------------------------------
+
+export interface WorkedExampleStep {
+  step_latex: string;
+  explanation_short: string;
+}
+
+export interface InteractiveWorkedExample {
+  rule_summary_sa_latex: string;
+  example_prompt_sa_latex: string;
+  modelled_steps: WorkedExampleStep[];
+  faded_step_prompt_latex: string;
+  faded_step_canonical_answer: string;
+  /** Optional rich notebook metadata (falls back to modelled_steps). */
+  notebook_title?: string | null;
+  notebook_steps?: NotebookStep[] | null;
+}
+
+export interface MultipleChoiceOption {
+  option_id: string;
+  label_sa_latex: string;
+}
+
+export interface EuclideanProofLinePrompt {
+  line_number: number;
+  statement_template_latex: string;
+  allowed_reason_bank: string[];
+}
+
+export interface CartesianGraphPayload {
+  visual_type: "CARTESIAN_GRAPH";
+  x_domain: [number, number];
+  y_range: [number, number];
+  functions_latex: string[];
+  labelled_points_sa: string[];
+}
+
+export interface EuclideanSVGPayload {
+  visual_type: "EUCLIDEAN_SVG";
+  diagram_type: string;
+  vertices: Record<string, [number, number]>;
+  segments: [string, string][];
+  angle_labels_sa: Record<string, string>;
+  given_facts_sa: string[];
+}
+
+export interface StatisticsChartPayload {
+  visual_type: "STATISTICS_CHART";
+  chart_kind: "BAR" | "HISTOGRAM" | "PIE" | "SCATTER" | "BOX_AND_WHISKER";
+  categories: string[];
+  values_sa: string[];
+}
+
+export type VisualPayload =
+  | CartesianGraphPayload
+  | EuclideanSVGPayload
+  | StatisticsChartPayload;
+
+export type UiInputType =
+  | "math_input"
+  | "multi_select_chips"
+  | "two_box_bounds"
+  | "single_select_mcq"
+  | "multi_part_inputs"
+  | "multi_line_steps";
+
+export interface GeneratedProblemBundle {
+  problem_instance_id?: string | null;
+  node_id: string;
+  macro_strand?: string | null;
+  cognitive_level: number;
+  fsm_state?: string;
+  prompt_sa_latex: string;
+  required_ast_form?: string;
+  expected_arity?: number;
+  expect_integer?: boolean;
+  visual_payload?: VisualPayload | null;
+  proof_line_prompt?: EuclideanProofLinePrompt | null;
+  mc_options?: MultipleChoiceOption[] | null;
+  worked_example?: InteractiveWorkedExample | null;
+  /** Same concept & KP, different numbers (backend seed + 500). */
+  twin_example?: InteractiveWorkedExample | null;
+  eal_tokens?: EalTokenDef[] | null;
+  /** Wave 1+ compiled blueprint metadata (additive, optional). */
+  lesson_markdown?: string | null;
+  ui_input_type?: UiInputType | string | null;
+  grading_mode?: string | null;
+  working_mode?: string | null;
+  calculator_policy?: "allowed" | "forbidden" | string | null;
+  mastery_streak_required?: number | null;
+  streak_reset_policy?: "hard_reset" | "soft_decrement" | string | null;
+  task_id?: string | null;
+  part_grading_modes?: string[] | null;
+  variable_ledger?: string[] | null;
+  solution_steps_sa_latex?: string[] | null;
+}
+
+export type EvaluationStatus = "CORRECT" | "INCORRECT" | "FORMAT_INTERCEPT";
+
+export type FSMState =
+  | "S0_ACTIVE"
+  | "S1_SOCRATIC_RETRY"
+  | "S2_SOCRATIC_GUIDED"
+  | "S3_TRANSFER_PROBLEM"
+  | "S4_DOWNGRADE_L1"
+  | "S5_PREREQ_REGRESS"
+  | "COMPLETED";
+
+export interface PracticeSubmitResponse {
+  event_id: string;
+  evaluation_status: EvaluationStatus;
+  fsm_state: FSMState;
+  feedback_sa_latex: string;
+  socratic_prompt?: string | null;
+  next_problem?: GeneratedProblemBundle | null;
+  xp_delta: number;
+  total_xp: number;
+  counted_for_mastery?: boolean;
+  sub_step_verified?: boolean;
+  node_mastered?: boolean;
+  trap_diagnostic_triggered?: boolean;
+  solution_steps_sa_latex?: string[] | null;
+}
+
+export type LessonStage =
+  | "STAGE_1_RULE_AND_MODEL"
+  | "STAGE_2_FADED_STEP"
+  | "STAGE_3_PRACTICE";
+
+type StageMode = "lesson" | "practice";
+
+// ---------------------------------------------------------------------------
+// Formatting Helpers (Title Case Only — Never Forced All-Caps)
+// ---------------------------------------------------------------------------
+
+function formatMacroStrand(raw?: string | null): string {
+  if (!raw) return "";
+  return raw
+    .toLowerCase()
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function formatFsmState(fsm: FSMState | string): string {
+  const map: Record<string, string> = {
+    S0_ACTIVE: "Active Practice",
+    S1_SOCRATIC_RETRY: "Guided Retry — Step 1",
+    S2_SOCRATIC_GUIDED: "Guided Breakdown — Step 2",
+    S3_TRANSFER_PROBLEM: "Transfer Verification",
+    S4_DOWNGRADE_L1: "Foundational Builder",
+    S5_PREREQ_REGRESS: "Step-by-Step Foundation Builder",
+    COMPLETED: "Completed",
+  };
+  return map[fsm] || "Guided Practice";
+}
+
+function wrapDollar(tex: string): string {
+  if (!tex) return "";
+  return tex.includes("$") ? tex : `$${tex}$`;
+}
+
+const KP_TITLES: Record<number, string> = {
+  1: "Foundational",
+  2: "Algebraic",
+  3: "Signed Scope",
+  4: "Synthesis",
+};
+
+// ---------------------------------------------------------------------------
+// Student Keyboard Input -> Textbook KaTeX Live Preview Converter
+// ---------------------------------------------------------------------------
+
+function hasMatchingOuterParens(str: string): boolean {
+  if (!str.startsWith("(") || !str.endsWith(")")) return false;
+  let depth = 0;
+  for (let i = 0; i < str.length; i++) {
+    if (str[i] === "(") depth++;
+    else if (str[i] === ")") depth--;
+    if (depth === 0 && i < str.length - 1) {
+      return false;
+    }
+  }
+  return depth === 0;
+}
+
+function hasTopLevelAddSubBeforeSlash(str: string, slashIdx: number): boolean {
+  let depth = 0;
+  for (let i = 0; i < slashIdx; i++) {
+    const ch = str[i];
+    if (ch === "(" || ch === "{") depth++;
+    else if (ch === ")" || ch === "}") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && (ch === "+" || (ch === "-" && i > 0))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatSaDecimalInput(raw: string): string {
+  return raw
+    .replace(/\*\*/g, "^")
+    .replace(/(\d)\.(?=\d)/g, "$1,");
+}
+
+function convertExpressionToLatex(seg: string): string {
+  let s = seg.trim();
+  if (!s) return "";
+
+  s = s.replace(/\*\*/g, "^");
+  // Normalize numeric decimals (e.g. 6.9 -> 6,9) so Live Math Preview always renders SA decimal commas.
+  s = s.replace(/(\d)\.(?=\d)/g, "$1,");
+  s = s.replace(/(\d)\s+(?=\d{3}(?:\b|\D))/g, "$1\\,");
+
+  // Support scientific notation shorthand: 4,5 * 10^5, 4,5 x 10^5, 4,5 × 10^-3
+  s = s.replace(/(?:\*|×)\s*10\s*\^/g, " \\times 10^");
+  s = s.replace(/(\d)\s*[xX]\s*(?=10\s*\^)/g, "$1 \\times ");
+  s = s.replace(/(\d)\s*\*\s*(\d)/g, "$1 \\times $2");
+  s = s.replace(/×/g, " \\times ");
+  s = s.replace(/÷/g, " \\div ");
+
+  // Support nth roots like sqrt[3](x^6) and square roots sqrt(...)
+  let guard = 0;
+  while (/sqrt\s*\[(\d+)\]\s*\(([^()]*)\)/i.test(s) && guard < 10) {
+    s = s.replace(/sqrt\s*\[(\d+)\]\s*\(([^()]*)\)/gi, "\\sqrt[$1]{$2}");
+    guard++;
+  }
+  guard = 0;
+  while (/sqrt\s*\(([^()]*)\)/i.test(s) && guard < 10) {
+    s = s.replace(/sqrt\s*\(([^()]*)\)/gi, "\\sqrt{$1}");
+    guard++;
+  }
+  s = s.replace(/sqrt\s*(-?\d+(?:,\d+)?|[a-zA-Z])/gi, "\\sqrt{$1}");
+
+  s = s.replace(/\^\s*\(([^()]+)\)/g, "^{$1}");
+  s = s.replace(/\^\s*(-?\d+(?:,\d+)?|[a-zA-Z])/g, "^{$1}");
+  s = s.replace(/\^\s*$/g, "^{\\square}");
+
+  const slashIdx = s.indexOf("/");
+  if (
+    slashIdx > 0 &&
+    s.indexOf("/", slashIdx + 1) === -1 &&
+    !hasTopLevelAddSubBeforeSlash(s, slashIdx)
+  ) {
+    let num = s.slice(0, slashIdx).trim();
+    let den = s.slice(slashIdx + 1).trim();
+    if (hasMatchingOuterParens(num)) {
+      num = num.slice(1, -1).trim();
+    }
+    if (hasMatchingOuterParens(den)) {
+      den = den.slice(1, -1).trim();
+    }
+    if (num) {
+      s = `\\dfrac{${num}}{${den || "\\square"}}`;
+    }
+  }
+
+  s = s.replace(/\*/g, " \\cdot ");
+  s = s.replace(/\bpi\b/g, "\\pi");
+  s = s.replace(/(\d),(?=\d)/g, "$1{,}");
+
+  return s;
+}
+
+function convertSingleSegmentToLatex(seg: string): string {
+  const s = seg.trim();
+  if (!s) return "";
+  // Split equations on '=' so fractions on either side (e.g. 3^x = 1/3^2 or x = 3/2)
+  // render cleanly as separate sides rather than wrapping '=' inside a fraction.
+  if (s.includes("=")) {
+    return s
+      .split("=")
+      .map((side) => convertExpressionToLatex(side))
+      .join(" = ");
+  }
+  return convertExpressionToLatex(s);
+}
+
+export function rawInputToPreviewLatex(raw: string): string {
+  const trimmed = raw.trim().replace(/^\$+|\$+$/g, "");
+  if (!trimmed) return "";
+
+  if (trimmed.includes("\n")) {
+    return trimmed
+      .split(/\r?\n/)
+      .map((line) => convertSingleSegmentToLatex(line))
+      .filter(Boolean)
+      .join(" \\\\ ");
+  }
+
+  const parts = trimmed.split(";");
+  return parts
+    .map((p) => convertSingleSegmentToLatex(p))
+    .filter(Boolean)
+    .join(" \\; ; \\; ");
+}
+
+function buildDynamicFadedPromptLatex(
+  templateLatex: string,
+  studentInput: string,
+  fadedStatus: "IDLE" | "CORRECT" | "INCORRECT",
+  canonicalAnswer: string
+): string {
+  const effectiveRaw =
+    fadedStatus === "CORRECT" ? studentInput || canonicalAnswer : studentInput;
+  const previewTex = rawInputToPreviewLatex(effectiveRaw);
+
+  if (!previewTex) {
+    return templateLatex;
+  }
+
+  if (fadedStatus === "CORRECT") {
+    return templateLatex.replace(
+      /\\square/g,
+      `\\textcolor{#047857}{\\mathbf{${previewTex}}}`
+    );
+  }
+
+  return templateLatex.replace(
+    /\\square/g,
+    `\\textcolor{#4f46e5}{\\mathbf{${previewTex}}}`
+  );
+}
+
+// ---------------------------------------------------------------------------
+// South African Inline $...$ KaTeX + Bold Text Renderer (HTML-only)
+// ---------------------------------------------------------------------------
+
+function renderPlainTextWithBold(text: string): React.ReactNode {
+  if (!text.includes("**")) return text;
+  const boldParts = text.split(/(\*\*[^*]+\*\*)/g);
+  return boldParts.map((chunk, i) => {
+    if (chunk.startsWith("**") && chunk.endsWith("**") && chunk.length > 4) {
+      return (
+        <strong key={i} className="font-semibold text-slate-900">
+          {chunk.slice(2, -2)}
+        </strong>
+      );
+    }
+    return <span key={i}>{chunk}</span>;
+  });
+}
+
+interface SaLatexMathProps {
+  content: string;
+  className?: string;
+  displayMode?: boolean;
+}
+
+export const SaLatexMath: React.FC<SaLatexMathProps> = ({
+  content,
+  className = "",
+  displayMode = false,
+}) => {
+  const renderedSegments = useMemo(() => {
+    if (!content) return [];
+
+    const pattern = /(\$\$[\s\S]+?\$\$|\$[^$]+?\$)/g;
+    const parts = content.split(pattern);
+
+    return parts.map((part, idx) => {
+      const isDisplay = part.startsWith("$$") && part.endsWith("$$");
+      const isInline = !isDisplay && part.startsWith("$") && part.endsWith("$");
+
+      if (isDisplay || isInline) {
+        const rawTex = (
+          isDisplay ? part.slice(2, -2) : part.slice(1, -1)
+        ).replace(/(\d),(\d)/g, "$1{,}$2");
+        try {
+          const html = katex.renderToString(rawTex, {
+            displayMode: isDisplay || displayMode,
+            output: "html",
+            throwOnError: false,
+            strict: "ignore",
+            trust: true,
+          });
+          return {
+            key: idx,
+            isMath: true,
+            html,
+          };
+        } catch {
+          return {
+            key: idx,
+            isMath: false,
+            text: part,
+          };
+        }
+      }
+
+      return {
+        key: idx,
+        isMath: false,
+        text: part,
+      };
+    });
+  }, [content, displayMode]);
+
+  return (
+    <span className={`leading-relaxed ${className}`}>
+      <style>{`
+        .katex .frac-line {
+          border-bottom-style: solid !important;
+          border-bottom-width: 0.06em !important;
+          border-bottom-color: currentColor !important;
+          min-height: 1px !important;
+        }
+        .katex .sqrt > .vlist-t .vlist-r .vlist > span > .sqrt-line {
+          border-bottom-style: solid !important;
+          border-bottom-width: 0.06em !important;
+          border-bottom-color: currentColor !important;
+          min-height: 1px !important;
+        }
+      `}</style>
+      {renderedSegments.map((seg) =>
+        seg.isMath ? (
+          <span
+            key={seg.key}
+            suppressHydrationWarning
+            className="inline align-baseline"
+            dangerouslySetInnerHTML={{ __html: seg.html! }}
+          />
+        ) : (
+          <span key={seg.key}>
+            {renderPlainTextWithBold(seg.text || "")}
+          </span>
+        )
+      )}
+    </span>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// Quick-Insert Math Toolbar + Live Typeset Preview Bar
+// ---------------------------------------------------------------------------
+
+interface MathToolbarProps {
+  disabled?: boolean;
+  dark?: boolean;
+  showEquationTools?: boolean;
+  onInsertSnippet: (snippet: string, cursorOffset?: number) => void;
+}
+
+const MathInputToolbar: React.FC<MathToolbarProps> = ({
+  disabled = false,
+  dark = false,
+  showEquationTools = false,
+  onInsertSnippet,
+}) => {
+  const buttons: {
+    labelLatex: string;
+    title: string;
+    snippet: string;
+    offset?: number;
+  }[] = [
+    {
+      labelLatex: "$x^{\\square}$",
+      title: "Insert Exponent (^)",
+      snippet: "^",
+      offset: 1,
+    },
+    {
+      labelLatex: "$\\dfrac{a}{b}$",
+      title: "Insert Fraction (/)",
+      snippet: "/",
+      offset: 1,
+    },
+    {
+      labelLatex: "$(\\ \\ )$",
+      title: "Insert Brackets ( )",
+      snippet: "()",
+      offset: 1,
+    },
+    {
+      labelLatex: "$\\sqrt{\\square}$",
+      title: "Insert Square Root",
+      snippet: "sqrt()",
+      offset: 5,
+    },
+    {
+      labelLatex: "$\\times$",
+      title: "Insert Multiplication (*)",
+      snippet: "*",
+      offset: 1,
+    },
+    ...(showEquationTools
+      ? [
+          {
+            labelLatex: "$=$",
+            title: "Insert Equals Sign (=)",
+            snippet: " = ",
+            offset: 3,
+          },
+          {
+            labelLatex: "$x =$",
+            title: "Insert Final Line Prefix (x = )",
+            snippet: "x = ",
+            offset: 4,
+          },
+        ]
+      : [
+          {
+            labelLatex: "$;$",
+            title: "Separate Multiple Values (;)",
+            snippet: "; ",
+            offset: 2,
+          },
+        ]),
+  ];
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <span className="text-[11px] font-medium text-slate-400 mr-1">
+        Math Tools:
+      </span>
+      {buttons.map((btn, idx) => (
+        <button
+          key={idx}
+          type="button"
+          disabled={disabled}
+          title={btn.title}
+          onClick={() => onInsertSnippet(btn.snippet, btn.offset)}
+          className={`inline-flex h-7 min-w-[2.1rem] items-center justify-center rounded-lg border px-2 text-xs font-medium shadow-2xs transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
+            dark
+              ? "border-slate-700 bg-slate-800 text-slate-100 hover:border-indigo-400 hover:bg-indigo-950/60 hover:text-indigo-200"
+              : "border-slate-200 bg-slate-50/80 text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/60 hover:text-indigo-900"
+          }`}
+        >
+          <SaLatexMath content={btn.labelLatex} />
+        </button>
+      ))}
+    </div>
+  );
+};
+
+interface LiveMathPreviewBadgeProps {
+  rawInput: string;
+  dark?: boolean;
+}
+
+const LiveMathPreviewBadge: React.FC<LiveMathPreviewBadgeProps> = ({
+  rawInput,
+  dark = false,
+}) => {
+  const previewLatex = useMemo(
+    () => rawInputToPreviewLatex(rawInput),
+    [rawInput]
+  );
+
+  const rendered = useMemo(() => {
+    if (!previewLatex) return null;
+    const tex = previewLatex.replace(/(\d)[.,](?=\d)/g, "$1{,}");
+    try {
+      const html = katex.renderToString(tex, {
+        displayMode: false,
+        output: "html",
+        throwOnError: true,
+        strict: "ignore",
+        trust: true,
+      });
+      return { ok: true as const, html };
+    } catch {
+      return { ok: false as const };
+    }
+  }, [previewLatex]);
+
+  if (!rendered) return null;
+
+  return (
+    <div
+      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-sm ${
+        dark
+          ? "border-indigo-700/60 bg-indigo-950/50"
+          : "border-indigo-100 bg-indigo-50/40"
+      }`}
+    >
+      <span
+        className={`text-xs font-semibold tracking-wide shrink-0 ${
+          dark ? "text-indigo-300" : "text-indigo-700"
+        }`}
+      >
+        Live Math Preview:
+      </span>
+      <div
+        className={`min-w-0 max-w-full overflow-x-auto text-base font-medium px-2 ${
+          dark ? "text-slate-100" : "text-slate-900"
+        }`}
+      >
+        {rendered.ok ? (
+          <span
+            suppressHydrationWarning
+            className="inline align-baseline"
+            dangerouslySetInnerHTML={{ __html: rendered.html }}
+          />
+        ) : (
+          <span
+            className={`text-xs font-medium ${
+              dark ? "text-amber-300" : "text-amber-700"
+            }`}
+          >
+            Check your symbols (use &times; for multiply)
+          </span>
+        )}
+      </div>
+    </div>
+  );
+};
+
+interface LiveMultiLineMathPreviewProps {
+  rawInput: string;
+  expectedSteps: number;
+  dark?: boolean;
+}
+
+const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
+  rawInput,
+  expectedSteps,
+  dark = false,
+}) => {
+  const parsedLines = useMemo(() => {
+    const rawLines = rawInput
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    return rawLines.map((line, idx) => {
+      const cleaned = line.replace(/^\$+|\$+$/g, "").trim();
+      const eqCount = (cleaned.match(/=/g) || []).length;
+      const isFinalPosition =
+        rawLines.length >= expectedSteps && idx === rawLines.length - 1;
+      const hasExplicitXEq =
+        /^[a-zA-Z]\s*=\s*.+$/.test(cleaned) || /^.+\s*=\s*[a-zA-Z]$/.test(cleaned);
+      const tex = convertSingleSegmentToLatex(cleaned).replace(
+        /(\d)[.,](?=\d)/g,
+        "$1{,}"
+      );
+
+      let html: string | null = null;
+      let ok = false;
+      if (tex) {
+        try {
+          html = katex.renderToString(tex, {
+            displayMode: false,
+            output: "html",
+            throwOnError: true,
+            strict: "ignore",
+            trust: true,
+          });
+          ok = true;
+        } catch {
+          ok = false;
+        }
+      }
+
+      let note: { text: string; tone: "warn" | "ok" } | null = null;
+      if (eqCount > 1) {
+        note = { text: "Keep strictly one = per line", tone: "warn" };
+      } else if (!isFinalPosition && eqCount === 0) {
+        note = { text: "Write as an equation (LHS = RHS)", tone: "warn" };
+      } else if (isFinalPosition && !hasExplicitXEq) {
+        note = { text: "Tip: write final line as x = ...", tone: "warn" };
+      } else if (isFinalPosition && hasExplicitXEq) {
+        note = { text: "Final x = ...", tone: "ok" };
+      }
+
+      return { idx, isFinalPosition, ok, html, note };
+    });
+  }, [rawInput, expectedSteps]);
+
+  if (parsedLines.length === 0) return null;
+
+  return (
+    <div
+      data-testid="live-multiline-math-preview"
+      className={`rounded-xl border px-3 py-2.5 space-y-2 ${
+        dark
+          ? "border-indigo-700/60 bg-indigo-950/45"
+          : "border-indigo-100 bg-indigo-50/40"
+      }`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span
+          className={`text-xs font-semibold tracking-wide ${
+            dark ? "text-indigo-300" : "text-indigo-700"
+          }`}
+        >
+          Live Multi-Step Preview:
+        </span>
+        <span className="text-[11px] font-medium text-slate-400 tabular-nums">
+          {parsedLines.length} / {expectedSteps} lines
+        </span>
+      </div>
+
+      <ol className="space-y-1.5">
+        {parsedLines.map((row) => (
+          <li
+            key={row.idx}
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
+              dark
+                ? "border-slate-700/80 bg-slate-900/80 text-slate-100"
+                : "border-slate-200/80 bg-white/90 text-slate-900"
+            }`}
+          >
+            <div className="flex items-baseline gap-2 min-w-0 flex-1 overflow-x-auto max-w-full">
+              <span
+                className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${
+                  row.isFinalPosition
+                    ? dark
+                      ? "bg-emerald-950 text-emerald-300 border border-emerald-700/70"
+                      : "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                    : dark
+                    ? "bg-slate-800 text-indigo-300"
+                    : "bg-indigo-50 text-indigo-700"
+                }`}
+              >
+                {row.isFinalPosition ? "Final" : `Step ${row.idx + 1}`}
+              </span>
+              <div className="min-w-0 text-sm sm:text-base font-medium">
+                {row.ok && row.html ? (
+                  <span
+                    suppressHydrationWarning
+                    className="inline align-baseline"
+                    dangerouslySetInnerHTML={{ __html: row.html }}
+                  />
+                ) : (
+                  <span
+                    className={`text-xs font-medium ${
+                      dark ? "text-amber-300" : "text-amber-700"
+                    }`}
+                  >
+                    Check syntax on this line
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {row.note && (
+              <span
+                className={`shrink-0 text-[10px] font-semibold ${
+                  row.note.tone === "ok"
+                    ? dark
+                      ? "text-emerald-300"
+                      : "text-emerald-700"
+                    : dark
+                    ? "text-amber-300"
+                    : "text-amber-700"
+                }`}
+              >
+                {row.note.text}
+              </span>
+            )}
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// Parametric Visual / Geometry Canvas Component
+// ---------------------------------------------------------------------------
+
+export interface GeometryCanvasProps {
+  visualPayload?: VisualPayload | null;
+  dark?: boolean;
+}
+
+export const GeometryCanvas: React.FC<GeometryCanvasProps> = ({
+  visualPayload,
+  dark = false,
+}) => {
+  if (!visualPayload) return null;
+
+  const boxClass = dark
+    ? "rounded-xl border border-slate-700 bg-slate-800/70 p-4"
+    : "rounded-xl border border-slate-200/90 bg-slate-50/60 p-4";
+
+  if (visualPayload.visual_type === "EUCLIDEAN_SVG") {
+    const { vertices, segments, angle_labels_sa, given_facts_sa } =
+      visualPayload;
+    const entries = Object.entries(vertices);
+
+    const xs = entries.map(([, [x]]) => x);
+    const ys = entries.map(([, [, y]]) => y);
+    const minX = xs.length ? Math.min(...xs) - 45 : 0;
+    const maxX = xs.length ? Math.max(...xs) + 45 : 320;
+    const minY = ys.length ? Math.min(...ys) - 45 : 0;
+    const maxY = ys.length ? Math.max(...ys) + 45 : 240;
+    const width = Math.max(240, maxX - minX);
+    const height = Math.max(180, maxY - minY);
+
+    const centroidX =
+      xs.length > 0 ? xs.reduce((a, b) => a + b, 0) / xs.length : width / 2;
+    const centroidY =
+      ys.length > 0 ? ys.reduce((a, b) => a + b, 0) / ys.length : height / 2;
+
+    return (
+      <div className={`${boxClass} space-y-3`}>
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-semibold tracking-wide text-slate-500">
+            Euclidean Geometry Figure ({visualPayload.diagram_type})
+          </span>
+        </div>
+
+        <div className="flex justify-center">
+          <svg
+            viewBox={`${minX} ${minY} ${width} ${height}`}
+            className="w-full max-w-md h-auto overflow-visible"
+            role="img"
+            aria-label={`Euclidean diagram ${visualPayload.diagram_type}`}
+          >
+            {segments.map(([fromKey, toKey], idx) => {
+              const p1 = vertices[fromKey];
+              const p2 = vertices[toKey];
+              if (!p1 || !p2) return null;
+              return (
+                <line
+                  key={`${fromKey}-${toKey}-${idx}`}
+                  x1={p1[0]}
+                  y1={p1[1]}
+                  x2={p2[0]}
+                  y2={p2[1]}
+                  stroke="#0f172a"
+                  strokeWidth={2}
+                  strokeLinecap="round"
+                />
+              );
+            })}
+
+            {entries.map(([vertexName, [vx, vy]]) => {
+              const dx = vx - centroidX;
+              const dy = vy - centroidY;
+              const dist = Math.hypot(dx, dy) || 1;
+              const labelX = vx + (dx / dist) * 18;
+              const labelY = vy + (dy / dist) * 18;
+
+              return (
+                <g key={vertexName}>
+                  <circle cx={vx} cy={vy} r={3.5} fill="#0f172a" />
+                  <text
+                    x={labelX}
+                    y={labelY}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    className="fill-slate-800 text-xs font-semibold select-none"
+                  >
+                    {vertexName}
+                  </text>
+                </g>
+              );
+            })}
+
+            {Object.entries(angle_labels_sa).map(([anchorKey, latexLabel]) => {
+              const baseVertexKey = anchorKey.replace(/[^A-Za-z]/g, "");
+              const anchorCoords =
+                vertices[anchorKey] || vertices[baseVertexKey];
+              if (!anchorCoords) return null;
+
+              const [vx, vy] = anchorCoords;
+              const dx = centroidX - vx;
+              const dy = centroidY - vy;
+              const dist = Math.hypot(dx, dy) || 1;
+              const offsetX = vx + (dx / dist) * 26 - 36;
+              const offsetY = vy + (dy / dist) * 26 - 16;
+
+              const mathContent = wrapDollar(latexLabel);
+
+              return (
+                <foreignObject
+                  key={anchorKey}
+                  x={offsetX}
+                  y={offsetY}
+                  width={72}
+                  height={34}
+                  className="overflow-visible pointer-events-none"
+                >
+                  <div className="flex items-center justify-center rounded bg-white/85 px-1 py-0.5 text-xs font-medium text-indigo-950 shadow-2xs border border-slate-200/70">
+                    <SaLatexMath content={mathContent} />
+                  </div>
+                </foreignObject>
+              );
+            })}
+          </svg>
+        </div>
+
+        {given_facts_sa && given_facts_sa.length > 0 && (
+          <div className="flex flex-wrap gap-2 border-t border-slate-200/70 pt-2.5 text-xs text-slate-600">
+            <span className="font-semibold text-slate-700">Given:</span>
+            {given_facts_sa.map((fact, idx) => (
+              <span
+                key={idx}
+                className="inline-flex items-center rounded-md bg-white px-2 py-0.5 border border-slate-200/80"
+              >
+                <SaLatexMath content={fact} />
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (visualPayload.visual_type === "CARTESIAN_GRAPH") {
+    return (
+      <div className={`${boxClass} space-y-2.5`}>
+        <div className="flex items-center justify-between text-xs font-semibold tracking-wide text-slate-500">
+          <span>Cartesian Plane</span>
+          <span className="font-mono">
+            x ∈ [{visualPayload.x_domain[0]}; {visualPayload.x_domain[1]}], y ∈
+            [{visualPayload.y_range[0]}; {visualPayload.y_range[1]}]
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-2 text-sm text-slate-800">
+          {visualPayload.functions_latex.map((fn, idx) => {
+            const fnMath = wrapDollar(fn);
+            return (
+              <span
+                key={idx}
+                className="rounded-lg bg-white border border-slate-200 px-3 py-1.5"
+              >
+                <SaLatexMath content={fnMath} />
+              </span>
+            );
+          })}
+        </div>
+        {visualPayload.labelled_points_sa.length > 0 && (
+          <div className="flex flex-wrap gap-2 text-xs text-slate-600">
+            <span className="font-semibold text-slate-700">Points:</span>
+            {visualPayload.labelled_points_sa.map((pt, idx) => {
+              const ptMath = wrapDollar(pt);
+              return (
+                <span
+                  key={idx}
+                  className="rounded bg-white px-2 py-0.5 border border-slate-200"
+                >
+                  <SaLatexMath content={ptMath} />
+                </span>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (visualPayload.visual_type === "STATISTICS_CHART") {
+    return (
+      <div className={`${boxClass} space-y-2.5`}>
+        <span className="text-xs font-semibold tracking-wide text-slate-500">
+          Statistics Chart ({visualPayload.chart_kind})
+        </span>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          {visualPayload.categories.map((cat, idx) => {
+            const valMath = visualPayload.values_sa[idx] || "";
+            return (
+              <div
+                key={idx}
+                className="rounded-lg bg-white border border-slate-200 px-3 py-2 text-center"
+              >
+                <div className="text-xs font-medium text-slate-500">{cat}</div>
+                <div className="text-sm font-semibold text-slate-900 mt-0.5">
+                  <SaLatexMath content={valMath} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  return null;
+};
+
+// ---------------------------------------------------------------------------
+// Canonical Mathematical Input Normalization (Faded Step Verification)
+// ---------------------------------------------------------------------------
+
+export function normalizeMathExpression(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/\*\*/g, "^")
+    .replace(/\\d?frac\{([^{}]+)\}\{([^{}]+)\}/g, "$1/$2")
+    .replace(/(\d)\s*[xX×]\s*(?=10\s*\^)/g, "$1")
+    .replace(/\\cdot|\\times|×|\*/g, "")
+    .replace(/\\,/g, "")
+    .replace(/\{,\}/g, ",")
+    .replace(/(\d)\.(\d)/g, "$1,$2")
+    .replace(/\{([^{}]+)\}/g, "$1")
+    .replace(/[()]/g, "")
+    .replace(/\\\s+/g, "")
+    .replace(/\s+/g, "")
+    .toLowerCase();
+}
+
+const SET_TOKEN_ALIASES: Record<string, string> = {
+  n: "N",
+  "\\mathbb{n}": "N",
+  natural: "N",
+  n0: "N0",
+  n_0: "N0",
+  "\\mathbb{n}_0": "N0",
+  "\\mathbb{n}_{0}": "N0",
+  whole: "N0",
+  z: "Z",
+  "\\mathbb{z}": "Z",
+  integer: "Z",
+  integers: "Z",
+  q: "Q",
+  "\\mathbb{q}": "Q",
+  rational: "Q",
+  "q'": "Q'",
+  "q’": "Q'",
+  "\\mathbb{q}'": "Q'",
+  "\\mathbb{q}^{\\prime}": "Q'",
+  irrational: "Q'",
+  r: "R",
+  "\\mathbb{r}": "R",
+  real: "R",
+  "non-real": "Non-Real",
+  nonreal: "Non-Real",
+  "non real": "Non-Real",
+  undefined: "Undefined",
+};
+
+function normalizeSetTokens(raw: string): Set<string> {
+  const out = new Set<string>();
+  const cleaned = raw.trim().replace(/^\[|\]$/g, "");
+  for (const part of cleaned.split(/[;,]/)) {
+    const tok = part.trim().replace(/^\$+|\$+$/g, "").trim();
+    if (!tok) continue;
+    out.add(SET_TOKEN_ALIASES[tok.toLowerCase()] ?? tok);
+  }
+  return out;
+}
+
+function parseSaNumericScalar(raw: string): number | null {
+  let s = raw.trim().replace(/^\$+|\$+$/g, "").trim();
+  // Strip leading currency symbols/labels (R, USD, EUR, GBP, $, €, £)
+  s = s.replace(
+    /^\s*(?:\\text\{\s*(?:R|USD|EUR|GBP)\s*\}|\\\$|R|\$|€|£|USD|EUR|GBP)\s*/i,
+    ""
+  );
+  // Strip trailing units (%, km/h, km, kPa, hours, min, litres, etc.)
+  s = s.replace(
+    /\s*(?:%|km\/h|km|kpa|min|minutes|hours|hrs|hr|h|years|year|yrs|yr|days|day|litres|litre|l|ml|m\\ell|\\ell|rands|rand|usd|eur|gbp)\s*$/i,
+    ""
+  );
+  // Remove SA thousands spaces & thin spaces
+  s = s.replace(/\\,/g, "").replace(/\\\s/g, "").replace(/\s+/g, "");
+  s = s.replace(/\{,\}/g, ".");
+  if (!s) return null;
+  if (s.includes(",") && s.includes(".")) {
+    s = s.replace(/,/g, "");
+  } else if (s.includes(",")) {
+    s = s.replace(/,/g, ".");
+  }
+  if (!/^-?\d+(?:\.\d+)?$/.test(s)) {
+    const fracMatch = s.match(/^(-?\d+)\/(-?\d+)$/);
+    if (fracMatch) {
+      const den = Number(fracMatch[2]);
+      if (den !== 0) {
+        const ratio = Number(fracMatch[1]) / den;
+        return Number.isFinite(ratio) ? ratio : null;
+      }
+    }
+    return null;
+  }
+  const val = Number(s);
+  return Number.isFinite(val) ? val : null;
+}
+
+function normalizeChoiceLabel(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/\\dfrac/g, "\\frac")
+    .replace(/\s+/g, " ")
+    .replace(/-\s+(\d)/g, "-$1")
+    .replace(/\s*([<>])\s*/g, " $1 ")
+    .trim()
+    .toLowerCase();
+}
+
+export function isFadedStepAnswerCorrect(
+  studentInput: string,
+  canonicalAnswer: string,
+  opts?: { gradingMode?: string | null; uiInputType?: string | null }
+): boolean {
+  const sTrim = studentInput.trim();
+  const cTrim = canonicalAnswer.trim();
+  if (!sTrim || !cTrim) return false;
+  if (sTrim === cTrim) return true;
+
+  const mode = (opts?.gradingMode || "").toLowerCase();
+  const ui = (opts?.uiInputType || "").toLowerCase();
+
+  // 1. Set classification (order-independent set equality)
+  if (mode === "set_classification" || ui === "multi_select_chips") {
+    const sSet = normalizeSetTokens(sTrim);
+    const cSet = normalizeSetTokens(cTrim);
+    if (sSet.size === 0 || sSet.size !== cSet.size) return false;
+    for (const item of cSet) {
+      if (!sSet.has(item)) return false;
+    }
+    return true;
+  }
+
+  // 2. Integer bounds (two_box_bounds)
+  if (mode === "integer_bounds" || ui === "two_box_bounds") {
+    const sParts = sTrim.split(/[;,\s]+/).filter(Boolean);
+    const cParts = cTrim.split(/[;,\s]+/).filter(Boolean);
+    if (sParts.length === 2 && cParts.length === 2) {
+      return (
+        parseSaNumericScalar(sParts[0]) === parseSaNumericScalar(cParts[0]) &&
+        parseSaNumericScalar(sParts[1]) === parseSaNumericScalar(cParts[1])
+      );
+    }
+    return false;
+  }
+
+  // 3. Multi-part semicolon-separated faded answers (per_task / multi_part_inputs)
+  if (cTrim.includes(";")) {
+    const cParts = cTrim.split(";").map((p) => p.trim()).filter(Boolean);
+    const sParts = sTrim.split(";").map((p) => p.trim()).filter(Boolean);
+    if (cParts.length > 1 && sParts.length === cParts.length) {
+      const tol = mode === "currency_rounded" ? 0.02 + 1e-9 : 0.01 + 1e-9;
+      return cParts.every((cp, idx) => {
+        const sp = sParts[idx];
+        const sNum = parseSaNumericScalar(sp);
+        const cNum = parseSaNumericScalar(cp);
+        if (sNum !== null && cNum !== null) {
+          return Math.abs(sNum - cNum) <= tol;
+        }
+        return normalizeChoiceLabel(sp) === normalizeChoiceLabel(cp);
+      });
+    }
+  }
+
+  // Strip optional leading "x = " when canonical faded answer is a bare value (e.g. gr9_exp_004)
+  const effectiveStudent =
+    !cTrim.includes("=") && /^[a-zA-Z]\s*=\s*(.+)$/.test(sTrim)
+      ? sTrim.replace(/^[a-zA-Z]\s*=\s*/, "").trim()
+      : sTrim;
+
+  // 4. Currency / numeric rounded (strips R, spaces, trailing ,00 / .00, accepts , or .)
+  const sNum = parseSaNumericScalar(effectiveStudent);
+  const cNum = parseSaNumericScalar(cTrim);
+  if (sNum !== null && cNum !== null) {
+    const tol =
+      mode === "currency_rounded"
+        ? 0.02 + 1e-9
+        : mode === "numeric_rounded"
+        ? 0.01 + 1e-9
+        : 1e-6;
+    if (Math.abs(sNum - cNum) <= tol) return true;
+  }
+
+  // 5. Single-select MCQ / conceptual choice labels
+  if (ui === "single_select_mcq") {
+    if (normalizeChoiceLabel(sTrim) === normalizeChoiceLabel(cTrim)) {
+      return true;
+    }
+  }
+
+  return (
+    normalizeMathExpression(effectiveStudent) ===
+    normalizeMathExpression(canonicalAnswer)
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1+ Input Widget Metadata, Calculator Badge, Variable Ledger & Solutions
+// ---------------------------------------------------------------------------
+
+const NUMBER_SET_CHIPS: {
+  value: string;
+  latex: string;
+  subtitle: string;
+}[] = [
+  { value: "N", latex: "$\\mathbb{N}$", subtitle: "Natural" },
+  { value: "N0", latex: "$\\mathbb{N}_0$", subtitle: "Whole" },
+  { value: "Z", latex: "$\\mathbb{Z}$", subtitle: "Integers" },
+  { value: "Q", latex: "$\\mathbb{Q}$", subtitle: "Rational" },
+  { value: "Q'", latex: "$\\mathbb{Q}'$", subtitle: "Irrational" },
+  { value: "R", latex: "$\\mathbb{R}$", subtitle: "Real" },
+  { value: "Non-Real", latex: "Non-Real", subtitle: "Even root of −" },
+  { value: "Undefined", latex: "Undefined", subtitle: "Divide by 0" },
+];
+
+function resolveUiInputType(bundle: GeneratedProblemBundle): UiInputType {
+  const raw = bundle.ui_input_type;
+  if (
+    raw === "multi_select_chips" ||
+    raw === "two_box_bounds" ||
+    raw === "single_select_mcq" ||
+    raw === "multi_part_inputs" ||
+    raw === "multi_line_steps" ||
+    raw === "math_input"
+  ) {
+    return raw;
+  }
+  return "math_input";
+}
+
+function deriveMultiLineStepGuide(bundle: GeneratedProblemBundle): {
+  expectedSteps: number;
+  hints: string[];
+  placeholder: string;
+} {
+  const expectedSteps = Math.max(2, bundle.expected_arity || 3);
+  switch (bundle.task_id) {
+    case "exp_eq_basic_or_linear_exponent":
+      if (expectedSteps === 2) {
+        return {
+          expectedSteps,
+          hints: [
+            "Line 1: Match the bases",
+            "Line 2: Equate the exponents (Final x = ...)",
+          ],
+          placeholder: "e.g.\n3^x = 3^5\nx = 5",
+        };
+      }
+      return {
+        expectedSteps,
+        hints: [
+          "Line 1: Match the bases",
+          "Line 2: Equate the exponents",
+          "Line 3: Final x = ...",
+        ],
+        placeholder: "e.g.\n2^(x + 1) = 2^4\nx + 1 = 4\nx = 3",
+      };
+    case "exp_eq_fraction_negative_exponent":
+      if (expectedSteps === 2) {
+        return {
+          expectedSteps,
+          hints: [
+            "Line 1: Match the bases",
+            "Line 2: Equate the exponents (Final x = ...)",
+          ],
+          placeholder: "e.g.\n3^x = 3^(-2)\nx = -2",
+        };
+      }
+      return {
+        expectedSteps,
+        hints: [
+          "Line 1: Write denominator as power (1/a^k)",
+          "Line 2: Rewrite with negative exponent (a^-k)",
+          "Line 3: Final x = ...",
+        ],
+        placeholder: "e.g.\n5^x = 1/5^3\n5^x = 5^-3\nx = -3",
+      };
+    case "exp_eq_with_coefficient":
+      if (expectedSteps === 3) {
+        return {
+          expectedSteps,
+          hints: [
+            "Line 1: Divide both sides by the coefficient",
+            "Line 2: Match the bases",
+            "Line 3: Equate the exponents (Final x = ...)",
+          ],
+          placeholder: "e.g.\n5^x = 125\n5^x = 5^3\nx = 3",
+        };
+      }
+      return {
+        expectedSteps,
+        hints: [
+          "Line 1: Divide both sides by the coefficient",
+          "Line 2: Match the bases",
+          "Line 3: Equate the exponents",
+          "Line 4: Final x = ...",
+        ],
+        placeholder: "e.g.\n5^(x + 1) = 125\n5^(x + 1) = 5^3\nx + 1 = 3\nx = 2",
+      };
+    case "exp_eq_change_both_bases":
+      return {
+        expectedSteps,
+        hints: [
+          "Line 1: Rewrite both bases as prime powers",
+          "Line 2: Multiply the exponents",
+          "Line 3: Equate exponents",
+          "Line 4: Final x = ...",
+        ],
+        placeholder:
+          "e.g.\n(2^2)^(x + 1) = 2^5\n2^(2x + 2) = 2^5\n2x + 2 = 5\nx = 3/2",
+      };
+    default:
+      return {
+        expectedSteps,
+        hints: [
+          `Write ${expectedSteps} steps (one per line)`,
+          "One '=' sign per line",
+          "End with x = ...",
+        ],
+        placeholder:
+          "Write one equation step per line (strictly one '=' per line)\nEnd with x = ...",
+      };
+  }
+}
+
+function extractSurdLatexFromPrompt(prompt: string): string {
+  const match = prompt.match(/\$\\sqrt(?:\[\d+\])?\{[^}]+\}\$/);
+  if (match) return match[0];
+  const bare = prompt.match(/\\sqrt(?:\[\d+\])?\{[^}]+\}/);
+  if (bare) return `$${bare[0]}$`;
+  return "$\\sqrt{n}$";
+}
+
+interface MultiPartFieldMeta {
+  letter: string;
+  label: string;
+  placeholder: string;
+  quickChoices?: string[];
+  currencyPrefix?: boolean;
+}
+
+function deriveMultiPartMeta(
+  bundle: GeneratedProblemBundle
+): MultiPartFieldMeta[] {
+  const count = Math.max(2, bundle.expected_arity || 2);
+  const prompt = bundle.prompt_sa_latex || "";
+  const ledger = bundle.variable_ledger || [];
+  const partModes = bundle.part_grading_modes || [];
+
+  // 1. Try extracting explicit "(a) ... (b) ..." clauses from the prompt.
+  const clauseRegex = /\(([a-f])\)\s*([^()]*?(?=(?:,\s*(?:and\s+)?\([a-f]\)|\.\s*\([a-f]\)|$)))/gi;
+  const promptClauses: Record<string, string> = {};
+  for (const m of prompt.matchAll(clauseRegex)) {
+    const letter = m[1].toLowerCase();
+    const text = m[2]
+      .replace(/^[,\s:;]+|[,\s.:;]+$/g, "")
+      .replace(/\band\s*$/i, "")
+      .trim();
+    if (text && !promptClauses[letter]) {
+      promptClauses[letter] = text;
+    }
+  }
+
+  // 2. Extract unknown ("= ?" or "-> ?") labels from the variable ledger.
+  const ledgerUnknowns = ledger
+    .filter((line) => /=\s*\?|->\s*\?/.test(line))
+    .map((line) => line.replace(/\s*(?:=|->)\s*\?.*$/, "").trim())
+    .filter(Boolean);
+
+  const useLedgerDirectly =
+    Object.keys(promptClauses).length < count &&
+    ledgerUnknowns.length >= count;
+  const ledgerTail = useLedgerDirectly
+    ? ledgerUnknowns.slice(ledgerUnknowns.length - count)
+    : [];
+
+  return Array.from({ length: count }, (_, idx) => {
+    const letter = String.fromCharCode(97 + idx); // a, b, c, d...
+    const rawLabel =
+      promptClauses[letter] ||
+      ledgerTail[idx] ||
+      (bundle.node_id === "gr9_rat_001"
+        ? `Share ${idx + 1}`
+        : `Part (${letter})`);
+
+    const mode = partModes[idx] || bundle.grading_mode || "numeric_rounded";
+    const lowerLabel = rawLabel.toLowerCase();
+    const isCurrency =
+      mode === "currency_rounded" ||
+      (!partModes[idx] &&
+        bundle.grading_mode === "currency_rounded" &&
+        !lowerLabel.includes("convert") &&
+        !lowerLabel.includes("litres") &&
+        !lowerLabel.includes("millilitres"));
+
+    let quickChoices: string[] | undefined;
+    let placeholder = isCurrency
+      ? "e.g. 1 250,00"
+      : "Enter value (use , for decimals)";
+
+    if (
+      lowerLabel.includes("surplus") ||
+      lowerLabel.includes("deficit") ||
+      (bundle.task_id === "fin_budget_income_expenses_surplus" && idx === count - 1)
+    ) {
+      quickChoices = ["Surplus", "Deficit"];
+      placeholder = "Type Surplus or Deficit";
+    } else if (
+      lowerLabel.includes("graph") ||
+      lowerLabel.includes("shape") ||
+      bundle.task_id === "direct_prop_unit_conversion_and_graph" && idx === count - 1 ||
+      bundle.task_id === "indirect_prop_decimal_pressure_and_graph" && idx === count - 1
+    ) {
+      quickChoices = ["Straight line", "Hyperbola"];
+      placeholder = "e.g. Straight line or Hyperbola";
+    }
+
+    return {
+      letter,
+      label: rawLabel,
+      placeholder,
+      quickChoices,
+      currencyPrefix: isCurrency && !quickChoices,
+    };
+  });
+}
+
+function isTrapDiagnosticFeedback(
+  result: PracticeSubmitResponse | null
+): boolean {
+  if (!result || result.evaluation_status !== "INCORRECT") return false;
+  if (typeof result.trap_diagnostic_triggered === "boolean") {
+    return result.trap_diagnostic_triggered;
+  }
+  const msg = (result.feedback_sa_latex || "").trim();
+  if (!msg) return false;
+  const genericPrefixes = [
+    "Not quite —",
+    "No problem —",
+    "That choice does not match",
+    "Your selected number sets do not match",
+    "Those consecutive integers do not bracket",
+    "Numeric value is outside",
+    "Currency amount is outside",
+    "Ratio does not match",
+    "Check your symbols —",
+    "Step ",
+    "Expected ",
+    "Please enter",
+    "Write your answer",
+    "Leave your answer",
+  ];
+  return !genericPrefixes.some((p) => msg.startsWith(p));
+}
+
+const CalculatorPolicyBadge: React.FC<{
+  policy?: string | null;
+  dark?: boolean;
+}> = ({ policy, dark = false }) => {
+  if (!policy) return null;
+  const isAllowed = policy.toLowerCase() === "allowed";
+  const isForbidden = policy.toLowerCase() === "forbidden";
+  if (!isAllowed && !isForbidden) return null;
+
+  return (
+    <span
+      data-testid="calculator-policy-badge"
+      title={
+        isAllowed
+          ? "A scientific calculator is allowed for this topic."
+          : "Solve without a calculator — mental & written methods only."
+      }
+      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-bold tracking-tight ${
+        isAllowed
+          ? dark
+            ? "border-emerald-700/80 bg-emerald-950/60 text-emerald-300"
+            : "border-emerald-300 bg-emerald-50 text-emerald-800"
+          : dark
+          ? "border-rose-700/80 bg-rose-950/60 text-rose-300"
+          : "border-rose-300 bg-rose-50 text-rose-800"
+      }`}
+    >
+      <span aria-hidden>{isAllowed ? "🖩" : "⊘"}</span>
+      {isAllowed ? "Calculator Allowed" : "No Calculator"}
+    </span>
+  );
+};
+
+const VariableLedgerCard: React.FC<{
+  entries: string[];
+  dark?: boolean;
+}> = ({ entries, dark = false }) => {
+  if (!entries || entries.length === 0) return null;
+
+  return (
+    <aside
+      aria-label="Variable Ledger"
+      data-testid="variable-ledger"
+      className={`rounded-xl border p-3.5 space-y-2 ${
+        dark
+          ? "border-indigo-800/70 bg-slate-800/75 text-slate-100"
+          : "border-indigo-200/80 bg-indigo-50/40 text-slate-900"
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-current/10 pb-1.5">
+        <span
+          className={`text-[11px] font-bold tracking-wider uppercase ${
+            dark ? "text-indigo-300" : "text-indigo-700"
+          }`}
+        >
+          Variable Ledger
+        </span>
+        <span className="text-[10px] font-medium text-slate-400">
+          Given &amp; Unknowns
+        </span>
+      </div>
+      <dl className="divide-y divide-current/10 text-xs">
+        {entries.map((rawLine, idx) => {
+          const line = sanitizeLatexForSaMath(rawLine);
+          const sepMatch = line.match(/^(.*?)\s*(=|->)\s*(.+)$/);
+          if (!sepMatch) {
+            return (
+              <div key={idx} className="py-1.5">
+                <SaLatexMath content={line} />
+              </div>
+            );
+          }
+          const lhs = sepMatch[1].trim();
+          const rhs = sepMatch[3].trim();
+          const isUnknown = rhs.includes("?");
+          return (
+            <div
+              key={idx}
+              className="flex items-baseline justify-between gap-3 py-1.5"
+            >
+              <dt
+                className={`font-semibold ${
+                  dark ? "text-slate-300" : "text-slate-600"
+                }`}
+              >
+                <SaLatexMath content={lhs} />
+              </dt>
+              <dd
+                className={`text-right font-mono font-semibold ${
+                  isUnknown
+                    ? dark
+                      ? "rounded bg-amber-950/70 px-1.5 py-0.5 text-amber-300 border border-amber-700/60"
+                      : "rounded bg-amber-100/80 px-1.5 py-0.5 text-amber-900 border border-amber-300/70"
+                    : dark
+                    ? "text-indigo-200"
+                    : "text-indigo-950"
+                }`}
+              >
+                <SaLatexMath content={rhs} />
+              </dd>
+            </div>
+          );
+        })}
+      </dl>
+    </aside>
+  );
+};
+
+const WorkedSolutionStepsCard: React.FC<{
+  steps: string[];
+  dark?: boolean;
+}> = ({ steps, dark = false }) => {
+  if (!steps || steps.length === 0) return null;
+
+  return (
+    <div
+      data-testid="worked-solution-steps"
+      className={`mt-2 rounded-lg border p-3 space-y-1.5 ${
+        dark
+          ? "border-slate-700 bg-slate-900/90 text-slate-100"
+          : "border-slate-200/90 bg-white/95 text-slate-900"
+      }`}
+    >
+      <span
+        className={`block text-[11px] font-bold tracking-wider uppercase ${
+          dark ? "text-emerald-300" : "text-emerald-700"
+        }`}
+      >
+        Worked Solution (Step-by-Step)
+      </span>
+      <ol className="space-y-1.5 text-xs sm:text-sm">
+        {steps.map((step, idx) => (
+          <li
+            key={idx}
+            className={`flex items-baseline gap-2 border-b border-dashed pb-1 last:border-b-0 last:pb-0 ${
+              dark ? "border-slate-800" : "border-slate-200/80"
+            }`}
+          >
+            <span className="shrink-0 font-mono text-[11px] font-bold text-slate-400 tabular-nums">
+              {idx + 1}.
+            </span>
+            <div className="min-w-0 flex-1 leading-relaxed overflow-x-auto">
+              <SaLatexMath content={sanitizeLatexForSaMath(step)} />
+            </div>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// Dynamic Segmented Node Progress Header Component
+// ---------------------------------------------------------------------------
+
+const NARROW_QUERY = "(max-width: 767px)";
+function subscribeNarrow(cb: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const mq = window.matchMedia(NARROW_QUERY);
+  mq.addEventListener("change", cb);
+  return () => mq.removeEventListener("change", cb);
+}
+function getNarrowSnapshot(): boolean {
+  return typeof window !== "undefined" && window.matchMedia(NARROW_QUERY).matches;
+}
+function getNarrowServerSnapshot(): boolean {
+  return false;
+}
+
+function computeNodeProgressStats(params: {
+  activeKp: number;
+  highestUnlockedKp: number;
+  kpPassesByKp?: Record<number, number>;
+  kpQuestionsCompleted: number;
+  kpQuestionsTarget: number;
+  stage: LessonStage;
+  fadedStatus: "IDLE" | "CORRECT" | "INCORRECT";
+  currentRoundCorrect: boolean;
+  inspector: boolean;
+}) {
+  const {
+    activeKp,
+    highestUnlockedKp,
+    kpPassesByKp,
+    kpQuestionsCompleted,
+    kpQuestionsTarget,
+    stage,
+    fadedStatus,
+    currentRoundCorrect,
+    inspector,
+  } = params;
+
+  const effectiveHighest = Math.max(highestUnlockedKp, activeKp);
+  const currentExampleDone =
+    stage === "STAGE_3_PRACTICE" ||
+    fadedStatus === "CORRECT" ||
+    kpQuestionsCompleted > 0 ||
+    (kpPassesByKp?.[activeKp] ?? 0) > 0
+      ? 1
+      : 0;
+
+  const stepsPerKp = 1 + kpQuestionsTarget;
+  const totalMicroSteps = 4 * stepsPerKp;
+
+  let completedMicroSteps = 0;
+  for (const kp of [1, 2, 3, 4]) {
+    const storedPasses = kpPassesByKp?.[kp];
+    if (kp < effectiveHighest && (storedPasses ?? 0) === 0 && inspector) {
+      completedMicroSteps += stepsPerKp;
+    } else if (kp === activeKp) {
+      const base = storedPasses ?? kpQuestionsCompleted;
+      const eff = Math.min(
+        kpQuestionsTarget,
+        base + (currentRoundCorrect ? 1 : 0)
+      );
+      completedMicroSteps += currentExampleDone + eff;
+    } else {
+      const passes = Math.min(kpQuestionsTarget, storedPasses ?? 0);
+      const ex = passes > 0 || kp < effectiveHighest ? 1 : 0;
+      completedMicroSteps += ex + passes;
+    }
+  }
+  completedMicroSteps = Math.min(totalMicroSteps, completedMicroSteps);
+  const completionPct = Math.round(
+    (completedMicroSteps / Math.max(1, totalMicroSteps)) * 100
+  );
+  return {
+    effectiveHighest,
+    currentExampleDone,
+    completedMicroSteps,
+    totalMicroSteps,
+    stepsPerKp,
+    completionPct,
+  };
+}
+
+interface NodeProgressHeaderProps {
+  nodeId: string;
+  macroStrand?: string | null;
+  activeKp: number;
+  highestUnlockedKp: number;
+  kpPassesByKp?: Record<number, number>;
+  reviewReturnKp?: number | null;
+  onSelectKpForReview?: (kp: number) => void;
+  stage: LessonStage;
+  fadedStatus: "IDLE" | "CORRECT" | "INCORRECT";
+  kpQuestionsCompleted: number;
+  kpQuestionsTarget: number;
+  streakResetPolicy?: string | null;
+  calculatorPolicy?: string | null;
+  currentRoundCorrect: boolean;
+  isTransferProblem: boolean;
+  inspector: boolean;
+  dark: boolean;
+}
+
+const NodeProgressHeader: React.FC<NodeProgressHeaderProps> = ({
+  nodeId,
+  macroStrand,
+  activeKp,
+  highestUnlockedKp,
+  kpPassesByKp,
+  reviewReturnKp,
+  onSelectKpForReview,
+  stage,
+  fadedStatus,
+  kpQuestionsCompleted,
+  kpQuestionsTarget,
+  streakResetPolicy,
+  calculatorPolicy,
+  currentRoundCorrect,
+  isTransferProblem,
+  inspector,
+  dark,
+}) => {
+  const {
+    effectiveHighest,
+    currentExampleDone,
+    completedMicroSteps,
+    totalMicroSteps,
+    stepsPerKp,
+    completionPct,
+  } = computeNodeProgressStats({
+    activeKp,
+    highestUnlockedKp,
+    kpPassesByKp,
+    kpQuestionsCompleted,
+    kpQuestionsTarget,
+    stage,
+    fadedStatus,
+    currentRoundCorrect,
+    inspector,
+  });
+
+  const qNum = Math.min(kpQuestionsTarget, kpQuestionsCompleted + 1);
+  const effectiveStreakNow = Math.min(
+    kpQuestionsTarget,
+    kpQuestionsCompleted + (currentRoundCorrect ? 1 : 0)
+  );
+
+  return (
+    <header
+      className={`rounded-2xl border shadow-2xs px-4 py-3 space-y-2 ${
+        dark
+          ? "bg-slate-900 border-slate-700 text-slate-100"
+          : "bg-white border-slate-200/90 text-slate-900"
+      }`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          {inspector && (
+            <span
+              className={`inline-flex items-center rounded-lg px-2.5 py-0.5 text-xs font-semibold tracking-wide ${
+                dark ? "bg-indigo-600 text-white" : "bg-slate-900 text-white"
+              }`}
+            >
+              {nodeId}
+            </span>
+          )}
+          {macroStrand && (
+            <span
+              className={`text-xs font-medium ${
+                dark ? "text-slate-400" : "text-slate-500"
+              }`}
+            >
+              {formatMacroStrand(macroStrand)}
+            </span>
+          )}
+          <span
+            className={`inline-flex items-center rounded-md border px-2.5 py-0.5 text-xs font-semibold ${
+              dark
+                ? "bg-indigo-950/70 border-indigo-700/70 text-indigo-200"
+                : "bg-indigo-50 border-indigo-200/70 text-indigo-700"
+            }`}
+          >
+            {(() => {
+              const tag = inspector
+                ? `KP ${activeKp}`
+                : STAGE_LABELS[activeKp] || `Stage ${activeKp}`;
+              return stage === "STAGE_2_FADED_STEP"
+                ? `${tag}: Concept & Worked Example`
+                : isTransferProblem && inspector
+                ? `${tag}: Transfer Verification (Question ${qNum} of ${kpQuestionsTarget})`
+                : `${tag}: Practice Question ${qNum} of ${kpQuestionsTarget}`;
+            })()}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <CalculatorPolicyBadge policy={calculatorPolicy} dark={dark} />
+          <span
+            data-testid="mastery-streak-indicator"
+            title={
+              streakResetPolicy === "soft_decrement"
+                ? `Complete ${kpQuestionsTarget} multi-part scenarios in a row (soft decrement on miss).`
+                : `Complete ${kpQuestionsTarget} consecutive unassisted questions to master this stage.`
+            }
+            className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-bold tabular-nums ${
+              dark
+                ? "border-slate-700 bg-slate-800 text-indigo-300"
+                : "border-slate-200 bg-slate-50 text-indigo-700"
+            }`}
+          >
+            Streak: {effectiveStreakNow} / {kpQuestionsTarget}
+          </span>
+          <span
+            className={`text-xs font-semibold ${
+              dark ? "text-slate-200" : "text-slate-700"
+            }`}
+          >
+            Node Progress:{" "}
+            <span
+              className={`font-bold ${
+                dark ? "text-indigo-400" : "text-indigo-600"
+              }`}
+            >
+              {completionPct}%
+            </span>
+          </span>
+          <span className="hidden sm:inline-block text-[11px] text-slate-400">
+            ({completedMicroSteps} / {totalMicroSteps} steps)
+          </span>
+        </div>
+      </div>
+
+      {/* 4-KP Segmented Progress Bar */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        {[1, 2, 3, 4].map((kpNum) => {
+          const isCurrentKp = kpNum === activeKp;
+          const storedPasses = kpPassesByKp?.[kpNum];
+          const isPastImplicit =
+            kpNum < effectiveHighest && (storedPasses ?? 0) === 0 && inspector;
+          const kpPassesDone = isCurrentKp
+            ? Math.min(
+                kpQuestionsTarget,
+                (storedPasses ?? kpQuestionsCompleted) +
+                  (currentRoundCorrect ? 1 : 0)
+              )
+            : isPastImplicit
+            ? kpQuestionsTarget
+            : Math.min(kpQuestionsTarget, storedPasses ?? 0);
+
+          const isCompletedKp =
+            kpPassesDone >= kpQuestionsTarget || kpNum < effectiveHighest;
+          const isClickable =
+            Boolean(onSelectKpForReview) &&
+            ((isCompletedKp && kpNum !== activeKp) ||
+              (reviewReturnKp !== null &&
+                reviewReturnKp !== undefined &&
+                kpNum === reviewReturnKp &&
+                kpNum !== activeKp));
+
+          const cardClass = isCurrentKp
+            ? dark
+              ? "border-indigo-500/80 bg-indigo-950/50 shadow-2xs"
+              : "border-indigo-300 bg-indigo-50/35 shadow-2xs"
+            : isCompletedKp
+            ? dark
+              ? "border-emerald-700/70 bg-emerald-950/35"
+              : "border-emerald-200/80 bg-emerald-50/25"
+            : dark
+            ? "border-slate-700/80 bg-slate-800/50 opacity-65"
+            : "border-slate-200/70 bg-slate-50/50 opacity-65";
+
+          const inner = (
+            <>
+              <div className="flex items-center justify-between mb-1">
+                <span
+                  className={`text-[11px] font-semibold tracking-tight truncate ${
+                    isCurrentKp
+                      ? dark
+                        ? "text-indigo-200"
+                        : "text-indigo-900"
+                      : isCompletedKp
+                      ? dark
+                        ? "text-emerald-300"
+                        : "text-emerald-800"
+                      : dark
+                      ? "text-slate-400"
+                      : "text-slate-500"
+                  }`}
+                >
+                  {inspector ? (
+                    <>
+                      KP {kpNum}
+                      <span className="font-normal opacity-80">
+                        {" "}
+                        · {KP_TITLES[kpNum]}
+                      </span>
+                    </>
+                  ) : (
+                    STAGE_LABELS[kpNum]
+                  )}
+                </span>
+                {isCompletedKp && (
+                  <span
+                    className={`text-[10px] font-bold ${
+                      dark ? "text-emerald-400" : "text-emerald-600"
+                    }`}
+                  >
+                    &#10003;
+                  </span>
+                )}
+              </div>
+
+              <div
+                className="grid gap-1"
+                style={{
+                  gridTemplateColumns: `repeat(${stepsPerKp}, minmax(0, 1fr))`,
+                }}
+              >
+                {Array.from({ length: stepsPerKp }, (_, stepIdx) => {
+                  let segmentState: "DONE" | "ACTIVE" | "PENDING" = "PENDING";
+
+                  if (isCurrentKp) {
+                    if (stepIdx === 0) {
+                      segmentState =
+                        currentExampleDone === 1 ? "DONE" : "ACTIVE";
+                    } else if (stepIdx <= kpPassesDone) {
+                      segmentState = "DONE";
+                    } else if (
+                      stage === "STAGE_3_PRACTICE" &&
+                      stepIdx === kpPassesDone + 1
+                    ) {
+                      segmentState = "ACTIVE";
+                    }
+                  } else if (isCompletedKp) {
+                    segmentState = "DONE";
+                  } else if (stepIdx === 0 && kpPassesDone > 0) {
+                    segmentState = "DONE";
+                  } else if (stepIdx > 0 && stepIdx <= kpPassesDone) {
+                    segmentState = "DONE";
+                  }
+
+                  const stepTitle =
+                    stepIdx === 0
+                      ? `${inspector ? `KP ${kpNum}` : STAGE_LABELS[kpNum]}: Rule & Worked Example`
+                      : `${inspector ? `KP ${kpNum}` : STAGE_LABELS[kpNum]}: Practice Question ${stepIdx}`;
+
+                  return (
+                    <div
+                      key={stepIdx}
+                      title={stepTitle}
+                      className={`h-1.5 rounded-full transition-all ${
+                        segmentState === "DONE"
+                          ? "bg-emerald-500"
+                          : segmentState === "ACTIVE"
+                          ? "bg-indigo-600 ring-2 ring-indigo-300/70 animate-pulse"
+                          : dark
+                          ? "bg-slate-700"
+                          : "bg-slate-200"
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+            </>
+          );
+
+          if (isClickable) {
+            const label = inspector ? `KP ${kpNum}` : STAGE_LABELS[kpNum];
+            const tip =
+              reviewReturnKp !== null &&
+              reviewReturnKp !== undefined &&
+              kpNum === reviewReturnKp
+                ? `Return to ${label}`
+                : `Click to review ${label}`;
+            return (
+              <button
+                key={kpNum}
+                type="button"
+                title={tip}
+                onClick={() => onSelectKpForReview?.(kpNum)}
+                className={`text-left rounded-xl border px-2.5 py-1.5 transition-all cursor-pointer hover:ring-2 hover:ring-indigo-400/50 ${cardClass}`}
+              >
+                {inner}
+              </button>
+            );
+          }
+
+          return (
+            <div
+              key={kpNum}
+              className={`rounded-xl border px-2.5 py-1.5 transition-all ${cardClass}`}
+            >
+              {inner}
+            </div>
+          );
+        })}
+      </div>
+    </header>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// Interactive Lesson Player Component
+// ---------------------------------------------------------------------------
+
+export interface LessonPlayerProps {
+  bundle: GeneratedProblemBundle;
+  learnerId: string;
+  apiBaseUrl?: string;
+  kpQuestionsCompleted?: number;
+  kpQuestionsTarget?: number;
+  kpPassesByKp?: Record<number, number>;
+  highestUnlockedKp?: number;
+  reviewReturnKp?: number | null;
+  onSelectKpForReview?: (kp: number) => void;
+  onExitReviewMode?: () => void;
+  onCompleteLesson?: (response: PracticeSubmitResponse) => void;
+  onKeepPracticing?: () => void;
+  onReturnToDashboard?: () => void;
+  onStartNextLesson?: (nodeId: string) => void;
+  nextUnlockedLesson?: { node_id: string; topic_title: string } | null;
+  totalXp?: number;
+  streakDays?: number;
+  streakFreezeActive?: boolean;
+  theme?: WorkspaceTheme;
+  onProblemCompleted?: (response: PracticeSubmitResponse) => void;
+  onSubmissionEvaluated?: (
+    response: PracticeSubmitResponse,
+    rawInput: string
+  ) => void;
+  /** Inspector On shows node IDs, seeds and KP taxonomy; Off shows learner-friendly stages. */
+  inspector?: boolean;
+  seed?: number;
+  /** Underlined notebook heading, e.g. "Scientific Notation — Large Numbers". */
+  topicTitle?: string;
+  /** Fallback calculator policy from /v1/curriculum/blueprints when absent on bundle. */
+  calculatorPolicy?: string | null;
+  /** Fallback streak reset policy ("hard_reset" | "soft_decrement"). */
+  streakResetPolicy?: string | null;
+  /** True if this node has a compiled blueprint lesson.md available via /v1/curriculum/nodes/{id}/lesson. */
+  hasBlueprintLesson?: boolean;
+  /** Inspector God Mode actions (only surfaced when inspector=true). */
+  onSkipQuestion?: () => void;
+  onJumpToStage?: (kp: number) => void;
+  onInstantMasterNode?: () => Promise<void> | void;
+}
+
+export const LessonPlayer: React.FC<LessonPlayerProps> = ({
+  bundle,
+  learnerId,
+  apiBaseUrl,
+  kpQuestionsCompleted = 0,
+  kpQuestionsTarget = 3,
+  kpPassesByKp,
+  highestUnlockedKp = bundle.cognitive_level,
+  reviewReturnKp = null,
+  onSelectKpForReview,
+  onExitReviewMode,
+  onCompleteLesson,
+  onKeepPracticing,
+  onReturnToDashboard,
+  onStartNextLesson,
+  nextUnlockedLesson = null,
+  totalXp,
+  streakDays,
+  streakFreezeActive = false,
+  theme = "light",
+  onProblemCompleted,
+  onSubmissionEvaluated,
+  inspector = false,
+  seed,
+  topicTitle: topicTitleProp,
+  calculatorPolicy: calculatorPolicyProp,
+  streakResetPolicy: streakResetPolicyProp,
+  hasBlueprintLesson = false,
+  onSkipQuestion,
+  onJumpToStage,
+  onInstantMasterNode,
+}) => {
+  const isSlate = theme === "slate";
+  const effectiveKpTarget =
+    bundle.mastery_streak_required && bundle.mastery_streak_required > 0
+      ? bundle.mastery_streak_required
+      : kpQuestionsTarget;
+  const effectiveCalculatorPolicy =
+    bundle.calculator_policy ?? calculatorPolicyProp ?? null;
+  const effectiveStreakResetPolicy =
+    bundle.streak_reset_policy ?? streakResetPolicyProp ?? null;
+  const uiInputType = resolveUiInputType(bundle);
+  const multiPartFields = useMemo(
+    () => (uiInputType === "multi_part_inputs" ? deriveMultiPartMeta(bundle) : []),
+    [uiInputType, bundle]
+  );
+  const multiLineGuide = useMemo(
+    () => (uiInputType === "multi_line_steps" ? deriveMultiLineStepGuide(bundle) : null),
+    [uiInputType, bundle]
+  );
+  const hasWorkedExample = Boolean(bundle.worked_example);
+  const hasLessonContent = Boolean(bundle.lesson_markdown) || hasBlueprintLesson;
+  const kpKey = `${learnerId}__${bundle.node_id}__kp_${bundle.cognitive_level}`;
+  const nodeLessonKey = `${learnerId}__${bundle.node_id}`;
+  const shouldAutoShowStage1Lesson =
+    bundle.cognitive_level === 1 &&
+    kpQuestionsCompleted === 0 &&
+    (hasLessonContent || hasWorkedExample);
+
+  const [completedKpKeys, setCompletedKpKeys] = useState<string[]>([]);
+  const [seenLessonNodeKeys, setSeenLessonNodeKeys] = useState<string[]>(() =>
+    shouldAutoShowStage1Lesson ? [nodeLessonKey] : []
+  );
+  const [stageMode, setStageMode] = useState<StageMode>(() =>
+    shouldAutoShowStage1Lesson ? "lesson" : "practice"
+  );
+  const [stage, setStage] = useState<LessonStage>(
+    hasWorkedExample && kpQuestionsCompleted === 0
+      ? "STAGE_2_FADED_STEP"
+      : "STAGE_3_PRACTICE"
+  );
+  const [isNotebookCollapsed, setIsNotebookCollapsed] =
+    useState<boolean>(false);
+  const isNarrow = useSyncExternalStore(
+    subscribeNarrow,
+    getNarrowSnapshot,
+    getNarrowServerSnapshot
+  );
+  const [glossaryToken, setGlossaryToken] = useState<EalTokenDef | null>(null);
+  const [hintTier, setHintTier] = useState<number>(0); // 0..4 revealed tiers
+  const [reasonQuery, setReasonQuery] = useState<string>("");
+  const [showMasterySummary, setShowMasterySummary] = useState<boolean>(false);
+  const [extraRepsMode, setExtraRepsMode] = useState<boolean>(false);
+
+  const [fadedInput, setFadedInput] = useState("");
+  const [fadedChips, setFadedChips] = useState<string[]>([]);
+  const [fadedLowerBound, setFadedLowerBound] = useState("");
+  const [fadedUpperBound, setFadedUpperBound] = useState("");
+  const [fadedMultiPartValues, setFadedMultiPartValues] = useState<string[]>([]);
+  const [fadedStatus, setFadedStatus] = useState<
+    "IDLE" | "CORRECT" | "INCORRECT"
+  >(hasWorkedExample && kpQuestionsCompleted > 0 ? "CORRECT" : "IDLE");
+
+  const [isAutoFilling, setIsAutoFilling] = useState(false);
+  const [isMasteringNode, setIsMasteringNode] = useState(false);
+  const [godModeNotice, setGodModeNotice] = useState<string | null>(null);
+
+  const [practiceInput, setPracticeInput] = useState("");
+  const [selectedChips, setSelectedChips] = useState<string[]>([]);
+  const [lowerBound, setLowerBound] = useState("");
+  const [upperBound, setUpperBound] = useState("");
+  const [selectedMcqOptionId, setSelectedMcqOptionId] = useState("");
+  const [selectedMcqLabel, setSelectedMcqLabel] = useState("");
+  const [multiPartValues, setMultiPartValues] = useState<string[]>(() =>
+    Array(Math.max(2, bundle.expected_arity || 2)).fill("")
+  );
+  const [selectedReasonCode, setSelectedReasonCode] = useState<string>("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitResult, setSubmitResult] =
+    useState<PracticeSubmitResponse | null>(null);
+  const [networkError, setNetworkError] = useState<string | null>(null);
+
+  const problemStartTimeRef = useRef<number | null>(null);
+  const timedProblemKeyRef = useRef<string | null>(null);
+  const fadedInputRef = useRef<HTMLInputElement | null>(null);
+  const startPracticeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const practiceInputRef = useRef<HTMLInputElement | null>(null);
+  const practiceTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lowerBoundInputRef = useRef<HTMLInputElement | null>(null);
+  const firstMultiPartRef = useRef<HTMLInputElement | null>(null);
+  const nextProblemBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const problemKey = `${bundle.problem_instance_id ?? ""}__${bundle.node_id}__${bundle.cognitive_level}__${bundle.prompt_sa_latex}`;
+  const [prevProblemKey, setPrevProblemKey] = useState<string>(problemKey);
+  const [prevNodeId, setPrevNodeId] = useState<string>(bundle.node_id);
+
+  if (bundle.node_id !== prevNodeId) {
+    setPrevNodeId(bundle.node_id);
+    setShowMasterySummary(false);
+    setExtraRepsMode(false);
+  }
+
+  if (problemKey !== prevProblemKey) {
+    setPrevProblemKey(problemKey);
+    const withWe = Boolean(bundle.worked_example);
+    const withLesson =
+      withWe || Boolean(bundle.lesson_markdown) || hasBlueprintLesson;
+    const alreadyCompletedThisKp =
+      completedKpKeys.includes(kpKey) || kpQuestionsCompleted > 0;
+    const alreadySeenNodeLesson =
+      seenLessonNodeKeys.includes(nodeLessonKey) || kpQuestionsCompleted > 0;
+
+    if (withWe && alreadyCompletedThisKp) {
+      if (!completedKpKeys.includes(kpKey)) {
+        setCompletedKpKeys((prev) => [...prev, kpKey]);
+      }
+      setStage("STAGE_3_PRACTICE");
+      setFadedStatus("CORRECT");
+    } else if (withWe) {
+      setStage("STAGE_2_FADED_STEP");
+      setFadedInput("");
+      setFadedChips([]);
+      setFadedLowerBound("");
+      setFadedUpperBound("");
+      setFadedMultiPartValues([]);
+      setFadedStatus("IDLE");
+    } else {
+      setStage("STAGE_3_PRACTICE");
+    }
+
+    // Show Study Cards / Full Lesson Notes automatically at the start of Stage 1 ONLY.
+    // Advancing to Stage 2, 3, or 4 stays in Practice / Worked Example mode.
+    if (withLesson && bundle.cognitive_level === 1 && !alreadySeenNodeLesson) {
+      setSeenLessonNodeKeys((prev) =>
+        prev.includes(nodeLessonKey) ? prev : [...prev, nodeLessonKey]
+      );
+      setStageMode("lesson");
+      setIsNotebookCollapsed(false);
+    } else {
+      setStageMode("practice");
+    }
+
+    setHintTier(0);
+    setGlossaryToken(null);
+    setPracticeInput("");
+    setSelectedChips([]);
+    setLowerBound("");
+    setUpperBound("");
+    setSelectedMcqOptionId("");
+    setSelectedMcqLabel("");
+    setMultiPartValues(Array(Math.max(2, bundle.expected_arity || 2)).fill(""));
+    setSelectedReasonCode("");
+    setReasonQuery("");
+    setSubmitResult(null);
+    setNetworkError(null);
+    setGodModeNotice(null);
+  }
+
+  useEffect(() => {
+    if (stageMode !== "practice") return;
+    if (stage === "STAGE_2_FADED_STEP" && fadedStatus === "IDLE") {
+      setTimeout(() => {
+        fadedInputRef.current?.focus();
+      }, 60);
+    } else if (stage === "STAGE_3_PRACTICE") {
+      if (timedProblemKeyRef.current !== problemKey) {
+        timedProblemKeyRef.current = problemKey;
+        problemStartTimeRef.current = Date.now();
+      }
+      setTimeout(() => {
+        if (uiInputType === "two_box_bounds") {
+          lowerBoundInputRef.current?.focus();
+        } else if (uiInputType === "multi_part_inputs") {
+          firstMultiPartRef.current?.focus();
+        } else if (uiInputType === "multi_line_steps") {
+          practiceTextareaRef.current?.focus();
+        } else if (uiInputType === "math_input") {
+          practiceInputRef.current?.focus();
+        }
+      }, 60);
+    }
+  }, [stageMode, stage, fadedStatus, problemKey, uiInputType]);
+
+  const insertIntoInput = (
+    inputRef: React.RefObject<HTMLInputElement | HTMLTextAreaElement | null>,
+    currentVal: string,
+    setVal: React.Dispatch<React.SetStateAction<string>>,
+    snippet: string,
+    cursorOffset: number = snippet.length
+  ) => {
+    const el = inputRef.current;
+    if (!el) {
+      setVal(currentVal + snippet);
+      return;
+    }
+
+    const start = el.selectionStart ?? currentVal.length;
+    const end = el.selectionEnd ?? currentVal.length;
+    const selectedText = currentVal.slice(start, end);
+
+    let nextValue: string;
+    let nextCursorPos: number;
+
+    if (selectedText && snippet === "()") {
+      nextValue =
+        currentVal.slice(0, start) +
+        `(${selectedText})` +
+        currentVal.slice(end);
+      nextCursorPos = start + selectedText.length + 2;
+    } else if (selectedText && snippet === "sqrt()") {
+      nextValue =
+        currentVal.slice(0, start) +
+        `sqrt(${selectedText})` +
+        currentVal.slice(end);
+      nextCursorPos = start + selectedText.length + 6;
+    } else {
+      nextValue =
+        currentVal.slice(0, start) + snippet + currentVal.slice(end);
+      nextCursorPos = start + cursorOffset;
+    }
+
+    setVal(nextValue);
+    setTimeout(() => {
+      el.focus();
+      el.setSelectionRange(nextCursorPos, nextCursorPos);
+    }, 0);
+  };
+
+  const markKpExampleDone = () => {
+    setCompletedKpKeys((prev) => (prev.includes(kpKey) ? prev : [...prev, kpKey]));
+  };
+
+  const handleProceedToPractice = () => {
+    markKpExampleDone();
+    setFadedStatus("CORRECT");
+    setStage("STAGE_3_PRACTICE");
+  };
+
+  const fadedMultiPartCount = useMemo(() => {
+    const ans = bundle.worked_example?.faded_step_canonical_answer || "";
+    if (uiInputType !== "multi_part_inputs" || !ans.includes(";")) return 0;
+    return ans.split(";").map((s) => s.trim()).filter(Boolean).length;
+  }, [bundle.worked_example, uiInputType]);
+
+  const getSerializedFadedInput = (): string => {
+    if (uiInputType === "multi_select_chips") {
+      return NUMBER_SET_CHIPS.map((c) => c.value)
+        .filter((v) => fadedChips.includes(v))
+        .join("; ");
+    }
+    if (uiInputType === "two_box_bounds") {
+      const lo = fadedLowerBound.trim();
+      const hi = fadedUpperBound.trim();
+      return lo && hi ? `${lo}; ${hi}` : "";
+    }
+    if (uiInputType === "multi_part_inputs" && fadedMultiPartCount > 1) {
+      const vals = Array.from(
+        { length: fadedMultiPartCount },
+        (_, i) => (fadedMultiPartValues[i] ?? "").trim()
+      );
+      return vals.every((v) => v.length > 0) ? vals.join("; ") : "";
+    }
+    return fadedInput.trim();
+  };
+
+  const handleFadedStepSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bundle.worked_example || fadedStatus === "CORRECT") {
+      handleProceedToPractice();
+      return;
+    }
+
+    const submittedFaded = getSerializedFadedInput();
+    const isMatch = isFadedStepAnswerCorrect(
+      submittedFaded,
+      bundle.worked_example.faded_step_canonical_answer,
+      {
+        gradingMode: bundle.grading_mode,
+        uiInputType,
+      }
+    );
+
+    if (isMatch) {
+      markKpExampleDone();
+      setFadedStatus("CORRECT");
+      setTimeout(() => {
+        startPracticeBtnRef.current?.focus();
+      }, 50);
+    } else {
+      setFadedStatus("INCORRECT");
+    }
+  };
+
+  const handleInspectorAutoFill = async () => {
+    if (isAutoFilling) return;
+    setGodModeNotice(null);
+
+    // If currently in Full Lesson mode, drop straight into practice/faded step so the filled input is visible.
+    if (stageMode === "lesson") {
+      setStageMode("practice");
+    }
+
+    // Stage 2 (Faded Step): populate directly from workedExample.faded_step_canonical_answer
+    if (!isPracticeStage && bundle.worked_example && fadedStatus !== "CORRECT") {
+      const canon = formatSaDecimalInput(
+        bundle.worked_example.faded_step_canonical_answer
+      );
+      setFadedInput(canon);
+      if (uiInputType === "multi_select_chips") {
+        setFadedChips(Array.from(normalizeSetTokens(canon)));
+      } else if (uiInputType === "two_box_bounds") {
+        const parts = canon.split(/[;,\s]+/).filter(Boolean);
+        setFadedLowerBound(parts[0] ?? "");
+        setFadedUpperBound(parts[1] ?? "");
+      } else if (uiInputType === "multi_part_inputs" && fadedMultiPartCount > 1) {
+        const parts = canon.split(";").map((s) => s.trim());
+        setFadedMultiPartValues(parts);
+      }
+      setFadedStatus("IDLE");
+      setGodModeNotice("Auto-filled Worked Example step.");
+      return;
+    }
+
+    if (!bundle.problem_instance_id) return;
+    setIsAutoFilling(true);
+    try {
+      const resolvedApiBase = apiBaseUrl || getApiBaseUrl();
+      const res = await fetch(
+        `${resolvedApiBase}/v1/practice/inspector/answer?problem_instance_id=${encodeURIComponent(
+          bundle.problem_instance_id
+        )}`,
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+        }
+      );
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data: {
+        ui_input_type?: string;
+        canonical_answers: string[];
+        raw_input: string;
+        correct_option_id?: string | null;
+        correct_option_label?: string | null;
+        expected_reason_code?: string | null;
+      } = await res.json();
+
+      let filledDisplay = formatSaDecimalInput(data.raw_input || "");
+      if (uiInputType === "multi_select_chips") {
+        setSelectedChips(
+          Array.from(normalizeSetTokens(data.canonical_answers.join("; ")))
+        );
+      } else if (uiInputType === "two_box_bounds") {
+        setLowerBound(data.canonical_answers[0] ?? "");
+        setUpperBound(data.canonical_answers[1] ?? "");
+      } else if (uiInputType === "single_select_mcq") {
+        const opts = bundle.mc_options || [];
+        const matched =
+          opts.find(
+            (o) =>
+              data.correct_option_id &&
+              o.option_id.toUpperCase() === data.correct_option_id.toUpperCase()
+          ) ||
+          opts.find(
+            (o) =>
+              normalizeChoiceLabel(o.label_sa_latex) ===
+              normalizeChoiceLabel(
+                data.correct_option_label || data.raw_input || ""
+              )
+          );
+        if (matched) {
+          setSelectedMcqOptionId(matched.option_id);
+          setSelectedMcqLabel(matched.label_sa_latex);
+          filledDisplay = matched.label_sa_latex;
+        } else {
+          const fallbackLabel = data.correct_option_label || data.raw_input;
+          setSelectedMcqLabel(fallbackLabel);
+          filledDisplay = fallbackLabel;
+        }
+      } else if (uiInputType === "multi_part_inputs") {
+        const expectedLen = Math.max(
+          multiPartFields.length,
+          data.canonical_answers.length
+        );
+        const formattedParts = Array.from({ length: expectedLen }, (_, idx) =>
+          formatSaDecimalInput(data.canonical_answers[idx] ?? "")
+        );
+        setMultiPartValues(formattedParts);
+        filledDisplay = formattedParts.join("; ");
+      } else if (uiInputType === "multi_line_steps") {
+        const expectedCount =
+          multiLineGuide?.expectedSteps ||
+          bundle.expected_arity ||
+          data.canonical_answers.length;
+        const lines = data.canonical_answers
+          .map((s) => formatSaDecimalInput(s.trim()))
+          .filter(Boolean)
+          .slice(0, expectedCount);
+        if (lines.length > 0) {
+          const last = lines[lines.length - 1];
+          if (!last.includes("=")) {
+            lines[lines.length - 1] = `x = ${last}`;
+          }
+        }
+        filledDisplay = lines.join("; ");
+        setPracticeInput(lines.join("\n"));
+      } else {
+        const formatted = formatSaDecimalInput(data.raw_input || "");
+        filledDisplay = formatted;
+        setPracticeInput(formatted);
+      }
+      if (data.expected_reason_code) {
+        setSelectedReasonCode(data.expected_reason_code);
+      }
+      setGodModeNotice(`Auto-filled: ${filledDisplay}`);
+    } catch {
+      setGodModeNotice("Could not fetch canonical answer from backend.");
+    } finally {
+      setIsAutoFilling(false);
+    }
+  };
+
+  const handleInspectorMasterClick = async () => {
+    if (!onInstantMasterNode || isMasteringNode) return;
+    setIsMasteringNode(true);
+    setGodModeNotice(null);
+    try {
+      await onInstantMasterNode();
+      setGodModeNotice(`Mastered ${bundle.node_id} & unlocked successors.`);
+    } catch {
+      setGodModeNotice("Could not master node.");
+    } finally {
+      setIsMasteringNode(false);
+    }
+  };
+
+  const submitPracticePayload = async (rawInputValue: string) => {
+    if (!rawInputValue.trim() || isSubmitting) return;
+
+    setIsSubmitting(true);
+    setNetworkError(null);
+
+    const nowMs = Date.now();
+    const rawElapsed =
+      problemStartTimeRef.current !== null
+        ? nowMs - problemStartTimeRef.current
+        : 0;
+    const responseTimeMs = Math.max(0, Math.round(rawElapsed));
+    const eventId =
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : "00000000-0000-4000-8000-" +
+          Math.random().toString(16).substring(2, 14).padEnd(12, "0");
+
+    try {
+      const resolvedApiBase = apiBaseUrl || getApiBaseUrl();
+      const res = await fetch(`${resolvedApiBase}/v1/practice/submit`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          learner_id: learnerId,
+          problem_instance_id: bundle.problem_instance_id,
+          raw_input: rawInputValue.trim(),
+          reason_code: selectedReasonCode || null,
+          response_time_ms: responseTimeMs,
+          event_id: eventId,
+          client_timestamp: new Date().toISOString(),
+        }),
+      });
+
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(
+          errBody.detail || `Server responded with status ${res.status}`
+        );
+      }
+
+      const data: PracticeSubmitResponse = await res.json();
+      setSubmitResult(data);
+      problemStartTimeRef.current = Date.now();
+
+      if (onSubmissionEvaluated) {
+        onSubmissionEvaluated(data, rawInputValue.trim());
+      }
+
+      if (data.evaluation_status === "CORRECT") {
+        markKpExampleDone();
+        setFadedStatus("CORRECT");
+        setTimeout(() => {
+          nextProblemBtnRef.current?.focus();
+        }, 60);
+      } else if (data.sub_step_verified) {
+        setPracticeInput("");
+        setTimeout(() => {
+          if (uiInputType === "multi_line_steps") {
+            practiceTextareaRef.current?.focus();
+          } else {
+            practiceInputRef.current?.focus();
+          }
+        }, 60);
+      } else if (uiInputType === "multi_line_steps") {
+        // Preserve multi-line working so the learner can inspect and edit steps in place.
+        setTimeout(() => {
+          practiceTextareaRef.current?.focus();
+        }, 60);
+      } else if (uiInputType === "math_input") {
+        // Keep the learner's input intact (especially on trap diagnostics) so they
+        // can inspect and edit their expression without losing context.
+        setTimeout(() => {
+          practiceInputRef.current?.focus();
+        }, 60);
+      }
+    } catch (err) {
+      setNetworkError(
+        err instanceof Error
+          ? err.message
+          : "Unable to reach the Axiom grading server."
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const getSerializedPracticeInput = (): string => {
+    switch (uiInputType) {
+      case "multi_select_chips": {
+        const ordered = NUMBER_SET_CHIPS.map((c) => c.value).filter((v) =>
+          selectedChips.includes(v)
+        );
+        return ordered.join("; ");
+      }
+      case "two_box_bounds": {
+        const lo = lowerBound.trim();
+        const hi = upperBound.trim();
+        return lo && hi ? `${lo}; ${hi}` : "";
+      }
+      case "single_select_mcq":
+        return selectedMcqLabel.trim();
+      case "multi_part_inputs": {
+        const expectedCount = multiPartFields.length;
+        const vals = Array.from(
+          { length: expectedCount },
+          (_, idx) => (multiPartValues[idx] ?? "").trim()
+        );
+        return vals.every((v) => v.length > 0) ? vals.join("; ") : "";
+      }
+      case "multi_line_steps": {
+        const lines = practiceInput
+          .replace(/\r\n/g, "\n")
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean);
+        return lines.join("\n");
+      }
+      case "math_input":
+      default:
+        return practiceInput.trim();
+    }
+  };
+
+  const canSubmitPractice = Boolean(getSerializedPracticeInput());
+
+  const handlePracticeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const serialized = getSerializedPracticeInput();
+    if (!serialized) return;
+    await submitPracticePayload(serialized);
+  };
+
+  const handleSkipDiagnostic = async () => {
+    await submitPracticePayload("SKIPPED_DIAGNOSTIC");
+  };
+
+  const workedExample = bundle.worked_example;
+  const isPracticeStage = stage === "STAGE_3_PRACTICE";
+  const isPracticeInputDisabled =
+    isSubmitting || submitResult?.evaluation_status === "CORRECT";
+
+  const fadedEquationLatex = workedExample
+    ? buildDynamicFadedPromptLatex(
+        workedExample.faded_step_prompt_latex,
+        fadedInput,
+        fadedStatus,
+        workedExample.faded_step_canonical_answer
+      )
+    : "";
+
+  const handleFadedToolbarInsert = (snippet: string, offset?: number) => {
+    insertIntoInput(
+      fadedInputRef,
+      fadedInput,
+      setFadedInput,
+      snippet,
+      offset
+    );
+    if (fadedStatus === "INCORRECT") {
+      setFadedStatus("IDLE");
+    }
+  };
+
+  const handlePracticeToolbarInsert = (snippet: string, offset?: number) => {
+    const targetRef =
+      uiInputType === "multi_line_steps" ? practiceTextareaRef : practiceInputRef;
+    insertIntoInput(
+      targetRef,
+      practiceInput,
+      setPracticeInput,
+      snippet,
+      offset
+    );
+  };
+
+  const currentRoundCorrect = Boolean(
+    submitResult?.evaluation_status === "CORRECT" &&
+      submitResult?.counted_for_mastery
+  );
+
+
+  const isTransferProblem = bundle.fsm_state === "S3_TRANSFER_PROBLEM";
+  const activeQNum = Math.min(effectiveKpTarget, kpQuestionsCompleted + 1);
+
+  const { completedMicroSteps, totalMicroSteps } = computeNodeProgressStats({
+    activeKp: bundle.cognitive_level,
+    highestUnlockedKp,
+    kpPassesByKp,
+    kpQuestionsCompleted,
+    kpQuestionsTarget: effectiveKpTarget,
+    stage,
+    fadedStatus,
+    currentRoundCorrect,
+    inspector,
+  });
+
+  const isReviewMode = reviewReturnKp !== null && reviewReturnKp !== undefined;
+  const isNodeMasteredNow =
+    !extraRepsMode &&
+    !isReviewMode &&
+    (Boolean(submitResult?.node_mastered) ||
+      (bundle.cognitive_level === 4 && completedMicroSteps >= totalMicroSteps));
+
+  // --- Teacher's Notebook wiring -------------------------------------------
+  const twinExample = bundle.twin_example ?? null;
+  const hasNotebook = Boolean(
+    workedExample ||
+      twinExample ||
+      bundle.visual_payload ||
+      bundle.lesson_markdown ||
+      hasBlueprintLesson
+  );
+  const phase: NotebookPhase = !isPracticeStage
+    ? "I_DO"
+    : kpQuestionsCompleted === 0 && !submitResult
+    ? "WE_DO"
+    : "YOU_DO";
+  const topicTitle =
+    workedExample?.notebook_title ||
+    topicTitleProp ||
+    (workedExample ? "Worked Examples" : "Diagram");
+  const isLessonMode = stageMode === "lesson" && hasNotebook;
+  const notebookCols = "42fr 58fr";
+
+  // 4-tier elastic scaffolding. Hint 1 is action-oriented (never repeats Key Rule).
+  const pinnedSource = twinExample ?? workedExample ?? null;
+  const pinnedNotebookEx = pinnedSource
+    ? toNotebookExample(pinnedSource, bundle.cognitive_level, topicTitle)
+    : null;
+  const firstStep: NotebookStep | undefined = pinnedNotebookEx?.steps[0];
+  const hintTexts: string[] = [
+    firstStep?.margin_badge
+      ? `Start with Step 1 of the notebook example: ${firstStep.margin_badge.text} — apply that first move to your numbers.`
+      : "Look at Step 1 in the Teacher's Notebook and apply that same first operation to your question's numbers.",
+    submitResult?.socratic_prompt ||
+      firstStep?.explanation_short ||
+      "Write down the intermediate expression before simplifying to your final answer.",
+    firstStep
+      ? `Mirror Step 1 from the pinned example: ${firstStep.step_latex}`
+      : "Match each piece of your question to the pinned worked example line by line.",
+    "Every step of the pinned worked example is now open on the left (including the final answer format). Follow the same steps with your numbers.",
+  ];
+
+  const handleNextHint = () => {
+    const next = Math.min(4, hintTier + 1);
+    setHintTier(next);
+    if (next === 4) {
+      setIsNotebookCollapsed(false);
+    }
+  };
+
+  const proseTokens = bundle.eal_tokens ?? null;
+
+  const hideNotebookForMastery =
+    showMasterySummary && isPracticeStage && !isLessonMode;
+  const notebookVisible =
+    hasNotebook &&
+    !hideNotebookForMastery &&
+    (isLessonMode || !isNotebookCollapsed);
+  const gridStyle = {
+    "--nb-cols": notebookVisible ? notebookCols : "1fr",
+  } as React.CSSProperties;
+  const gridClass =
+    "grid grid-cols-1 gap-4 items-start md:[grid-template-columns:var(--nb-cols)] md:transition-[grid-template-columns] md:duration-300";
+
+  const notebookEl = notebookVisible ? (
+    <div
+      className={
+        isLessonMode
+          ? "w-full rounded-2xl"
+          : isNarrow
+          ? "sticky top-0 z-20 max-h-[42vh] overflow-y-auto scroll-pt-3 rounded-2xl shadow-md pt-0.5"
+          : "md:sticky md:top-3 md:max-h-[calc(100vh-1.5rem)] md:overflow-y-auto md:scroll-pt-3 rounded-2xl pt-0.5"
+      }
+    >
+      <TeachersNotebook
+        nodeId={bundle.node_id}
+        activeKp={bundle.cognitive_level}
+        highestUnlockedKp={highestUnlockedKp}
+        phase={phase}
+        topicTitle={topicTitle}
+        apiBaseUrl={apiBaseUrl}
+        seed={seed}
+        theme={theme}
+        workedExample={workedExample}
+        twinExample={twinExample}
+        lessonMarkdown={bundle.lesson_markdown}
+        hasBlueprintLesson={hasBlueprintLesson || Boolean(bundle.lesson_markdown)}
+        visualPayload={bundle.visual_payload}
+        glossaryToken={glossaryToken}
+        onCloseGlossary={() => setGlossaryToken(null)}
+        compactTabs={isNarrow}
+        forceRevealAll={hintTier >= 4 || (!isLessonMode && !isPracticeStage)}
+        stageMode={isLessonMode ? "lesson" : "practice"}
+        onExitLesson={isLessonMode ? () => setStageMode("practice") : undefined}
+        exitLessonLabel={
+          !isPracticeStage ? "Try Final Step →" : "Start Practice →"
+        }
+        onReviewLesson={
+          !isLessonMode && (hasWorkedExample || hasLessonContent)
+            ? () => {
+                setIsNotebookCollapsed(false);
+                setStageMode("lesson");
+              }
+            : undefined
+        }
+        onCollapse={
+          !isLessonMode && !inspector
+            ? () => setIsNotebookCollapsed(true)
+            : undefined
+        }
+      />
+    </div>
+  ) : null;
+
+  const showInspectorBar = inspector && seed !== undefined;
+  const expandBtn = (
+    <button
+      type="button"
+      onClick={() => setIsNotebookCollapsed((c) => !c)}
+      aria-expanded={!isNotebookCollapsed}
+      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition cursor-pointer ${
+        isSlate
+          ? "border-slate-700 bg-slate-800 text-slate-200 hover:border-indigo-400 hover:text-white"
+          : "border-slate-200 bg-white text-slate-700 hover:border-indigo-200 hover:bg-indigo-50/60 hover:text-indigo-800"
+      }`}
+    >
+      {isNotebookCollapsed ? "Expand Notebook" : "Collapse Notebook"}
+    </button>
+  );
+
+  const earnedXpTotal = submitResult?.total_xp ?? totalXp ?? 0;
+
+  return (
+    <div
+      className={`antialiased selection:bg-indigo-100 selection:text-indigo-900 py-3 px-4 sm:px-6 ${
+        isSlate
+          ? "bg-slate-950 text-slate-100"
+          : "bg-[#FAFAFA] text-slate-900"
+      }`}
+    >
+      <div
+        className={`mx-auto space-y-3 transition-all duration-200 ${
+          isLessonMode
+            ? "max-w-4xl"
+            : notebookVisible
+            ? "max-w-7xl"
+            : !isPracticeStage
+            ? "max-w-5xl"
+            : "max-w-2xl"
+        }`}
+      >
+        {/* Dynamic Segmented Node Progress Header */}
+        <NodeProgressHeader
+          nodeId={bundle.node_id}
+          macroStrand={bundle.macro_strand}
+          activeKp={bundle.cognitive_level}
+          highestUnlockedKp={highestUnlockedKp}
+          kpPassesByKp={kpPassesByKp}
+          reviewReturnKp={reviewReturnKp}
+          onSelectKpForReview={onSelectKpForReview}
+          stage={stage}
+          fadedStatus={fadedStatus}
+          kpQuestionsCompleted={kpQuestionsCompleted}
+          kpQuestionsTarget={effectiveKpTarget}
+          streakResetPolicy={effectiveStreakResetPolicy}
+          calculatorPolicy={effectiveCalculatorPolicy}
+          currentRoundCorrect={currentRoundCorrect}
+          isTransferProblem={isTransferProblem}
+          inspector={inspector}
+          dark={isSlate}
+        />
+
+        {inspector && (
+          <div
+            data-testid="inspector-god-mode-bar"
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+              isSlate
+                ? "border-indigo-700/60 bg-slate-900/90 text-slate-200"
+                : "border-indigo-200/80 bg-indigo-50/55 text-slate-800"
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider ${
+                  isSlate
+                    ? "bg-indigo-600 text-white"
+                    : "bg-indigo-600 text-white"
+                }`}
+              >
+                God Mode
+              </span>
+              {showInspectorBar && (
+                <span className="text-[11px] font-mono text-slate-400 mr-1">
+                  Seed: {seed}
+                </span>
+              )}
+
+              <button
+                type="button"
+                disabled={isAutoFilling || isSubmitting}
+                onClick={handleInspectorAutoFill}
+                className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 ${
+                  isSlate
+                    ? "border-emerald-700 bg-emerald-950/70 text-emerald-200 hover:bg-emerald-900/80"
+                    : "border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"
+                }`}
+              >
+                {isAutoFilling ? "Filling..." : "Auto-Fill Answer"}
+              </button>
+
+              {onSkipQuestion && (
+                <button
+                  type="button"
+                  onClick={onSkipQuestion}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                    isSlate
+                      ? "border-slate-700 bg-slate-800 text-slate-200 hover:border-indigo-400"
+                      : "border-slate-300 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50"
+                  }`}
+                >
+                  Skip Question &rarr;
+                </button>
+              )}
+
+              {onJumpToStage && (
+                <div
+                  className="inline-flex items-center gap-1 ml-0.5"
+                  role="group"
+                  aria-label="Jump to stage"
+                >
+                  <span className="text-[11px] text-slate-400">Stage:</span>
+                  {[1, 2, 3, 4].map((sNum) => (
+                    <button
+                      key={sNum}
+                      type="button"
+                      onClick={() => onJumpToStage(sNum)}
+                      className={`rounded-md border px-2 py-0.5 text-[11px] font-bold transition cursor-pointer ${
+                        bundle.cognitive_level === sNum
+                          ? "border-indigo-500 bg-indigo-600 text-white"
+                          : isSlate
+                          ? "border-slate-700 bg-slate-800 text-slate-300 hover:border-indigo-400"
+                          : "border-slate-300 bg-white text-slate-700 hover:border-indigo-300"
+                      }`}
+                    >
+                      S{sNum}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {onInstantMasterNode && (
+                <button
+                  type="button"
+                  disabled={isMasteringNode}
+                  onClick={handleInspectorMasterClick}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 ${
+                    isSlate
+                      ? "border-amber-700 bg-amber-950/70 text-amber-200 hover:bg-amber-900/80"
+                      : "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                  }`}
+                >
+                  {isMasteringNode ? "Mastering..." : "Instant Master Node"}
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {godModeNotice && (
+                <span
+                  className={`text-[11px] font-medium ${
+                    isSlate ? "text-emerald-300" : "text-emerald-700"
+                  }`}
+                >
+                  {godModeNotice}
+                </span>
+              )}
+              {hasNotebook && !isLessonMode && !hideNotebookForMastery && expandBtn}
+            </div>
+          </div>
+        )}
+
+        {isReviewMode && (
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold ${
+              isSlate
+                ? "border-amber-700/70 bg-amber-950/50 text-amber-200"
+                : "border-amber-200 bg-amber-50 text-amber-900"
+            }`}
+          >
+            <span>
+              Reviewing{" "}
+              {inspector
+                ? `KP ${bundle.cognitive_level} (Stage ${bundle.cognitive_level})`
+                : STAGE_LABELS[bundle.cognitive_level] ||
+                  `Stage ${bundle.cognitive_level}`}
+            </span>
+            <button
+              type="button"
+              onClick={() => onExitReviewMode?.()}
+              className={`rounded-lg px-2.5 py-1 text-xs font-bold transition cursor-pointer ${
+                isSlate
+                  ? "bg-amber-600 text-white hover:bg-amber-500"
+                  : "bg-amber-900 text-white hover:bg-amber-800"
+              }`}
+            >
+              Return to Current Stage &rarr;
+            </button>
+          </div>
+        )}
+
+        {/* ===================================================================
+            PHASE 1: FULL-STAGE GUIDED LESSON (CENTERED NOTEBOOK)
+           =================================================================== */}
+        {isLessonMode && (
+          <section aria-label="Guided Lesson" className="w-full">
+            {notebookEl}
+          </section>
+        )}
+
+        {/* ===================================================================
+            MODE A: SIDE-BY-SIDE CONCEPT & FADED WORKED EXAMPLE STAGE (STAGE 2)
+           =================================================================== */}
+        {!isLessonMode && !isPracticeStage && workedExample && (
+          <section
+            aria-label="Concept and Faded Worked Example"
+            className={gridClass}
+            style={gridStyle}
+          >
+            {/* Left: persistent Teacher's Notebook (I Do — expanded) */}
+            {notebookEl}
+
+            {/* Right: Interactive "Your Turn" Faded Step Box */}
+            <div
+              className={`rounded-2xl border p-4 sm:p-5 transition-all shadow-xs ${
+                fadedStatus === "CORRECT"
+                  ? isSlate
+                    ? "bg-emerald-950/40 border-emerald-700"
+                    : "bg-emerald-50/60 border-emerald-300"
+                  : fadedStatus === "INCORRECT"
+                  ? isSlate
+                    ? "bg-amber-950/40 border-amber-700"
+                    : "bg-amber-50/50 border-amber-200"
+                  : isSlate
+                  ? "bg-slate-900 border-slate-700"
+                  : "bg-white border-indigo-200"
+              }`}
+            >
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2 border-b pb-2.5 mb-3 ${
+                  isSlate ? "border-slate-800" : "border-slate-100"
+                }`}
+              >
+                <span
+                  className={`text-xs font-bold tracking-wide ${
+                    isSlate ? "text-indigo-300" : "text-indigo-700"
+                  }`}
+                >
+                  Your Turn: Complete the Final Step
+                </span>
+                <div className="flex items-center gap-2">
+                  {!inspector && isNotebookCollapsed && hasNotebook && expandBtn}
+                  {fadedStatus === "CORRECT" ? (
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                        isSlate
+                          ? "bg-emerald-900 text-emerald-200"
+                          : "bg-emerald-100 text-emerald-800"
+                      }`}
+                    >
+                      &#10003; Step Verified
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleProceedToPractice}
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                        isSlate
+                          ? "border-slate-700 bg-slate-800 text-slate-300 hover:border-indigo-500 hover:text-white"
+                          : "border-slate-200 bg-slate-50 text-slate-600 hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700"
+                      }`}
+                    >
+                      Skip to Practice &rarr;
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div
+                className={`rounded-xl border px-4 py-3 text-base sm:text-lg font-medium mb-3 overflow-x-auto max-w-full ${
+                  isSlate
+                    ? "bg-slate-800/80 border-slate-700 text-slate-100"
+                    : "bg-slate-50/80 border-slate-200/70 text-slate-900"
+                }`}
+              >
+                <SaLatexMath content={sanitizeLatexForSaMath(fadedEquationLatex)} />
+              </div>
+
+              {fadedStatus !== "CORRECT" ? (
+                <form onSubmit={handleFadedStepSubmit} className="space-y-2.5">
+                  {uiInputType === "multi_select_chips" ? (
+                    <div
+                      className="space-y-2.5"
+                      data-testid="faded-widget-multi-select-chips"
+                    >
+                      <p
+                        className={`text-xs font-medium ${
+                          isSlate ? "text-slate-400" : "text-slate-500"
+                        }`}
+                      >
+                        Select all number sets that apply for the worked example:
+                      </p>
+                      <div
+                        role="group"
+                        aria-label="Worked example number set classifications"
+                        className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+                      >
+                        {NUMBER_SET_CHIPS.map((chip) => {
+                          const isSelected = fadedChips.includes(chip.value);
+                          return (
+                            <button
+                              key={chip.value}
+                              type="button"
+                              aria-pressed={isSelected}
+                              onClick={() => {
+                                setFadedChips((prev) => {
+                                  const next = prev.includes(chip.value)
+                                    ? prev.filter((v) => v !== chip.value)
+                                    : [...prev, chip.value];
+                                  setFadedInput(
+                                    NUMBER_SET_CHIPS.map((c) => c.value)
+                                      .filter((v) => next.includes(v))
+                                      .join("; ")
+                                  );
+                                  return next;
+                                });
+                                if (fadedStatus === "INCORRECT") {
+                                  setFadedStatus("IDLE");
+                                }
+                              }}
+                              className={`flex flex-col items-center justify-center rounded-xl border px-2.5 py-2 text-center transition cursor-pointer ${
+                                isSelected
+                                  ? isSlate
+                                    ? "border-indigo-400 bg-indigo-600/30 text-white ring-2 ring-indigo-400/50"
+                                    : "border-indigo-600 bg-indigo-50 text-indigo-950 ring-2 ring-indigo-300"
+                                  : isSlate
+                                  ? "border-slate-700 bg-slate-800/80 text-slate-200 hover:border-indigo-500/70"
+                                  : "border-slate-200 bg-white text-slate-800 hover:border-indigo-300 hover:bg-indigo-50/40"
+                              }`}
+                            >
+                              <span className="text-sm font-bold leading-snug">
+                                <SaLatexMath content={chip.latex} />
+                              </span>
+                              <span className="text-[10px] font-medium text-slate-400 mt-0.5">
+                                {chip.subtitle}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={!getSerializedFadedInput()}
+                        className="w-full inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                      >
+                        Check Step
+                      </button>
+                    </div>
+                  ) : uiInputType === "two_box_bounds" ? (
+                    <div
+                      className="space-y-2.5"
+                      data-testid="faded-widget-two-box-bounds"
+                    >
+                      <div className="flex flex-wrap items-center justify-center gap-3">
+                        <div className="flex flex-col items-center gap-1">
+                          <label
+                            htmlFor="faded-bounds-lower"
+                            className="text-[11px] font-bold uppercase tracking-wider text-slate-400"
+                          >
+                            Lower
+                          </label>
+                          <input
+                            id="faded-bounds-lower"
+                            type="text"
+                            inputMode="numeric"
+                            value={fadedLowerBound}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              setFadedLowerBound(v);
+                              setFadedInput(
+                                v.trim() && fadedUpperBound.trim()
+                                  ? `${v.trim()}; ${fadedUpperBound.trim()}`
+                                  : v
+                              );
+                              if (fadedStatus === "INCORRECT") {
+                                setFadedStatus("IDLE");
+                              }
+                            }}
+                            placeholder="e.g. 3"
+                            className={`w-24 rounded-xl border px-3 py-2 text-center font-mono text-base font-bold focus:outline-hidden focus:ring-2 ${
+                              isSlate
+                                ? "border-slate-600 bg-slate-950 text-slate-100 focus:border-indigo-400"
+                                : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600"
+                            }`}
+                          />
+                        </div>
+                        <span className="text-lg font-bold text-slate-400 pt-4">
+                          &lt;
+                        </span>
+                        <div className="mt-4 text-base font-bold">
+                          <SaLatexMath
+                            content={extractSurdLatexFromPrompt(
+                              workedExample.example_prompt_sa_latex
+                            )}
+                          />
+                        </div>
+                        <span className="text-lg font-bold text-slate-400 pt-4">
+                          &lt;
+                        </span>
+                        <div className="flex flex-col items-center gap-1">
+                          <label
+                            htmlFor="faded-bounds-upper"
+                            className="text-[11px] font-bold uppercase tracking-wider text-slate-400"
+                          >
+                            Upper
+                          </label>
+                          <input
+                            id="faded-bounds-upper"
+                            type="text"
+                            inputMode="numeric"
+                            value={fadedUpperBound}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              setFadedUpperBound(v);
+                              setFadedInput(
+                                fadedLowerBound.trim() && v.trim()
+                                  ? `${fadedLowerBound.trim()}; ${v.trim()}`
+                                  : v
+                              );
+                              if (fadedStatus === "INCORRECT") {
+                                setFadedStatus("IDLE");
+                              }
+                            }}
+                            placeholder="e.g. 4"
+                            className={`w-24 rounded-xl border px-3 py-2 text-center font-mono text-base font-bold focus:outline-hidden focus:ring-2 ${
+                              isSlate
+                                ? "border-slate-600 bg-slate-950 text-slate-100 focus:border-indigo-400"
+                                : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600"
+                            }`}
+                          />
+                        </div>
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={!getSerializedFadedInput()}
+                        className="w-full inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                      >
+                        Check Step
+                      </button>
+                    </div>
+                  ) : uiInputType === "multi_part_inputs" &&
+                    fadedMultiPartCount > 1 ? (
+                    <div
+                      className="space-y-2"
+                      data-testid="faded-widget-multi-part-inputs"
+                    >
+                      {Array.from(
+                        { length: fadedMultiPartCount },
+                        (_, idx) => {
+                          const letter = String.fromCharCode(97 + idx);
+                          const val = fadedMultiPartValues[idx] ?? "";
+                          return (
+                            <div
+                              key={letter}
+                              className="flex items-center gap-2"
+                            >
+                              <label
+                                htmlFor={`faded-mp-${letter}`}
+                                className="w-8 font-mono text-xs font-bold text-indigo-500"
+                              >
+                                ({letter})
+                              </label>
+                              <input
+                                id={`faded-mp-${letter}`}
+                                type="text"
+                                value={val}
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  setFadedMultiPartValues((prev) => {
+                                    const copy = Array.from(
+                                      { length: fadedMultiPartCount },
+                                      (_, i) => prev[i] ?? ""
+                                    );
+                                    copy[idx] = nextVal;
+                                    setFadedInput(
+                                      copy.map((v) => v.trim()).join("; ")
+                                    );
+                                    return copy;
+                                  });
+                                  if (fadedStatus === "INCORRECT") {
+                                    setFadedStatus("IDLE");
+                                  }
+                                }}
+                                placeholder={`Part (${letter}) value...`}
+                                autoComplete="off"
+                                spellCheck={false}
+                                className={`flex-1 rounded-xl border px-3 py-2 font-mono text-sm placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
+                                  isSlate
+                                    ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-indigo-400"
+                                    : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600"
+                                }`}
+                              />
+                            </div>
+                          );
+                        }
+                      )}
+                      <button
+                        type="submit"
+                        disabled={!getSerializedFadedInput()}
+                        className="w-full inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                      >
+                        Check Step
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <MathInputToolbar
+                        disabled={false}
+                        dark={isSlate}
+                        onInsertSnippet={handleFadedToolbarInsert}
+                      />
+
+                      <div className="flex flex-col gap-2">
+                        <input
+                          ref={fadedInputRef}
+                          id="faded-step-input"
+                          type="text"
+                          value={fadedInput}
+                          onChange={(e) => {
+                            setFadedInput(e.target.value);
+                            if (fadedStatus === "INCORRECT") {
+                              setFadedStatus("IDLE");
+                            }
+                          }}
+                          placeholder="Type expression for the box above (e.g. 5^7)..."
+                          autoComplete="off"
+                          spellCheck={false}
+                          className={`w-full rounded-xl border px-3.5 py-2.5 font-mono text-sm placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
+                            isSlate
+                              ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-indigo-400 focus:ring-indigo-400/25"
+                              : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600 focus:ring-indigo-600/20"
+                          }`}
+                        />
+
+                        <LiveMathPreviewBadge
+                          rawInput={fadedInput}
+                          dark={isSlate}
+                        />
+
+                        <button
+                          type="submit"
+                          disabled={!fadedInput.trim()}
+                          className="w-full inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                        >
+                          Check Step
+                        </button>
+                      </div>
+                    </>
+                  )}
+
+                  {fadedStatus === "INCORRECT" && (
+                    <div
+                      className={`rounded-lg border px-3 py-2 text-xs ${
+                        isSlate
+                          ? "bg-amber-950/60 border-amber-700 text-amber-200"
+                          : "bg-amber-50 border-amber-200/80 text-amber-900"
+                      }`}
+                    >
+                      <p className="font-medium">
+                        Not quite. Check the modelled steps on the left and
+                        apply the rule to complete the equation.
+                      </p>
+                    </div>
+                  )}
+                </form>
+              ) : (
+                <div className="space-y-3 pt-1">
+                  <p
+                    className={`text-xs sm:text-sm font-medium ${
+                      isSlate ? "text-emerald-200" : "text-emerald-900"
+                    }`}
+                  >
+                    Worked example complete! Ready for the {effectiveKpTarget}{" "}
+                    practice questions in{" "}
+                    {inspector
+                      ? `KP ${bundle.cognitive_level}`
+                      : STAGE_LABELS[bundle.cognitive_level] ||
+                        `Stage ${bundle.cognitive_level}`}
+                    .
+                  </p>
+                  <button
+                    ref={startPracticeBtnRef}
+                    type="button"
+                    onClick={handleProceedToPractice}
+                    className="w-full inline-flex items-center justify-center rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-2xs hover:bg-emerald-500 transition cursor-pointer"
+                  >
+                    Start Practice ({effectiveKpTarget} Questions) &rarr;
+                  </button>
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
+        {/* ===================================================================
+            MODE B: FOCUSED PRACTICE STAGE OR MASTERY SUMMARY CARD (STAGE 3)
+           =================================================================== */}
+        {!isLessonMode && isPracticeStage && (
+          <div className={gridClass} style={gridStyle}>
+            {/* Left: Teacher's Notebook docked at 42% (We Do / You Do) */}
+            {notebookEl}
+
+            {showMasterySummary ? (
+              <section
+                aria-label="Node Mastery Summary"
+                className={`rounded-2xl border shadow-xs p-6 space-y-5 ${
+                  isSlate
+                    ? "bg-slate-900 border-emerald-700/70 text-slate-100"
+                    : "bg-white border-emerald-200 text-slate-900"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ${
+                        isSlate
+                          ? "bg-emerald-950 text-emerald-300 border border-emerald-700"
+                          : "bg-emerald-100 text-emerald-800"
+                      }`}
+                    >
+                      &#10003; Lesson Mastered
+                    </span>
+                    <h2 className="text-xl font-extrabold pt-1">{topicTitle}</h2>
+                    {inspector && (
+                      <span className="inline-block font-mono text-xs text-slate-400">
+                        {bundle.node_id}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div
+                    className={`rounded-xl border p-3.5 ${
+                      isSlate
+                        ? "border-slate-700 bg-slate-800/70"
+                        : "border-slate-200 bg-slate-50"
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold text-slate-400">
+                      Total XP Earned
+                    </div>
+                    <div
+                      className={`text-xl font-extrabold mt-0.5 ${
+                        isSlate ? "text-indigo-300" : "text-indigo-950"
+                      }`}
+                    >
+                      {earnedXpTotal} XP
+                    </div>
+                  </div>
+                  <div
+                    className={`rounded-xl border p-3.5 ${
+                      isSlate
+                        ? "border-slate-700 bg-slate-800/70"
+                        : "border-slate-200 bg-slate-50"
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold text-slate-400">
+                      Completion
+                    </div>
+                    <div className="text-xl font-extrabold text-emerald-500 mt-0.5">
+                      100% ({totalMicroSteps} / {totalMicroSteps})
+                    </div>
+                  </div>
+                  <div
+                    className={`rounded-xl border p-3.5 ${
+                      isSlate
+                        ? "border-slate-700 bg-slate-800/70"
+                        : "border-slate-200 bg-slate-50"
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold text-slate-400">
+                      Daily Streak
+                    </div>
+                    <div className="text-xl font-extrabold text-orange-500 mt-0.5">
+                      {streakDays !== undefined
+                        ? `🔥 ${streakDays} ${streakDays === 1 ? "day" : "days"}`
+                        : "4 / 4 Stages"}
+                    </div>
+                    {streakDays !== undefined && streakFreezeActive && (
+                      <div className="text-[11px] text-sky-500 font-medium">
+                        ❄ Weekend freeze active
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  {nextUnlockedLesson && onStartNextLesson ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onStartNextLesson(nextUnlockedLesson.node_id)
+                        }
+                        className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 transition cursor-pointer"
+                      >
+                        Start Next Unlocked Lesson &rarr;
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onReturnToDashboard?.()}
+                        className={`inline-flex items-center justify-center rounded-xl border px-4 py-2.5 text-sm font-semibold transition cursor-pointer ${
+                          isSlate
+                            ? "border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
+                            : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                        }`}
+                      >
+                        Return to Learn Dashboard
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onReturnToDashboard?.()}
+                      className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 transition cursor-pointer"
+                    >
+                      Return to Learn Dashboard
+                    </button>
+                  )}
+                </div>
+
+                {nextUnlockedLesson && (
+                  <p className="text-xs text-slate-400">
+                    Up next: <span className="font-semibold">{nextUnlockedLesson.topic_title}</span>
+                  </p>
+                )}
+
+                <div
+                  className={`border-t pt-3 ${
+                    isSlate ? "border-slate-800" : "border-slate-100"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMasterySummary(false);
+                      setExtraRepsMode(true);
+                      onKeepPracticing?.();
+                    }}
+                    className="text-xs font-medium text-slate-400 hover:text-indigo-500 underline-offset-2 hover:underline cursor-pointer"
+                  >
+                    Keep Practicing (Extra Reps)
+                  </button>
+                </div>
+              </section>
+            ) : (
+              /* Primary Active Practice Card */
+              <section
+                aria-label="Practice Question"
+                className={`rounded-2xl border shadow-xs p-5 space-y-4 ${
+                  isSlate
+                    ? "bg-slate-900 border-slate-700 text-slate-100"
+                    : "bg-white border-slate-200/90 text-slate-900"
+                }`}
+              >
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 border-b pb-3 ${
+                    isSlate ? "border-slate-800" : "border-slate-100"
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    {(() => {
+                      const showTransferLabel = isTransferProblem && inspector;
+                      return (
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold ${
+                            showTransferLabel
+                              ? isSlate
+                                ? "bg-indigo-950 border-indigo-700 text-indigo-200"
+                                : "bg-indigo-50 border-indigo-200 text-indigo-800"
+                              : isSlate
+                              ? "bg-emerald-950 border-emerald-700 text-emerald-200"
+                              : "bg-emerald-50 border-emerald-200/80 text-emerald-800"
+                          }`}
+                        >
+                          <span
+                            className={`h-2 w-2 rounded-full ${
+                              showTransferLabel ? "bg-indigo-500" : "bg-emerald-500"
+                            }`}
+                          />
+                          {extraRepsMode
+                            ? "Extra Practice Rep"
+                            : showTransferLabel
+                            ? `Transfer Check (Question ${activeQNum} of ${effectiveKpTarget})`
+                            : `Practice Question ${activeQNum} of ${effectiveKpTarget}`}
+                        </span>
+                      );
+                    })()}
+
+                    {submitResult && submitResult.xp_delta > 0 && (
+                      <span
+                        className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-bold ${
+                          isSlate
+                            ? "bg-emerald-900 text-emerald-200"
+                            : "bg-emerald-100 text-emerald-800"
+                        }`}
+                      >
+                        +{submitResult.xp_delta} XP (Total:{" "}
+                        {submitResult.total_xp} XP)
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {!inspector && isNotebookCollapsed && hasNotebook && expandBtn}
+                    {phase !== "I_DO" && (
+                      <span className="text-[11px] font-semibold text-slate-400">
+                        {phase === "WE_DO" ? "We Do" : "You Do"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {!notebookVisible && (
+                  <GeometryCanvas
+                    visualPayload={bundle.visual_payload}
+                    dark={isSlate}
+                  />
+                )}
+
+                <div
+                  className={
+                    bundle.variable_ledger && bundle.variable_ledger.length > 0
+                      ? "grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_16rem] gap-4 items-start"
+                      : "space-y-4"
+                  }
+                >
+                  <div className="space-y-4 min-w-0">
+                    <div
+                      className={`text-lg sm:text-xl font-medium py-0.5 overflow-x-auto max-w-full ${
+                        isSlate ? "text-slate-100" : "text-slate-900"
+                      }`}
+                    >
+                      <EalPrompt
+                        content={sanitizeLatexForSaMath(bundle.prompt_sa_latex)}
+                        tokens={proseTokens}
+                        dark={isSlate}
+                        onSelect={(t) => {
+                          setGlossaryToken(t);
+                          setIsNotebookCollapsed(false);
+                        }}
+                      />
+                    </div>
+
+                    {bundle.proof_line_prompt && (
+                      <div
+                        className={`space-y-2.5 rounded-xl p-3.5 border ${
+                          isSlate
+                            ? "bg-slate-800/80 border-slate-700"
+                            : "bg-slate-50 border-slate-200/70"
+                        }`}
+                      >
+                        {/* CAPS: statement and formal reason share one horizontal line */}
+                        <div
+                          className="flex flex-row flex-nowrap items-baseline justify-between gap-3"
+                          data-testid="proof-line-row"
+                        >
+                          <div
+                            className={`min-w-0 flex-1 text-sm font-medium ${
+                              isSlate ? "text-slate-100" : "text-slate-800"
+                            }`}
+                          >
+                            <SaLatexMath
+                              content={
+                                bundle.proof_line_prompt.statement_template_latex
+                              }
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1 text-right text-sm">
+                            {selectedReasonCode ? (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedReasonCode("")}
+                                title="Tap to change reason"
+                                className="inline-flex items-center gap-1 rounded-full border border-indigo-300 bg-indigo-100 px-2.5 py-0.5 text-xs font-semibold text-indigo-900 cursor-pointer"
+                              >
+                                {selectedReasonCode} <span aria-hidden>×</span>
+                              </button>
+                            ) : (
+                              <span className="text-xs italic text-slate-400">
+                                reason…
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Smart Reason Pill Builder: filter, then tap — no spelling needed */}
+                        <div
+                          className={`space-y-1.5 border-t pt-2 ${
+                            isSlate ? "border-slate-700" : "border-slate-200/70"
+                          }`}
+                        >
+                          <input
+                            type="text"
+                            value={reasonQuery}
+                            onChange={(e) => setReasonQuery(e.target.value)}
+                            placeholder="Type a few letters, e.g. co-int, vert…"
+                            aria-label="Filter geometry reasons"
+                            className={`w-full rounded-lg border px-2.5 py-1.5 text-xs focus:outline-hidden ${
+                              isSlate
+                                ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-indigo-400"
+                                : "border-slate-300 bg-white text-slate-900 focus:border-slate-900"
+                            }`}
+                          />
+                          <div className="flex flex-wrap gap-1.5">
+                            {bundle.proof_line_prompt.allowed_reason_bank
+                              .filter((r) =>
+                                r
+                                  .toLowerCase()
+                                  .includes(reasonQuery.trim().toLowerCase())
+                              )
+                              .map((reason) => (
+                                <button
+                                  key={reason}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedReasonCode(reason);
+                                    setReasonQuery("");
+                                  }}
+                                  className={`rounded-full border px-2.5 py-0.5 text-xs font-medium transition cursor-pointer ${
+                                    selectedReasonCode === reason
+                                      ? "border-indigo-400 bg-indigo-100 text-indigo-900"
+                                      : isSlate
+                                      ? "border-slate-600 bg-slate-900 text-slate-200 hover:border-indigo-400"
+                                      : "border-slate-300 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50"
+                                  }`}
+                                >
+                                  {reason}
+                                </button>
+                              ))}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <form onSubmit={handlePracticeSubmit} className="space-y-3">
+                      <div className="space-y-2.5">
+                        {/* =======================================================
+                            WIDGET 1: multi_select_chips (gr9_num_001)
+                           ======================================================= */}
+                        {uiInputType === "multi_select_chips" && (
+                          <div
+                            className="space-y-2.5"
+                            data-testid="widget-multi-select-chips"
+                          >
+                            <p
+                              className={`text-xs font-medium ${
+                                isSlate ? "text-slate-400" : "text-slate-500"
+                              }`}
+                            >
+                              Select all number sets that apply (tap to toggle):
+                            </p>
+                            <div
+                              role="group"
+                              aria-label="Number set classifications"
+                              className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+                            >
+                              {NUMBER_SET_CHIPS.map((chip) => {
+                                const isSelected = selectedChips.includes(
+                                  chip.value
+                                );
+                                return (
+                                  <button
+                                    key={chip.value}
+                                    type="button"
+                                    disabled={isPracticeInputDisabled}
+                                    aria-pressed={isSelected}
+                                    onClick={() => {
+                                      setSelectedChips((prev) =>
+                                        prev.includes(chip.value)
+                                          ? prev.filter((v) => v !== chip.value)
+                                          : [...prev, chip.value]
+                                      );
+                                    }}
+                                    className={`flex flex-col items-center justify-center rounded-xl border px-3 py-2.5 text-center transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
+                                      isSelected
+                                        ? isSlate
+                                          ? "border-indigo-400 bg-indigo-600/30 text-white ring-2 ring-indigo-400/50"
+                                          : "border-indigo-600 bg-indigo-50 text-indigo-950 ring-2 ring-indigo-300"
+                                        : isSlate
+                                        ? "border-slate-700 bg-slate-800/80 text-slate-200 hover:border-indigo-500/70 hover:bg-slate-800"
+                                        : "border-slate-200 bg-white text-slate-800 hover:border-indigo-300 hover:bg-indigo-50/40"
+                                    }`}
+                                  >
+                                    <span className="text-base font-bold leading-snug">
+                                      <SaLatexMath content={chip.latex} />
+                                    </span>
+                                    <span
+                                      className={`text-[11px] font-medium mt-0.5 ${
+                                        isSelected
+                                          ? isSlate
+                                            ? "text-indigo-200"
+                                            : "text-indigo-700"
+                                          : "text-slate-400"
+                                      }`}
+                                    >
+                                      {chip.subtitle}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                              <span className="text-xs font-medium text-slate-400">
+                                {selectedChips.length > 0 ? (
+                                  <>
+                                    Selected:{" "}
+                                    <span
+                                      className={`font-mono font-semibold ${
+                                        isSlate
+                                          ? "text-indigo-300"
+                                          : "text-indigo-700"
+                                      }`}
+                                    >
+                                      {getSerializedPracticeInput()}
+                                    </span>
+                                  </>
+                                ) : (
+                                  "No sets selected yet"
+                                )}
+                              </span>
+                              <button
+                                type="submit"
+                                disabled={
+                                  !canSubmitPractice || isPracticeInputDisabled
+                                }
+                                className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                              >
+                                {isSubmitting
+                                  ? "Grading..."
+                                  : submitResult?.evaluation_status ===
+                                    "INCORRECT"
+                                  ? "Check Retry"
+                                  : "Submit Selection"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* =======================================================
+                            WIDGET 2: two_box_bounds (gr9_num_002)
+                           ======================================================= */}
+                        {uiInputType === "two_box_bounds" && (
+                          <div
+                            className="space-y-2.5"
+                            data-testid="widget-two-box-bounds"
+                          >
+                            <p
+                              className={`text-xs font-medium ${
+                                isSlate ? "text-slate-400" : "text-slate-500"
+                              }`}
+                            >
+                              Enter the two consecutive whole integers directly
+                              below and above the surd:
+                            </p>
+                            <div
+                              className={`flex flex-wrap items-center justify-center gap-3 rounded-xl border p-4 ${
+                                isSlate
+                                  ? "border-slate-700 bg-slate-800/60"
+                                  : "border-slate-200 bg-slate-50/70"
+                              }`}
+                            >
+                              <div className="flex flex-col items-center gap-1">
+                                <label
+                                  htmlFor="bounds-lower-input"
+                                  className="text-[11px] font-bold uppercase tracking-wider text-slate-400"
+                                >
+                                  Lower
+                                </label>
+                                <input
+                                  ref={lowerBoundInputRef}
+                                  id="bounds-lower-input"
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={lowerBound}
+                                  onChange={(e) =>
+                                    setLowerBound(e.target.value)
+                                  }
+                                  disabled={isPracticeInputDisabled}
+                                  placeholder="e.g. 3"
+                                  autoComplete="off"
+                                  className={`w-24 rounded-xl border px-3 py-2 text-center font-mono text-lg font-bold focus:outline-hidden focus:ring-2 ${
+                                    isSlate
+                                      ? "border-slate-600 bg-slate-950 text-slate-100 focus:border-indigo-400 focus:ring-indigo-400/25 disabled:bg-slate-800"
+                                      : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600 focus:ring-indigo-600/20 disabled:bg-slate-100"
+                                  }`}
+                                />
+                              </div>
+
+                              <span
+                                aria-hidden
+                                className="text-xl font-bold text-slate-400 pt-4"
+                              >
+                                &lt;
+                              </span>
+
+                              <div
+                                className={`mt-4 rounded-lg border px-3.5 py-2 text-lg font-bold ${
+                                  isSlate
+                                    ? "border-indigo-700/70 bg-indigo-950/60 text-indigo-200"
+                                    : "border-indigo-200 bg-white text-indigo-950"
+                                }`}
+                              >
+                                <SaLatexMath
+                                  content={extractSurdLatexFromPrompt(
+                                    bundle.prompt_sa_latex
+                                  )}
+                                />
+                              </div>
+
+                              <span
+                                aria-hidden
+                                className="text-xl font-bold text-slate-400 pt-4"
+                              >
+                                &lt;
+                              </span>
+
+                              <div className="flex flex-col items-center gap-1">
+                                <label
+                                  htmlFor="bounds-upper-input"
+                                  className="text-[11px] font-bold uppercase tracking-wider text-slate-400"
+                                >
+                                  Upper
+                                </label>
+                                <input
+                                  id="bounds-upper-input"
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={upperBound}
+                                  onChange={(e) =>
+                                    setUpperBound(e.target.value)
+                                  }
+                                  disabled={isPracticeInputDisabled}
+                                  placeholder="e.g. 4"
+                                  autoComplete="off"
+                                  className={`w-24 rounded-xl border px-3 py-2 text-center font-mono text-lg font-bold focus:outline-hidden focus:ring-2 ${
+                                    isSlate
+                                      ? "border-slate-600 bg-slate-950 text-slate-100 focus:border-indigo-400 focus:ring-indigo-400/25 disabled:bg-slate-800"
+                                      : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600 focus:ring-indigo-600/20 disabled:bg-slate-100"
+                                  }`}
+                                />
+                              </div>
+                            </div>
+
+                            <div className="flex justify-end">
+                              <button
+                                type="submit"
+                                disabled={
+                                  !canSubmitPractice || isPracticeInputDisabled
+                                }
+                                className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                              >
+                                {isSubmitting
+                                  ? "Grading..."
+                                  : submitResult?.evaluation_status ===
+                                    "INCORRECT"
+                                  ? "Check Retry"
+                                  : "Submit Bounds"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* =======================================================
+                            WIDGET 3: single_select_mcq
+                           ======================================================= */}
+                        {uiInputType === "single_select_mcq" && (
+                          <div
+                            className="space-y-2.5"
+                            data-testid="widget-single-select-mcq"
+                          >
+                            <p
+                              className={`text-xs font-medium ${
+                                isSlate ? "text-slate-400" : "text-slate-500"
+                              }`}
+                            >
+                              Select the single best answer:
+                            </p>
+                            <div
+                              role="radiogroup"
+                              aria-label="Multiple choice options"
+                              className="grid grid-cols-1 sm:grid-cols-2 gap-2.5"
+                            >
+                              {(bundle.mc_options || []).map((opt) => {
+                                const isSelected =
+                                  selectedMcqOptionId === opt.option_id;
+                                return (
+                                  <button
+                                    key={opt.option_id}
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={isSelected}
+                                    disabled={isPracticeInputDisabled}
+                                    onClick={() => {
+                                      setSelectedMcqOptionId(opt.option_id);
+                                      setSelectedMcqLabel(opt.label_sa_latex);
+                                    }}
+                                    className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
+                                      isSelected
+                                        ? isSlate
+                                          ? "border-indigo-400 bg-indigo-600/30 text-white ring-2 ring-indigo-400/50"
+                                          : "border-indigo-600 bg-indigo-50 text-indigo-950 ring-2 ring-indigo-300"
+                                        : isSlate
+                                        ? "border-slate-700 bg-slate-800/80 text-slate-100 hover:border-indigo-500/70 hover:bg-slate-800"
+                                        : "border-slate-200 bg-white text-slate-900 hover:border-indigo-300 hover:bg-indigo-50/40"
+                                    }`}
+                                  >
+                                    <span
+                                      className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border text-xs font-bold ${
+                                        isSelected
+                                          ? "border-indigo-500 bg-indigo-600 text-white"
+                                          : isSlate
+                                          ? "border-slate-600 bg-slate-900 text-slate-300"
+                                          : "border-slate-300 bg-slate-50 text-slate-600"
+                                      }`}
+                                    >
+                                      {opt.option_id}
+                                    </span>
+                                    <span className="min-w-0 flex-1 overflow-x-auto text-sm sm:text-base font-medium leading-snug">
+                                      <SaLatexMath
+                                        content={sanitizeLatexForSaMath(
+                                          opt.label_sa_latex
+                                        )}
+                                      />
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <div className="flex justify-end pt-1">
+                              <button
+                                type="submit"
+                                disabled={
+                                  !canSubmitPractice || isPracticeInputDisabled
+                                }
+                                className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                              >
+                                {isSubmitting
+                                  ? "Grading..."
+                                  : submitResult?.evaluation_status ===
+                                    "INCORRECT"
+                                  ? "Check Retry"
+                                  : "Submit Choice"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* =======================================================
+                            WIDGET 4: multi_part_inputs (rat_001..004, fin_003, fin_006)
+                           ======================================================= */}
+                        {uiInputType === "multi_part_inputs" && (
+                          <div
+                            className="space-y-3"
+                            data-testid="widget-multi-part-inputs"
+                          >
+                            <p
+                              className={`text-xs font-medium ${
+                                isSlate ? "text-slate-400" : "text-slate-500"
+                              }`}
+                            >
+                              Complete every part below (use{" "}
+                              <code className="font-mono">,</code> or{" "}
+                              <code className="font-mono">.</code> for decimals):
+                            </p>
+                            <div className="space-y-2.5">
+                              {multiPartFields.map((field, idx) => {
+                                const val = multiPartValues[idx] ?? "";
+                                return (
+                                  <div
+                                    key={field.letter}
+                                    className={`rounded-xl border p-3 space-y-1.5 ${
+                                      isSlate
+                                        ? "border-slate-700 bg-slate-800/60"
+                                        : "border-slate-200 bg-slate-50/70"
+                                    }`}
+                                  >
+                                    <label
+                                      htmlFor={`multipart-input-${field.letter}`}
+                                      className={`flex items-baseline gap-2 text-xs sm:text-sm font-semibold ${
+                                        isSlate
+                                          ? "text-slate-200"
+                                          : "text-slate-800"
+                                      }`}
+                                    >
+                                      <span
+                                        className={`inline-flex h-5 min-w-[1.5rem] items-center justify-center rounded-md px-1.5 font-mono text-xs font-bold ${
+                                          isSlate
+                                            ? "bg-indigo-950 text-indigo-300 border border-indigo-700/70"
+                                            : "bg-indigo-100 text-indigo-800"
+                                        }`}
+                                      >
+                                        ({field.letter})
+                                      </span>
+                                      <span className="min-w-0 flex-1">
+                                        <SaLatexMath
+                                          content={sanitizeLatexForSaMath(
+                                            field.label
+                                          )}
+                                        />
+                                      </span>
+                                    </label>
+                                    <div className="flex items-center gap-2">
+                                      {field.currencyPrefix && (
+                                        <span
+                                          className={`font-mono text-sm font-bold ${
+                                            isSlate
+                                              ? "text-slate-300"
+                                              : "text-slate-600"
+                                          }`}
+                                        >
+                                          R
+                                        </span>
+                                      )}
+                                      <input
+                                        ref={
+                                          idx === 0
+                                            ? firstMultiPartRef
+                                            : undefined
+                                        }
+                                        id={`multipart-input-${field.letter}`}
+                                        type="text"
+                                        value={val}
+                                        onChange={(e) => {
+                                          const nextVal = e.target.value;
+                                          setMultiPartValues((prev) => {
+                                            const copy = Array.from(
+                                              { length: multiPartFields.length },
+                                              (_, i) => prev[i] ?? ""
+                                            );
+                                            copy[idx] = nextVal;
+                                            return copy;
+                                          });
+                                        }}
+                                        disabled={isPracticeInputDisabled}
+                                        placeholder={field.placeholder}
+                                        autoComplete="off"
+                                        spellCheck={false}
+                                        className={`flex-1 rounded-xl border px-3 py-2 font-mono text-sm sm:text-base placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
+                                          isSlate
+                                            ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-indigo-400 focus:ring-indigo-400/20 disabled:bg-slate-800 disabled:text-slate-400"
+                                            : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600 focus:ring-indigo-600/15 disabled:bg-slate-100 disabled:text-slate-500"
+                                        }`}
+                                      />
+                                    </div>
+                                    {field.quickChoices && (
+                                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                        <span className="text-[11px] text-slate-400">
+                                          Quick select:
+                                        </span>
+                                        {field.quickChoices.map((choice) => {
+                                          const active =
+                                            val.trim().toLowerCase() ===
+                                            choice.toLowerCase();
+                                          return (
+                                            <button
+                                              key={choice}
+                                              type="button"
+                                              disabled={isPracticeInputDisabled}
+                                              onClick={() => {
+                                                setMultiPartValues((prev) => {
+                                                  const copy = Array.from(
+                                                    {
+                                                      length:
+                                                        multiPartFields.length,
+                                                    },
+                                                    (_, i) => prev[i] ?? ""
+                                                  );
+                                                  copy[idx] = choice;
+                                                  return copy;
+                                                });
+                                              }}
+                                              className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold transition cursor-pointer disabled:opacity-40 ${
+                                                active
+                                                  ? "border-indigo-500 bg-indigo-600 text-white"
+                                                  : isSlate
+                                                  ? "border-slate-600 bg-slate-900 text-slate-200 hover:border-indigo-400"
+                                                  : "border-slate-300 bg-white text-slate-700 hover:border-indigo-400 hover:bg-indigo-50"
+                                              }`}
+                                            >
+                                              {choice}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            <div className="flex justify-end pt-1">
+                              <button
+                                type="submit"
+                                disabled={
+                                  !canSubmitPractice || isPracticeInputDisabled
+                                }
+                                className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                              >
+                                {isSubmitting
+                                  ? "Grading..."
+                                  : submitResult?.evaluation_status ===
+                                    "INCORRECT"
+                                  ? "Check Retry"
+                                  : "Submit All Parts"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* =======================================================
+                            WIDGET 5: multi_line_steps (gr9_exp_004)
+                           ======================================================= */}
+                        {uiInputType === "multi_line_steps" && multiLineGuide && (
+                          <div
+                            className="space-y-2.5"
+                            data-testid="widget-multi-line-steps"
+                          >
+                            <div className="space-y-1">
+                              <label
+                                htmlFor="practice-multiline-input"
+                                className={`block text-xs font-medium ${
+                                  isSlate ? "text-slate-300" : "text-slate-600"
+                                }`}
+                              >
+                                Show your working step by step (
+                                <strong
+                                  className={
+                                    isSlate ? "text-indigo-300" : "text-indigo-700"
+                                  }
+                                >
+                                  {multiLineGuide.expectedSteps} lines
+                                </strong>
+                                , strictly one{" "}
+                                <code className="font-mono">=</code> per line,
+                                ending with{" "}
+                                <code className="font-mono">x = ...</code>):
+                              </label>
+                              <div className="flex flex-wrap gap-1.5">
+                                {multiLineGuide.hints.map((hint, idx) => (
+                                  <span
+                                    key={idx}
+                                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                                      isSlate
+                                        ? "border-slate-700 bg-slate-800/80 text-slate-300"
+                                        : "border-slate-200 bg-slate-50 text-slate-600"
+                                    }`}
+                                  >
+                                    {hint}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+
+                            <MathInputToolbar
+                              disabled={isPracticeInputDisabled}
+                              dark={isSlate}
+                              showEquationTools
+                              onInsertSnippet={handlePracticeToolbarInsert}
+                            />
+
+                            <textarea
+                              ref={practiceTextareaRef}
+                              id="practice-multiline-input"
+                              rows={Math.max(4, multiLineGuide.expectedSteps)}
+                              value={practiceInput}
+                              onChange={(e) => setPracticeInput(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (
+                                  (e.ctrlKey || e.metaKey) &&
+                                  e.key === "Enter" &&
+                                  canSubmitPractice &&
+                                  !isPracticeInputDisabled
+                                ) {
+                                  e.preventDefault();
+                                  const serialized =
+                                    getSerializedPracticeInput();
+                                  if (serialized) {
+                                    void submitPracticePayload(serialized);
+                                  }
+                                }
+                              }}
+                              disabled={isPracticeInputDisabled}
+                              placeholder={multiLineGuide.placeholder}
+                              autoComplete="off"
+                              spellCheck={false}
+                              className={`w-full rounded-xl border px-3.5 py-2.5 font-mono text-sm sm:text-base leading-relaxed placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
+                                isSlate
+                                  ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-indigo-400 focus:ring-indigo-400/20 disabled:bg-slate-800 disabled:text-slate-400"
+                                  : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600 focus:ring-indigo-600/15 disabled:bg-slate-50 disabled:text-slate-500"
+                              }`}
+                            />
+
+                            <LiveMultiLineMathPreview
+                              rawInput={practiceInput}
+                              expectedSteps={multiLineGuide.expectedSteps}
+                              dark={isSlate}
+                            />
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                              <span className="text-[11px] text-slate-400">
+                                Press <kbd className="font-mono">Enter</kbd> for
+                                a new step ·{" "}
+                                <kbd className="font-mono">Ctrl+Enter</kbd> to
+                                submit
+                              </span>
+                              <button
+                                type="submit"
+                                disabled={
+                                  !canSubmitPractice || isPracticeInputDisabled
+                                }
+                                className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                              >
+                                {isSubmitting
+                                  ? "Grading..."
+                                  : submitResult?.evaluation_status ===
+                                    "INCORRECT"
+                                  ? "Check Retry"
+                                  : "Submit Steps"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* =======================================================
+                            WIDGET 6: math_input (existing default)
+                           ======================================================= */}
+                        {uiInputType === "math_input" && (
+                          <>
+                            <label
+                              htmlFor="practice-constructed-input"
+                              className={`block text-xs font-medium ${
+                                isSlate ? "text-slate-400" : "text-slate-500"
+                              }`}
+                            >
+                              South African CAPS notation (use{" "}
+                              <code
+                                className={`font-mono ${
+                                  isSlate ? "text-slate-200" : "text-slate-700"
+                                }`}
+                              >
+                                ,
+                              </code>{" "}
+                              for decimals and{" "}
+                              <code
+                                className={`font-mono ${
+                                  isSlate ? "text-slate-200" : "text-slate-700"
+                                }`}
+                              >
+                                ;
+                              </code>{" "}
+                              to separate multiple values):
+                            </label>
+
+                            <MathInputToolbar
+                              disabled={isPracticeInputDisabled}
+                              dark={isSlate}
+                              onInsertSnippet={handlePracticeToolbarInsert}
+                            />
+
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <input
+                                ref={practiceInputRef}
+                                id="practice-constructed-input"
+                                type="text"
+                                value={practiceInput}
+                                onChange={(e) =>
+                                  setPracticeInput(e.target.value)
+                                }
+                                disabled={isPracticeInputDisabled}
+                                placeholder={
+                                  submitResult?.sub_step_verified
+                                    ? "Now type the final simplified expression..."
+                                    : bundle.required_ast_form ===
+                                      "SCIENTIFIC_NOTATION"
+                                    ? "Type scientific notation (e.g. 4,5 * 10^5)..."
+                                    : bundle.grading_mode === "ratio_exact"
+                                    ? "Type simplified ratio (e.g. 3:5)..."
+                                    : bundle.grading_mode === "currency_rounded"
+                                    ? "Type Rand amount (e.g. 1 250,00)..."
+                                    : "Type your mathematical expression..."
+                                }
+                                autoComplete="off"
+                                spellCheck={false}
+                                className={`flex-1 rounded-xl border px-3.5 py-2.5 font-mono text-base placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
+                                  isSlate
+                                    ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-indigo-400 focus:ring-indigo-400/20 disabled:bg-slate-800 disabled:text-slate-400"
+                                    : "border-slate-300 bg-white text-slate-900 focus:border-slate-900 focus:ring-slate-900/15 disabled:bg-slate-50 disabled:text-slate-500"
+                                }`}
+                              />
+                              <button
+                                type="submit"
+                                disabled={
+                                  !canSubmitPractice || isPracticeInputDisabled
+                                }
+                                className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                              >
+                                {isSubmitting
+                                  ? "Grading..."
+                                  : submitResult?.evaluation_status ===
+                                    "INCORRECT"
+                                  ? "Check Retry"
+                                  : "Submit Answer"}
+                              </button>
+                            </div>
+
+                            <LiveMathPreviewBadge
+                              rawInput={practiceInput}
+                              dark={isSlate}
+                            />
+                          </>
+                        )}
+
+                        <div className="space-y-2 pt-0.5">
+                          {hintTier > 0 && (
+                            <ol className="space-y-1.5">
+                              {hintTexts.slice(0, hintTier).map((h, i) => (
+                                <li
+                                  key={i}
+                                  className={`rounded-lg border px-3 py-1.5 text-xs ${
+                                    isSlate
+                                      ? "border-indigo-700/70 bg-indigo-950/60 text-indigo-100"
+                                      : "border-indigo-200/80 bg-indigo-50/60 text-indigo-950"
+                                  }`}
+                                >
+                                  <span className="font-bold mr-1">
+                                    Hint {i + 1}:
+                                  </span>
+                                  <SaLatexMath content={h} />
+                                </li>
+                              ))}
+                            </ol>
+                          )}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={handleNextHint}
+                              disabled={
+                                isPracticeInputDisabled || hintTier >= 4
+                              }
+                              className={`inline-flex items-center rounded-lg border px-3 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
+                                isSlate
+                                  ? "border-indigo-700/70 bg-indigo-950/50 text-indigo-200 hover:bg-indigo-900/60"
+                                  : "border-indigo-200 bg-indigo-50/60 text-indigo-800 hover:bg-indigo-100"
+                              }`}
+                            >
+                              {hintTier >= 4
+                                ? "All 4 hints used"
+                                : `Need a nudge? (Hint ${hintTier + 1} of 4)`}
+                            </button>
+                            {hintTier >= 4 && (
+                              <button
+                                type="button"
+                                onClick={handleSkipDiagnostic}
+                                disabled={isPracticeInputDisabled}
+                                className="text-[11px] font-medium text-slate-400 underline-offset-2 hover:underline disabled:opacity-40 cursor-pointer"
+                              >
+                                Still stuck? Try an easier step first
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </form>
+                  </div>
+
+                  {bundle.variable_ledger &&
+                    bundle.variable_ledger.length > 0 && (
+                      <VariableLedgerCard
+                        entries={bundle.variable_ledger}
+                        dark={isSlate}
+                      />
+                    )}
+                </div>
+
+                {networkError && (
+                  <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-800">
+                    {networkError}
+                  </div>
+                )}
+
+                {submitResult && (() => {
+                  const trapTriggered = isTrapDiagnosticFeedback(submitResult);
+                  const workedSteps =
+                    submitResult.solution_steps_sa_latex ??
+                    (submitResult.evaluation_status === "CORRECT"
+                      ? bundle.solution_steps_sa_latex
+                      : null);
+
+                  return (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      data-testid={
+                        trapTriggered ? "trap-diagnostic-banner" : "submit-feedback-banner"
+                      }
+                      className={`rounded-xl border px-4 py-3.5 space-y-2.5 ${
+                        submitResult.evaluation_status === "CORRECT"
+                          ? isSlate
+                            ? "bg-emerald-950/50 border-emerald-700 text-emerald-100"
+                            : "bg-emerald-50/70 border-emerald-200 text-emerald-950"
+                          : submitResult.evaluation_status === "FORMAT_INTERCEPT"
+                          ? isSlate
+                            ? "bg-sky-950/50 border-sky-700 text-sky-100"
+                            : "bg-sky-50/80 border-sky-200 text-sky-950"
+                          : trapTriggered
+                          ? isSlate
+                            ? "bg-amber-950/60 border-amber-500 border-l-4 text-amber-100 shadow-xs"
+                            : "bg-amber-50 border-amber-400 border-l-4 text-amber-950 shadow-xs"
+                          : isSlate
+                          ? "bg-amber-950/50 border-amber-700 text-amber-100"
+                          : "bg-amber-50/70 border-amber-200 text-amber-950"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {trapTriggered && (
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-extrabold uppercase tracking-wide ${
+                                isSlate
+                                  ? "bg-amber-500/20 text-amber-300 border border-amber-500/60"
+                                  : "bg-amber-200/80 text-amber-950 border border-amber-400"
+                              }`}
+                            >
+                              <span aria-hidden>⚠</span> Watch Out — Classroom Trap
+                            </span>
+                          )}
+                          <span className="text-xs font-bold tracking-wide">
+                            {submitResult.evaluation_status === "CORRECT"
+                              ? submitResult.counted_for_mastery
+                                ? "Correct (Unassisted Mastery +1)"
+                                : "Correct (Guided Completion — Now Try Transfer Check)"
+                              : submitResult.sub_step_verified
+                              ? "Intermediate Step Verified"
+                              : submitResult.evaluation_status ===
+                                "FORMAT_INTERCEPT"
+                              ? "SA Notation Format Reminder (No Penalty)"
+                              : trapTriggered
+                              ? "Diagnostic Catch"
+                              : "Diagnostic Feedback — Correct Your Answer Above"}
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-medium opacity-80">
+                          {formatFsmState(submitResult.fsm_state)}
+                        </span>
+                      </div>
+
+                      <div
+                        className={`leading-relaxed overflow-x-auto max-w-full ${
+                          trapTriggered ? "text-sm sm:text-base font-medium" : "text-sm"
+                        }`}
+                      >
+                        <SaLatexMath
+                          content={sanitizeLatexForSaMath(
+                            submitResult.feedback_sa_latex
+                          )}
+                        />
+                      </div>
+
+                      {trapTriggered && (
+                        <p className="text-xs opacity-80">
+                          Your previous input is still above — review this trap and
+                          adjust your answer to retry.
+                        </p>
+                      )}
+
+                      {submitResult.socratic_prompt && (
+                        <div
+                          className={`mt-1.5 rounded-lg border p-3 text-sm overflow-x-auto max-w-full ${
+                            isSlate
+                              ? "bg-slate-900/90 border-indigo-700 text-slate-100"
+                              : "bg-white/85 border-indigo-200/80 text-slate-800"
+                          }`}
+                        >
+                          <span
+                            className={`block text-xs font-semibold tracking-wide mb-0.5 ${
+                              isSlate ? "text-indigo-300" : "text-indigo-700"
+                            }`}
+                          >
+                            Guided Step-by-Step Hint
+                          </span>
+                          <SaLatexMath
+                            content={sanitizeLatexForSaMath(
+                              submitResult.socratic_prompt
+                            )}
+                          />
+                        </div>
+                      )}
+
+                      {workedSteps && workedSteps.length > 0 && (
+                        <WorkedSolutionStepsCard
+                          steps={workedSteps}
+                          dark={isSlate}
+                        />
+                      )}
+
+                      {/* Post-submission actions */}
+                      {submitResult.evaluation_status === "CORRECT" &&
+                        (isNodeMasteredNow ? (
+                          <div className="pt-1.5">
+                            <button
+                              ref={nextProblemBtnRef}
+                              type="button"
+                              onClick={() => {
+                                onCompleteLesson?.(submitResult);
+                                setShowMasterySummary(true);
+                              }}
+                              className="inline-flex items-center justify-center rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 transition cursor-pointer"
+                            >
+                              Complete Lesson &amp; View Summary &rarr;
+                            </button>
+                          </div>
+                        ) : extraRepsMode ? (
+                          <div className="pt-1.5 flex flex-wrap items-center gap-2">
+                            <button
+                              ref={nextProblemBtnRef}
+                              type="button"
+                              onClick={() => onKeepPracticing?.()}
+                              className="inline-flex items-center justify-center rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 transition cursor-pointer"
+                            >
+                              Next Extra Rep &rarr;
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setShowMasterySummary(true)}
+                              className={`inline-flex items-center justify-center rounded-lg border px-3 py-2 text-xs font-semibold transition cursor-pointer ${
+                                isSlate
+                                  ? "border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
+                                  : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                              }`}
+                            >
+                              View Lesson Summary
+                            </button>
+                          </div>
+                        ) : (
+                          onProblemCompleted && (
+                            <div className="pt-1.5">
+                              <button
+                                ref={nextProblemBtnRef}
+                                type="button"
+                                onClick={() => onProblemCompleted(submitResult)}
+                                className={`inline-flex items-center justify-center rounded-lg px-4 py-2 text-xs font-semibold text-white transition cursor-pointer ${
+                                  isSlate
+                                    ? "bg-indigo-600 hover:bg-indigo-500"
+                                    : "bg-slate-900 hover:bg-slate-800"
+                                }`}
+                              >
+                                {submitResult.counted_for_mastery
+                                  ? "Continue to Next Question \u2192"
+                                  : "Start Transfer Check Question \u2192"}
+                              </button>
+                            </div>
+                          )
+                        ))}
+
+                      {submitResult.evaluation_status === "INCORRECT" &&
+                        submitResult.next_problem &&
+                        onProblemCompleted && (
+                          <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-amber-200/60 mt-2">
+                            <span className="text-xs opacity-80">
+                              Fix your answer above and click{" "}
+                              <strong>Check Retry</strong>, or:
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onProblemCompleted(submitResult)}
+                              className="inline-flex items-center justify-center rounded-lg border border-amber-300 bg-white px-3 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100/60 transition cursor-pointer"
+                            >
+                              Switch to Simpler Foundation Problem &rarr;
+                            </button>
+                          </div>
+                        )}
+                    </div>
+                  );
+                })()}
+              </section>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default LessonPlayer;

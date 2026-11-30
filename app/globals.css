@@ -1,0 +1,278 @@
+@import "tailwindcss";
+
+:root {
+  --background: #ffffff;
+  --foreground: #171717;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+/* Prevent browser extensions or legacy math wrappers from drawing blue boxes around KaTeX */
+.katex,
+.katex *,
+.katex-display,
+.katex-html {
+  border-color: transparent !important;
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+/* Restore visible KaTeX math lines (recurring decimal overlines, underlines, fractions, roots) */
+.katex .overline-line,
+.katex .overline .overline-line,
+.katex .katex-overline .overline-line,
+.katex .underline-line,
+.katex .underline .underline-line,
+.katex .katex-underline .underline-line,
+.katex .frac-line,
+.katex .sqrt > .vlist-t .vlist-r .vlist > span > .sqrt-line,
+.katex .hline,
+.katex .hdashline {
+  border-bottom-style: solid !important;
+  border-bottom-color: currentColor !important;
+  min-height: 1px !important;
+}
+
+.katex .overline-line,
+.katex .overline .overline-line,
+.katex .katex-overline .overline-line,
+.katex .underline-line,
+.katex .underline .underline-line,
+.katex .katex-underline .underline-line {
+  border-bottom-width: 0.04em !important;
+}
+
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.axiom-slate strong.text-slate-900 {
+  color: #f8fafc;
+}
+
+@keyframes axiom-ink-reveal {
+  0% {
+    clip-path: inset(-6px 100% -6px 0);
+    opacity: 0.7;
+  }
+  100% {
+    clip-path: inset(-6px 0% -6px 0);
+    opacity: 1;
+  }
+}
+
+@keyframes axiom-pen-dot-sweep {
+  0% {
+    left: 0%;
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.7);
+  }
+  6% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  90% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  100% {
+    left: 100%;
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.5);
+  }
+}
+
+@keyframes axiom-step-enter-anim {
+  0% {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes axiom-badge-pop {
+  0% {
+    opacity: 0;
+    transform: translateX(6px) scale(0.94);
+  }
+  45% {
+    opacity: 1;
+    transform: translateX(0) scale(1.04);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+.axiom-ink-stage {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+}
+
+.axiom-ink-write {
+  display: inline-block;
+  animation: axiom-ink-reveal var(--ink-ms, 1500ms) ease-out var(--ink-delay, 0ms) both;
+}
+
+.axiom-ink-cursor {
+  position: absolute;
+  top: 52%;
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  background: var(--pen-dot-color, #1d4ed8);
+  box-shadow:
+    0 0 0 2px var(--pen-dot-ring, rgba(29, 78, 216, 0.22)),
+    0 0 10px 3px var(--pen-dot-glow, rgba(29, 78, 216, 0.55));
+  pointer-events: none;
+  animation: axiom-pen-dot-sweep var(--ink-ms, 1500ms) ease-out var(--ink-delay, 0ms) both;
+}
+
+.axiom-step-enter {
+  animation: axiom-step-enter-anim 280ms ease-out both;
+}
+
+.axiom-badge-sync {
+  animation: axiom-badge-pop 520ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+
+@keyframes axiom-explanation-reveal {
+  0% {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.axiom-explanation-fade {
+  animation: axiom-explanation-reveal var(--exp-ms, 480ms) ease-out var(--exp-delay, 1600ms) both;
+}
+
+@keyframes axiom-svg-stroke-draw {
+  0% {
+    stroke-dashoffset: var(--dash-len, 100);
+    opacity: 0;
+  }
+  2% {
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes axiom-svg-hop-dot-move {
+  0% {
+    transform: translate(0px, 0px);
+    opacity: 0;
+  }
+  4% {
+    transform: translate(calc(var(--hop-dx, 0px) * 0.04), 1.54px);
+    opacity: 1;
+  }
+  12.5% {
+    transform: translate(calc(var(--hop-dx, 0px) * 0.125), 4.38px);
+    opacity: 1;
+  }
+  25% {
+    transform: translate(calc(var(--hop-dx, 0px) * 0.25), 7.5px);
+    opacity: 1;
+  }
+  37.5% {
+    transform: translate(calc(var(--hop-dx, 0px) * 0.375), 9.38px);
+    opacity: 1;
+  }
+  50% {
+    transform: translate(calc(var(--hop-dx, 0px) * 0.5), 10px);
+    opacity: 1;
+  }
+  62.5% {
+    transform: translate(calc(var(--hop-dx, 0px) * 0.625), 9.38px);
+    opacity: 1;
+  }
+  75% {
+    transform: translate(calc(var(--hop-dx, 0px) * 0.75), 7.5px);
+    opacity: 1;
+  }
+  87.5% {
+    transform: translate(calc(var(--hop-dx, 0px) * 0.875), 4.38px);
+    opacity: 1;
+  }
+  96% {
+    transform: translate(calc(var(--hop-dx, 0px) * 0.96), 1.54px);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(var(--hop-dx, 0px), 0px);
+    opacity: 0;
+  }
+}
+
+@keyframes axiom-svg-pop-in {
+  0% {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.axiom-svg-draw {
+  animation: axiom-svg-stroke-draw var(--draw-ms, 350ms) ease-out var(--draw-delay, 0ms) both;
+}
+
+.axiom-svg-hop-dot {
+  animation: axiom-svg-hop-dot-move var(--draw-ms, 350ms) ease-out var(--draw-delay, 0ms) both;
+}
+
+.axiom-svg-fade {
+  animation: axiom-svg-pop-in var(--fade-ms, 300ms) ease-out var(--fade-delay, 0ms) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .axiom-ink-write,
+  .axiom-step-enter,
+  .axiom-badge-sync,
+  .axiom-explanation-fade {
+    animation: none;
+  }
+  .axiom-svg-draw {
+    animation: none;
+    stroke-dashoffset: 0 !important;
+    opacity: 1 !important;
+  }
+  .axiom-svg-fade {
+    animation: none;
+    opacity: 1 !important;
+  }
+  .axiom-ink-cursor,
+  .axiom-svg-hop-dot {
+    display: none;
+  }
+}

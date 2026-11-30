@@ -1,0 +1,1091 @@
+"use client";
+
+import React, {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+import { useSearchParams } from "next/navigation";
+import LessonPlayer, {
+  GeneratedProblemBundle,
+  PracticeSubmitResponse,
+} from "../components/LessonPlayer";
+import LearnerDashboard, {
+  CompiledBlueprintSummary,
+  LearnerDashboardData,
+} from "../components/LearnerDashboard";
+import { useWorkspaceTheme } from "../components/notebook/theme";
+import { getApiBaseUrl } from "../lib/api";
+
+function computeNextUnlockedLesson(params: {
+  activeNodeId: string;
+  blueprintById: Record<string, CompiledBlueprintSummary>;
+  blueprints: CompiledBlueprintSummary[];
+  dashboardLessons?: LearnerDashboardData["lessons"];
+  localProgressByNode: Record<string, number>;
+}): { node_id: string; topic_title: string } | null {
+  const {
+    activeNodeId,
+    blueprintById,
+    blueprints,
+    dashboardLessons,
+    localProgressByNode,
+  } = params;
+
+  const currentBp = blueprintById[activeNodeId];
+  if (currentBp && blueprints.length > 0) {
+    const isBpDone = (nid: string) => (localProgressByNode[nid] || 0) >= 100;
+    for (const unlockId of currentBp.unlocks || []) {
+      const unlockedBp = blueprintById[unlockId];
+      if (unlockedBp && !isBpDone(unlockedBp.node_id)) {
+        return { node_id: unlockedBp.node_id, topic_title: unlockedBp.title };
+      }
+    }
+    const bpIdx = blueprints.findIndex((b) => b.node_id === activeNodeId);
+    const orderedBps =
+      bpIdx >= 0
+        ? [...blueprints.slice(bpIdx + 1), ...blueprints.slice(0, bpIdx)]
+        : blueprints;
+    const eligibleBp = orderedBps.find(
+      (b) =>
+        !isBpDone(b.node_id) &&
+        b.prerequisite_ids.every((pid) => pid === activeNodeId || isBpDone(pid))
+    );
+    const fallbackBp = orderedBps.find((b) => !isBpDone(b.node_id));
+    const chosenBp = eligibleBp || fallbackBp;
+    if (chosenBp) {
+      return { node_id: chosenBp.node_id, topic_title: chosenBp.title };
+    }
+  }
+
+  if (!dashboardLessons) return null;
+  const idx = dashboardLessons.findIndex((l) => l.node_id === activeNodeId);
+  const ordered =
+    idx >= 0
+      ? [...dashboardLessons.slice(idx + 1), ...dashboardLessons.slice(0, idx)]
+      : dashboardLessons;
+  const isDone = (l: (typeof dashboardLessons)[number]) =>
+    l.status === "MASTERED" ||
+    Math.max(l.progress_pct, localProgressByNode[l.node_id] || 0) >= 100;
+  const eligible = ordered.find(
+    (l) =>
+      !isDone(l) &&
+      l.prerequisites.every(
+        (p) => p.is_mastered || p.node_id === activeNodeId
+      )
+  );
+  const fallback = ordered.find((l) => !isDone(l));
+  const chosen = eligible || fallback;
+  return chosen
+    ? { node_id: chosen.node_id, topic_title: chosen.topic_title }
+    : null;
+}
+
+const DEFAULT_KP_MASTERY_TARGET = 3;
+
+const BLUEPRINT_TOPIC_ORDER = [
+  "gr9_num_",
+  "gr9_int_",
+  "gr9_rat_",
+  "gr9_fin_",
+  "gr9_exp_",
+];
+
+function sortBlueprintsCanonical(
+  nodes: CompiledBlueprintSummary[]
+): CompiledBlueprintSummary[] {
+  const rank = (nodeId: string) => {
+    const idx = BLUEPRINT_TOPIC_ORDER.findIndex((p) => nodeId.startsWith(p));
+    return idx === -1 ? 99 : idx;
+  };
+  return [...nodes].sort((a, b) => {
+    const ra = rank(a.node_id);
+    const rb = rank(b.node_id);
+    if (ra !== rb) return ra - rb;
+    return a.node_id.localeCompare(b.node_id);
+  });
+}
+
+const LEARNER_PROFILES = [
+  {
+    id: "00000000-0000-4000-8000-000000000001",
+    label: "Learner 1 (Primary)",
+  },
+  {
+    id: "00000000-0000-4000-8000-000000000002",
+    label: "Learner 2 (LAN Tester)",
+  },
+  {
+    id: "00000000-0000-4000-8000-000000000003",
+    label: "Learner 3 (Sandbox)",
+  },
+];
+
+const INSPECTOR_NODES = [
+  { id: "gr8_nor_008", label: "gr8_nor_008 (Product Rule of Exponents)" },
+  { id: "gr8_nor_009", label: "gr8_nor_009 (Quotient Rule of Exponents)" },
+  {
+    id: "gr8_nor_010",
+    label: "gr8_nor_010 (Power of a Power & Power of a Product)",
+  },
+  { id: "gr8_nor_011", label: "gr8_nor_011 (Zero-Exponent Rule)" },
+  {
+    id: "gr8_nor_012",
+    label: "gr8_nor_012 (Scientific Notation — Large Numbers)",
+  },
+  { id: "gr8_pfa_009", label: "gr8_pfa_009 (Grade 8 Exponential Equations)" },
+  { id: "gr9_nor_007", label: "gr9_nor_007 (Negative Exponent Law)" },
+  {
+    id: "gr9_nor_008",
+    label: "gr9_nor_008 (Combined Operations with Exponent Laws)",
+  },
+  {
+    id: "gr9_nor_009",
+    label: "gr8_nor_009 / gr9_nor_009 (Scientific Notation — Small Decimals)".replace(
+      "gr8_nor_009 / ",
+      ""
+    ),
+  },
+  {
+    id: "gr9_nor_010",
+    label: "gr9_nor_010 (Calculations in Scientific Notation)",
+  },
+  { id: "gr9_pfa_014", label: "gr9_pfa_014 (Grade 9 Exponential Equations)" },
+];
+
+type DashboardPayload = LearnerDashboardData & {
+  kp_passes_by_node?: Record<string, Record<string, number>>;
+  kp_targets_by_node?: Record<string, Record<string, number>>;
+};
+
+async function requestBlueprintsCatalog(): Promise<CompiledBlueprintSummary[]> {
+  try {
+    const apiBase = getApiBaseUrl();
+    const res = await fetch(`${apiBase}/v1/curriculum/blueprints`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    });
+    if (!res.ok) return [];
+    const data: { node_count?: number; nodes?: CompiledBlueprintSummary[] } =
+      await res.json();
+    return sortBlueprintsCanonical(data.nodes || []);
+  } catch {
+    return [];
+  }
+}
+
+async function requestProblemBundle(opts: {
+  learnerId: string;
+  seed: number;
+  nodeId?: string;
+  cognitiveLevel?: number;
+}): Promise<{ bundle: GeneratedProblemBundle | null; error: string | null }> {
+  try {
+    const params = new URLSearchParams({
+      learner_id: opts.learnerId,
+      seed: String(opts.seed),
+    });
+    if (opts.nodeId && opts.nodeId.trim()) {
+      params.set("node_id", opts.nodeId.trim());
+      if (opts.cognitiveLevel !== undefined) {
+        params.set("cognitive_level", String(opts.cognitiveLevel));
+      }
+    }
+    const apiBase = getApiBaseUrl();
+    const res = await fetch(
+      `${apiBase}/v1/practice/next?${params.toString()}`,
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      }
+    );
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      return {
+        bundle: null,
+        error: errData.detail || `Failed to load problem (HTTP ${res.status})`,
+      };
+    }
+    const data = await res.json();
+    if (!data.node_id || !data.prompt_sa_latex) {
+      return { bundle: null, error: null };
+    }
+    return { bundle: data as GeneratedProblemBundle, error: null };
+  } catch (err) {
+    return {
+      bundle: null,
+      error:
+        err instanceof Error
+          ? err.message
+          : "Could not connect to Axiom backend on port 8000.",
+    };
+  }
+}
+
+async function requestDashboardData(
+  learnerId: string
+): Promise<DashboardPayload | null> {
+  try {
+    const params = new URLSearchParams({ learner_id: learnerId });
+    const apiBase = getApiBaseUrl();
+    const res = await fetch(
+      `${apiBase}/v1/practice/dashboard?${params.toString()}`,
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      }
+    );
+    if (!res.ok) return null;
+    return (await res.json()) as DashboardPayload;
+  } catch {
+    return null;
+  }
+}
+
+function AxiomPracticeContent() {
+  const searchParams = useSearchParams();
+  const initialLearnerId = useMemo(() => {
+    const param = searchParams.get("learner");
+    if (param === "2") return LEARNER_PROFILES[1].id;
+    if (param === "3") return LEARNER_PROFILES[2].id;
+    return LEARNER_PROFILES[0].id;
+  }, [searchParams]);
+
+  const initialView: "DASHBOARD" | "LESSON" =
+    searchParams.get("view") === "dashboard" ? "DASHBOARD" : "LESSON";
+
+  const [theme, setTheme] = useWorkspaceTheme();
+  const isSlate = theme === "slate";
+
+  const [activeView, setActiveView] = useState<"DASHBOARD" | "LESSON">(
+    initialView
+  );
+  const [learnerId, setLearnerId] = useState<string>(initialLearnerId);
+  const [bundle, setBundle] = useState<GeneratedProblemBundle | null>(null);
+  const [dashboardData, setDashboardData] =
+    useState<DashboardPayload | null>(null);
+  const [blueprints, setBlueprints] = useState<CompiledBlueprintSummary[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [inspectorMode, setInspectorMode] = useState<boolean>(false);
+  const [selectedNodeId, setSelectedNodeId] = useState<string>("gr9_num_001");
+  const [selectedKp, setSelectedKp] = useState<number>(1);
+  const [seedInput, setSeedInput] = useState<number>(1);
+
+  const [kpMasteryProgress, setKpMasteryProgress] = useState<
+    Record<string, number>
+  >({});
+  const [highestKpByNode, setHighestKpByNode] = useState<
+    Record<string, number>
+  >({});
+  const [reviewReturnKp, setReviewReturnKp] = useState<number | null>(null);
+
+  const [lastRawInput, setLastRawInput] = useState<string>("");
+  const [lastSubmitResponse, setLastSubmitResponse] =
+    useState<PracticeSubmitResponse | null>(null);
+  const [copiedSnapshot, setCopiedSnapshot] = useState<boolean>(false);
+
+  const applyDashboardPayload = useCallback(
+    (dData: DashboardPayload | null, forLearner: string) => {
+      if (!dData) return;
+      setDashboardData(dData);
+      if (dData.kp_passes_by_node) {
+        setKpMasteryProgress((prev) => {
+          const merged = { ...prev };
+          for (const [nid, kpMap] of Object.entries(
+            dData.kp_passes_by_node!
+          )) {
+            for (const [kpStr, cnt] of Object.entries(kpMap)) {
+              const key = `${forLearner}__${nid}__kp_${kpStr}`;
+              merged[key] = Math.max(merged[key] || 0, Number(cnt));
+            }
+          }
+          return merged;
+        });
+      }
+    },
+    []
+  );
+
+  // Initial load on mount / URL-profile change (all setState calls happen after await).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const [probRes, dashRes, bpList] = await Promise.all([
+        requestProblemBundle({
+          learnerId: initialLearnerId,
+          seed: 1,
+          nodeId: "gr9_num_001",
+          cognitiveLevel: 1,
+        }),
+        requestDashboardData(initialLearnerId),
+        requestBlueprintsCatalog(),
+      ]);
+      if (cancelled) return;
+      setBundle(probRes.bundle);
+      setError(probRes.error);
+      setBlueprints(bpList);
+      applyDashboardPayload(dashRes, initialLearnerId);
+      setLoading(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialLearnerId, applyDashboardPayload]);
+
+  const blueprintById = useMemo(() => {
+    const map: Record<string, CompiledBlueprintSummary> = {};
+    for (const bp of blueprints) {
+      map[bp.node_id] = bp;
+    }
+    return map;
+  }, [blueprints]);
+
+  const getMasteryTargetForNode = useCallback(
+    (nodeId: string, kp?: number): number => {
+      const bp = blueprintById[nodeId];
+      if (bp?.mastery_streak_required && bp.mastery_streak_required > 0) {
+        return bp.mastery_streak_required;
+      }
+      if (kp !== undefined) {
+        const dashTarget =
+          dashboardData?.kp_targets_by_node?.[nodeId]?.[String(kp)];
+        if (dashTarget && dashTarget > 0) return dashTarget;
+      }
+      return DEFAULT_KP_MASTERY_TARGET;
+    },
+    [blueprintById, dashboardData]
+  );
+
+  const activeNodeId = bundle?.node_id || selectedNodeId;
+  const activeKpValue = bundle?.cognitive_level || selectedKp;
+  const activeBlueprint = blueprintById[activeNodeId];
+  const activeMasteryTarget =
+    bundle?.mastery_streak_required && bundle.mastery_streak_required > 0
+      ? bundle.mastery_streak_required
+      : getMasteryTargetForNode(activeNodeId, activeKpValue);
+
+  const kpPassesByKp: Record<number, number> = {
+    1: Math.min(
+      activeMasteryTarget,
+      kpMasteryProgress[`${learnerId}__${activeNodeId}__kp_1`] || 0
+    ),
+    2: Math.min(
+      activeMasteryTarget,
+      kpMasteryProgress[`${learnerId}__${activeNodeId}__kp_2`] || 0
+    ),
+    3: Math.min(
+      activeMasteryTarget,
+      kpMasteryProgress[`${learnerId}__${activeNodeId}__kp_3`] || 0
+    ),
+    4: Math.min(
+      activeMasteryTarget,
+      kpMasteryProgress[`${learnerId}__${activeNodeId}__kp_4`] || 0
+    ),
+  };
+
+  const currentKpPasses = kpPassesByKp[activeKpValue] || 0;
+
+  const firstIncompleteKp =
+    [1, 2, 3, 4].find((kp) => kpPassesByKp[kp] < activeMasteryTarget) ?? 4;
+  const highestUnlockedKp = Math.max(
+    firstIncompleteKp,
+    highestKpByNode[`${learnerId}__${activeNodeId}`] || 1,
+    reviewReturnKp ?? 1,
+    activeKpValue
+  );
+
+  // Compute local percentage per node using each node's mastery_streak_required (4 * target)
+  const localProgressByNode = useMemo(() => {
+    const out: Record<string, number> = {};
+    const nodeIds = Array.from(
+      new Set([
+        ...INSPECTOR_NODES.map((n) => n.id),
+        ...blueprints.map((b) => b.node_id),
+      ])
+    );
+    for (const nid of nodeIds) {
+      const target = getMasteryTargetForNode(nid);
+      const totalTarget = 4 * target;
+      let nodePasses = 0;
+      for (const kp of [1, 2, 3, 4]) {
+        const k = `${learnerId}__${nid}__kp_${kp}`;
+        nodePasses += Math.min(target, kpMasteryProgress[k] || 0);
+      }
+      if (nodePasses > 0) {
+        out[nid] = Math.min(100, Math.round((nodePasses / totalTarget) * 100));
+      }
+    }
+    return out;
+  }, [learnerId, kpMasteryProgress, blueprints, getMasteryTargetForNode]);
+
+  const fetchDashboard = useCallback(
+    async (overrideLearner?: string) => {
+      const useLearner = overrideLearner ?? learnerId;
+      const dData = await requestDashboardData(useLearner);
+      applyDashboardPayload(dData, useLearner);
+    },
+    [learnerId, applyDashboardPayload]
+  );
+
+  const fetchProblem = useCallback(
+    async (
+      overrideNode?: string,
+      overrideKp?: number,
+      overrideSeed?: number,
+      overrideLearner?: string,
+      explicitTarget: boolean = false
+    ) => {
+      setLoading(true);
+      setError(null);
+      setLastRawInput("");
+      setLastSubmitResponse(null);
+      const useNode = overrideNode ?? selectedNodeId;
+      const useKp = overrideKp ?? selectedKp;
+      const useSeed = overrideSeed ?? seedInput;
+      const useLearner = overrideLearner ?? learnerId;
+
+      const sendTarget = (inspectorMode || explicitTarget) && Boolean(useNode.trim());
+      const res = await requestProblemBundle({
+        learnerId: useLearner,
+        seed: useSeed,
+        nodeId: sendTarget ? useNode : undefined,
+        cognitiveLevel: sendTarget ? useKp : undefined,
+      });
+      setBundle(res.bundle);
+      setError(res.error);
+      setLoading(false);
+    },
+    [inspectorMode, selectedNodeId, selectedKp, seedInput, learnerId]
+  );
+
+  const handleSubmissionEvaluated = (
+    response: PracticeSubmitResponse,
+    rawInput: string
+  ) => {
+    setLastRawInput(rawInput);
+    setLastSubmitResponse(response);
+    if (response.evaluation_status === "INCORRECT" && reviewReturnKp === null) {
+      const activeNode = bundle?.node_id || selectedNodeId;
+      const activeKp = bundle?.cognitive_level || selectedKp;
+      const key = `${learnerId}__${activeNode}__kp_${activeKp}`;
+      const resetPolicy =
+        bundle?.streak_reset_policy ??
+        blueprintById[activeNode]?.streak_reset_policy ??
+        "hard_reset";
+      setKpMasteryProgress((prev) => {
+        const cur = prev[key] || 0;
+        const target =
+          bundle?.mastery_streak_required ?? getMasteryTargetForNode(activeNode, activeKp);
+        if (cur >= target) return prev; // already mastered this KP
+        const nextStreak =
+          resetPolicy === "soft_decrement" ? Math.max(0, cur - 1) : 0;
+        return { ...prev, [key]: nextStreak };
+      });
+    }
+    fetchDashboard();
+  };
+
+  const handleProblemCompleted = (response: PracticeSubmitResponse) => {
+    setLastSubmitResponse(response);
+    fetchDashboard();
+    const activeNode = bundle?.node_id || selectedNodeId;
+    const activeKp = bundle?.cognitive_level || selectedKp;
+    const targetForNode =
+      bundle?.mastery_streak_required && bundle.mastery_streak_required > 0
+        ? bundle.mastery_streak_required
+        : getMasteryTargetForNode(activeNode, activeKp);
+    const key = `${learnerId}__${activeNode}__kp_${activeKp}`;
+    const prevPasses = kpMasteryProgress[key] || 0;
+    const nextSeed = seedInput + 1;
+
+    if (reviewReturnKp !== null) {
+      setSeedInput(nextSeed);
+      fetchProblem(activeNode, activeKp, nextSeed, learnerId, true);
+      return;
+    }
+
+    if (response.counted_for_mastery) {
+      const updatedPasses = prevPasses + 1;
+      setKpMasteryProgress((prev) => ({
+        ...prev,
+        [key]: updatedPasses,
+      }));
+
+      if (updatedPasses >= targetForNode && activeKp < 4) {
+        const nextKp = activeKp + 1;
+        setHighestKpByNode((prev) => ({
+          ...prev,
+          [`${learnerId}__${activeNode}`]: Math.max(
+            prev[`${learnerId}__${activeNode}`] || 1,
+            nextKp
+          ),
+        }));
+        setSelectedKp(nextKp);
+        setSeedInput(nextSeed);
+        fetchProblem(activeNode, nextKp, nextSeed, learnerId, true);
+        return;
+      }
+
+      if (inspectorMode) {
+        setSeedInput(nextSeed);
+        fetchProblem(activeNode, activeKp, nextSeed, learnerId, true);
+        return;
+      }
+    }
+
+    if (response.next_problem && response.next_problem.node_id) {
+      setBundle(response.next_problem);
+      return;
+    }
+
+    setSeedInput(nextSeed);
+    fetchProblem(activeNode, activeKp, nextSeed, learnerId, true);
+  };
+
+  const handleSelectKpForReview = (targetKp: number) => {
+    const activeNode = bundle?.node_id || selectedNodeId;
+    if (reviewReturnKp !== null && targetKp === reviewReturnKp) {
+      setReviewReturnKp(null);
+      setSelectedKp(targetKp);
+      fetchProblem(activeNode, targetKp, seedInput, learnerId, true);
+      return;
+    }
+    const returnTo = reviewReturnKp ?? highestUnlockedKp;
+    setHighestKpByNode((prev) => ({
+      ...prev,
+      [`${learnerId}__${activeNode}`]: Math.max(
+        prev[`${learnerId}__${activeNode}`] || 1,
+        returnTo
+      ),
+    }));
+    setReviewReturnKp(targetKp === returnTo ? null : returnTo);
+    setSelectedKp(targetKp);
+    fetchProblem(activeNode, targetKp, seedInput, learnerId, true);
+  };
+
+  const handleExitReviewMode = () => {
+    const activeNode = bundle?.node_id || selectedNodeId;
+    const target = reviewReturnKp ?? highestUnlockedKp;
+    setReviewReturnKp(null);
+    setSelectedKp(target);
+    fetchProblem(activeNode, target, seedInput, learnerId, true);
+  };
+
+  const handleCompleteLesson = (response: PracticeSubmitResponse) => {
+    const activeNode = bundle?.node_id || selectedNodeId;
+    const activeKp = bundle?.cognitive_level || selectedKp;
+    const targetForNode =
+      bundle?.mastery_streak_required && bundle.mastery_streak_required > 0
+        ? bundle.mastery_streak_required
+        : getMasteryTargetForNode(activeNode, activeKp);
+    const key = `${learnerId}__${activeNode}__kp_${activeKp}`;
+    if (response.counted_for_mastery) {
+      setKpMasteryProgress((prev) => ({
+        ...prev,
+        [key]: Math.max(targetForNode, (prev[key] || 0) + 1),
+      }));
+    }
+    setHighestKpByNode((prev) => ({
+      ...prev,
+      [`${learnerId}__${activeNode}`]: 4,
+    }));
+    fetchDashboard();
+  };
+
+  const handleKeepPracticing = () => {
+    const activeNode = bundle?.node_id || selectedNodeId;
+    const activeKp = bundle?.cognitive_level || selectedKp;
+    const nextSeed = seedInput + 1;
+    setSeedInput(nextSeed);
+    fetchProblem(activeNode, activeKp, nextSeed, learnerId, true);
+  };
+
+  const handleInspectorSkipQuestion = () => {
+    const activeNode = bundle?.node_id || selectedNodeId;
+    const activeKp = bundle?.cognitive_level || selectedKp;
+    const nextSeed = seedInput + 1;
+    setSeedInput(nextSeed);
+    fetchProblem(activeNode, activeKp, nextSeed, learnerId, true);
+  };
+
+  const handleInspectorJumpToStage = (targetKp: number) => {
+    const activeNode = bundle?.node_id || selectedNodeId;
+    setReviewReturnKp(null);
+    setSelectedNodeId(activeNode);
+    setSelectedKp(targetKp);
+    setHighestKpByNode((prev) => ({
+      ...prev,
+      [`${learnerId}__${activeNode}`]: Math.max(
+        prev[`${learnerId}__${activeNode}`] || 1,
+        targetKp
+      ),
+    }));
+    fetchProblem(activeNode, targetKp, seedInput, learnerId, true);
+  };
+
+  const handleInspectorInstantMasterNode = async () => {
+    const activeNode = bundle?.node_id || selectedNodeId;
+    const targetForNode =
+      bundle?.mastery_streak_required && bundle.mastery_streak_required > 0
+        ? bundle.mastery_streak_required
+        : getMasteryTargetForNode(activeNode);
+    const apiBase = getApiBaseUrl();
+    const res = await fetch(`${apiBase}/v1/practice/inspector/master`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        learner_id: learnerId,
+        node_id: activeNode,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    setKpMasteryProgress((prev) => {
+      const next = { ...prev };
+      for (const kp of [1, 2, 3, 4]) {
+        next[`${learnerId}__${activeNode}__kp_${kp}`] = targetForNode;
+      }
+      return next;
+    });
+    setHighestKpByNode((prev) => ({
+      ...prev,
+      [`${learnerId}__${activeNode}`]: 4,
+    }));
+    await fetchDashboard();
+  };
+
+  const handleSelectLessonFromDashboard = (
+    nodeId: string,
+    startKp: number = 1
+  ) => {
+    setReviewReturnKp(null);
+    setSelectedNodeId(nodeId);
+    const nodeTarget = getMasteryTargetForNode(nodeId);
+    // Start at the first uncompleted KP for this node if available
+    let targetKp = startKp;
+    for (const kp of [1, 2, 3, 4]) {
+      const k = `${learnerId}__${nodeId}__kp_${kp}`;
+      if ((kpMasteryProgress[k] || 0) < nodeTarget) {
+        targetKp = kp;
+        break;
+      }
+    }
+    setSelectedKp(targetKp);
+    setActiveView("LESSON");
+    fetchProblem(nodeId, targetKp, seedInput, learnerId, true);
+  };
+
+  const nextUnlockedLesson = useMemo(
+    () =>
+      computeNextUnlockedLesson({
+        activeNodeId,
+        blueprintById,
+        blueprints,
+        dashboardLessons: dashboardData?.lessons,
+        localProgressByNode,
+      }),
+    [
+      activeNodeId,
+      blueprintById,
+      blueprints,
+      dashboardData?.lessons,
+      localProgressByNode,
+    ]
+  );
+
+  const handleCopyBugSnapshot = async () => {
+    const snapshot = {
+      timestamp: new Date().toISOString(),
+      learner_id: learnerId,
+      node_id: bundle?.node_id || selectedNodeId,
+      cognitive_level: bundle?.cognitive_level || selectedKp,
+      seed: seedInput,
+      prompt_sa_latex: bundle?.prompt_sa_latex,
+      worked_example: bundle?.worked_example
+        ? {
+            example_prompt_sa_latex:
+              bundle.worked_example.example_prompt_sa_latex,
+            modelled_steps: bundle.worked_example.modelled_steps,
+            faded_step_prompt_latex:
+              bundle.worked_example.faded_step_prompt_latex,
+            faded_step_canonical_answer:
+              bundle.worked_example.faded_step_canonical_answer,
+          }
+        : null,
+      last_raw_input: lastRawInput,
+      last_submit_response: lastSubmitResponse,
+    };
+
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(snapshot, null, 2));
+      setCopiedSnapshot(true);
+      setTimeout(() => setCopiedSnapshot(false), 2000);
+    } catch {
+      const textarea = document.createElement("textarea");
+      textarea.value = JSON.stringify(snapshot, null, 2);
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand("copy");
+      document.body.removeChild(textarea);
+      setCopiedSnapshot(true);
+      setTimeout(() => setCopiedSnapshot(false), 2000);
+    }
+  };
+
+  return (
+    <div
+      className={
+        isSlate
+          ? "axiom-slate min-h-screen bg-slate-950 text-slate-100"
+          : "min-h-screen bg-[#FAFAFA] text-slate-900"
+      }
+    >
+      <div className="bg-slate-900 text-slate-100 border-b border-slate-800 px-4 py-2 text-xs">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-bold tracking-wide text-indigo-400">
+              Axiom
+            </span>
+
+            <div className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveView("DASHBOARD");
+                  fetchDashboard();
+                }}
+                className={`rounded-md px-2.5 py-1 font-semibold transition cursor-pointer ${
+                  activeView === "DASHBOARD"
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-300 hover:text-white"
+                }`}
+              >
+                Learn Dashboard
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveView("LESSON")}
+                className={`rounded-md px-2.5 py-1 font-semibold transition cursor-pointer ${
+                  activeView === "LESSON"
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-300 hover:text-white"
+                }`}
+              >
+                Active Lesson
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setInspectorMode(!inspectorMode)}
+              className={`rounded px-2 py-1 font-semibold transition cursor-pointer ${
+                inspectorMode
+                  ? "bg-slate-800 border border-indigo-500/60 text-indigo-300"
+                  : "bg-slate-800 text-slate-400 hover:text-white"
+              }`}
+            >
+              {inspectorMode ? "Inspector: On" : "Inspector: Off"}
+            </button>
+
+            <div
+              className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700"
+              role="group"
+              aria-label="Workspace theme"
+            >
+              <button
+                type="button"
+                onClick={() => setTheme("light")}
+                className={`rounded-md px-2 py-0.5 font-semibold transition cursor-pointer ${
+                  theme === "light"
+                    ? "bg-slate-100 text-slate-900"
+                    : "text-slate-300 hover:text-white"
+                }`}
+              >
+                Light
+              </button>
+              <button
+                type="button"
+                onClick={() => setTheme("slate")}
+                className={`rounded-md px-2 py-0.5 font-semibold transition cursor-pointer ${
+                  theme === "slate"
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-300 hover:text-white"
+                }`}
+              >
+                Slate
+              </button>
+            </div>
+
+            <label className="flex items-center gap-1">
+              <span className="text-slate-400">Profile:</span>
+              <select
+                value={learnerId}
+                onChange={(e) => {
+                  const nextLearner = e.target.value;
+                  setLearnerId(nextLearner);
+                  setReviewReturnKp(null);
+                  fetchProblem(
+                    selectedNodeId,
+                    selectedKp,
+                    seedInput,
+                    nextLearner
+                  );
+                  fetchDashboard(nextLearner);
+                }}
+                className="rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
+              >
+                {LEARNER_PROFILES.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {!inspectorMode && blueprints.length > 0 && (
+              <label className="flex items-center gap-1">
+                <span className="text-slate-400">Gr 9 Term 1:</span>
+                <select
+                  aria-label="Grade 9 Term 1 topic selector"
+                  value={blueprintById[activeNodeId] ? activeNodeId : ""}
+                  onChange={(e) => {
+                    const nextNode = e.target.value;
+                    if (!nextNode) return;
+                    handleSelectLessonFromDashboard(nextNode, 1);
+                  }}
+                  className="max-w-[230px] rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
+                >
+                  <option value="">Jump to Gr 9 Term 1 node...</option>
+                  {blueprints.map((bp) => (
+                    <option key={bp.node_id} value={bp.node_id}>
+                      {bp.node_id} — {bp.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+
+          {inspectorMode && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                setReviewReturnKp(null);
+                setActiveView("LESSON");
+                fetchProblem();
+              }}
+              className="flex flex-wrap items-center gap-2"
+            >
+              <label className="flex items-center gap-1">
+                <span className="text-slate-400">Node:</span>
+                <select
+                  value={selectedNodeId}
+                  onChange={(e) => {
+                    const nextNode = e.target.value;
+                    setReviewReturnKp(null);
+                    setSelectedNodeId(nextNode);
+                    setSelectedKp(1);
+                    setActiveView("LESSON");
+                    fetchProblem(nextNode, 1, seedInput, learnerId, true);
+                  }}
+                  className="max-w-[280px] rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
+                >
+                  {blueprints.length > 0 && (
+                    <optgroup
+                      label={`Grade 9 Term 1 — Compiled Blueprints (${blueprints.length})`}
+                    >
+                      {blueprints.map((bp) => (
+                        <option key={bp.node_id} value={bp.node_id}>
+                          {bp.node_id} ({bp.title})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <optgroup label="Legacy Exponents Spine (11)">
+                    {INSPECTOR_NODES.map((n) => (
+                      <option key={n.id} value={n.id}>
+                        {n.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                </select>
+              </label>
+
+              <label className="flex items-center gap-1">
+                <span className="text-slate-400">KP:</span>
+                <select
+                  value={selectedKp}
+                  onChange={(e) => {
+                    const nextKp = Number(e.target.value);
+                    setReviewReturnKp(null);
+                    setSelectedKp(nextKp);
+                    setActiveView("LESSON");
+                    fetchProblem(
+                      selectedNodeId,
+                      nextKp,
+                      seedInput,
+                      learnerId,
+                      true
+                    );
+                  }}
+                  className="rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
+                >
+                  <option value={1}>KP 1 (Foundational / Numerical)</option>
+                  <option value={2}>KP 2 (Symbolic / Algebraic)</option>
+                  <option value={3}>KP 3 (Signed Coefficients / Scope)</option>
+                  <option value={4}>KP 4 (Multi-Step Synthesis)</option>
+                </select>
+              </label>
+
+              <label className="flex items-center gap-1">
+                <span className="text-slate-400">Seed:</span>
+                <input
+                  type="number"
+                  value={seedInput}
+                  onChange={(e) => setSeedInput(Number(e.target.value) || 1)}
+                  className="w-14 rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs font-mono text-white focus:border-indigo-500 focus:outline-hidden"
+                />
+              </label>
+
+              <button
+                type="submit"
+                className="rounded bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 font-semibold text-white transition cursor-pointer"
+              >
+                Load Problem
+              </button>
+
+              <button
+                type="button"
+                onClick={handleCopyBugSnapshot}
+                title="Copy current problem state to clipboard for debugging"
+                className="rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 font-medium text-slate-200 transition cursor-pointer"
+              >
+                {copiedSnapshot ? "Copied!" : "Copy Snapshot"}
+              </button>
+            </form>
+          )}
+        </div>
+      </div>
+
+      {activeView === "DASHBOARD" && dashboardData ? (
+        <LearnerDashboard
+          data={dashboardData}
+          localProgressByNode={localProgressByNode}
+          blueprints={blueprints}
+          onSelectLesson={handleSelectLessonFromDashboard}
+          inspector={inspectorMode}
+          theme={theme}
+        />
+      ) : loading ? (
+        <div className="max-w-2xl mx-auto py-20 px-4 text-center text-sm text-slate-400">
+          Generating mathematical problem bundle...
+        </div>
+      ) : error ? (
+        <div
+          className={`max-w-xl mx-auto my-12 rounded-2xl border p-6 text-sm space-y-3 ${
+            isSlate
+              ? "border-red-800 bg-red-950/60 text-red-200"
+              : "border-red-200 bg-red-50 text-red-900"
+          }`}
+        >
+          <p className="font-bold">Backend Connection or Generation Error</p>
+          <p className="font-mono text-xs">{error}</p>
+          <button
+            type="button"
+            onClick={() => fetchProblem()}
+            className="rounded-lg bg-red-900 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800 cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      ) : bundle ? (
+        <LessonPlayer
+          bundle={bundle}
+          learnerId={learnerId}
+          kpQuestionsCompleted={currentKpPasses}
+          kpQuestionsTarget={activeMasteryTarget}
+          kpPassesByKp={kpPassesByKp}
+          highestUnlockedKp={highestUnlockedKp}
+          reviewReturnKp={reviewReturnKp}
+          onSelectKpForReview={handleSelectKpForReview}
+          onExitReviewMode={handleExitReviewMode}
+          onCompleteLesson={handleCompleteLesson}
+          onKeepPracticing={handleKeepPracticing}
+          onReturnToDashboard={() => {
+            setReviewReturnKp(null);
+            setActiveView("DASHBOARD");
+            fetchDashboard();
+          }}
+          onStartNextLesson={(nextNodeId) =>
+            handleSelectLessonFromDashboard(nextNodeId, 1)
+          }
+          nextUnlockedLesson={nextUnlockedLesson}
+          totalXp={dashboardData?.total_xp}
+          streakDays={dashboardData?.streak_days}
+          streakFreezeActive={dashboardData?.streak_freeze_active}
+          theme={theme}
+          onProblemCompleted={handleProblemCompleted}
+          onSubmissionEvaluated={handleSubmissionEvaluated}
+          inspector={inspectorMode}
+          seed={seedInput}
+          onSkipQuestion={handleInspectorSkipQuestion}
+          onJumpToStage={handleInspectorJumpToStage}
+          onInstantMasterNode={handleInspectorInstantMasterNode}
+          calculatorPolicy={
+            bundle.calculator_policy ?? activeBlueprint?.calculator_policy
+          }
+          streakResetPolicy={
+            bundle.streak_reset_policy ?? activeBlueprint?.streak_reset_policy
+          }
+          hasBlueprintLesson={Boolean(
+            activeBlueprint?.has_lesson_markdown || bundle.lesson_markdown
+          )}
+          topicTitle={
+            activeBlueprint?.title ||
+            dashboardData?.lessons.find((l) => l.node_id === bundle.node_id)
+              ?.topic_title ||
+            INSPECTOR_NODES.find((n) => n.id === bundle.node_id)
+              ?.label.match(/\((.*)\)\s*$/)?.[1]
+          }
+        />
+      ) : (
+        <div
+          className={`max-w-xl mx-auto my-12 rounded-2xl border p-8 text-center space-y-2 ${
+            isSlate
+              ? "border-slate-700 bg-slate-900 text-slate-100"
+              : "border-slate-200 bg-white text-slate-900"
+          }`}
+        >
+          <p className="text-base font-semibold">
+            All Unlocked Curriculum Nodes Completed
+          </p>
+          <p className="text-xs text-slate-400">
+            Switch to Inspector Mode above to test specific CAPS nodes and KPs.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function AxiomPracticePage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen bg-[#FAFAFA] py-20 text-center text-sm text-slate-500">
+          Loading Axiom...
+        </div>
+      }
+    >
+      <AxiomPracticeContent />
+    </Suspense>
+  );
+}

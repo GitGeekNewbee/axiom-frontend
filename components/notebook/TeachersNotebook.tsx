@@ -1,0 +1,896 @@
+"use client";
+
+import React, { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  rawInputToPreviewLatex,
+  SaLatexMath,
+  type VisualPayload,
+} from "../LessonPlayer";
+import DecimalHopVisual, { detectDecimalHopSpec } from "./DecimalHopVisual";
+import LessonMarkdownRenderer, {
+  RichInline,
+  sanitizeLatexForSaMath,
+} from "./LessonMarkdownRenderer";
+import NotebookDiagram from "./NotebookDiagram";
+import type { WorkspaceTheme } from "./theme";
+import { getApiBaseUrl } from "../../lib/api";
+import {
+  adaptLatexColorsForTheme,
+  type DecimalHopSpec,
+  type EalTokenDef,
+  type MarginBadge,
+  type NotebookExample,
+  type NotebookPhase,
+  type NotebookSource,
+  parseRuleBullets,
+  toNotebookExample,
+} from "./types";
+
+interface TeachersNotebookProps {
+  nodeId: string;
+  activeKp: number;
+  highestUnlockedKp?: number;
+  phase: NotebookPhase;
+  topicTitle: string;
+  apiBaseUrl?: string;
+  seed?: number;
+  theme?: WorkspaceTheme;
+  /** Worked example (faded-step example) for the active KP. */
+  workedExample?: NotebookSource | null;
+  /** Twin worked example (same KP, different numbers). */
+  twinExample?: NotebookSource | null;
+  /** Full Markdown lesson content from /v1/practice/next or /v1/curriculum/nodes/{node_id}/lesson. */
+  lessonMarkdown?: string | null;
+  /** True when the node has a compiled blueprint lesson.md available on the backend. */
+  hasBlueprintLesson?: boolean;
+  visualPayload?: VisualPayload | null;
+  /** Tap-to-define term currently opened from the practice prompt. */
+  glossaryToken?: EalTokenDef | null;
+  onCloseGlossary?: () => void;
+  /** Mobile drawer: show [ Notebook Example ] [ Diagram ] tabs. */
+  compactTabs?: boolean;
+  /** Reveal every step of the active example (4th-tier hint). */
+  forceRevealAll?: boolean;
+  /** Optional collapse handler tucked into the notebook header. */
+  onCollapse?: () => void;
+  /** Full-stage lesson mode vs docked practice split. */
+  stageMode?: "lesson" | "practice";
+  /** Exit full-stage lesson into docked practice. */
+  onExitLesson?: () => void;
+  /** Label for the lesson-exit button in the playhead bar. */
+  exitLessonLabel?: string;
+  /** Re-open full-stage lesson from docked practice header. */
+  onReviewLesson?: () => void;
+}
+
+interface CachedKp {
+  main?: NotebookExample;
+  twin?: NotebookExample;
+}
+
+interface DisplayStep {
+  latex: string;
+  explanationShort?: string | null;
+  badge?: MarginBadge | null;
+  diagramAnchor?: string | null;
+  hopVisual?: DecimalHopSpec | null;
+  isFinalAnswer: boolean;
+  revealMs: number;
+}
+
+const emptySubscribe = () => () => {};
+const getTodayLabel = () =>
+  new Date().toLocaleDateString("en-ZA", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+
+function formatNotebookStepLabel(
+  explanationShort: string | null | undefined,
+  badgeText: string | null | undefined,
+  stepLatex: string,
+  idx: number
+): string {
+  const raw = (explanationShort || "").trim();
+  const isBoilerplate =
+    !raw ||
+    /^step\s+\d+\s*:\s*follow the worked calculation\.?$/i.test(raw) ||
+    /^apply this step\.?$/i.test(raw);
+  if (!isBoilerplate) {
+    // Strip redundant leading "Step N:" since the ordered list already prints "N."
+    return raw.replace(/^Step\s+\d+\s*:\s*/i, "");
+  }
+  if (badgeText && !/^follow the worked/i.test(badgeText)) {
+    return badgeText;
+  }
+  const low = stepLatex.toLowerCase();
+  if (/^\([a-d]\)/.test(low)) return `Part ${stepLatex.slice(0, 3)}`;
+  if (low.includes("simplify") || low.includes("\\dfrac") || low.includes("\\frac")) {
+    return "Simplify";
+  }
+  if (low.includes("\\sqrt")) return "Evaluate root";
+  if (low.includes("\\times")) return "Multiply";
+  if (low.includes("=")) return idx === 0 ? "Set up" : "Calculate";
+  return `Step ${idx + 1}`;
+}
+
+function buildCompletedFinalStepLatex(
+  fadedPrompt: string,
+  rawAnswer: string,
+  dark: boolean
+): string {
+  const trimmed = rawAnswer.trim();
+  const ansTex = /^-?\d{4,}$/.test(trimmed)
+    ? trimmed.replace(/\B(?=(\d{3})+(?!\d))/g, "\\,")
+    : rawInputToPreviewLatex(trimmed);
+  if (!ansTex) return fadedPrompt;
+  const color = dark ? "#34d399" : "#047857";
+  return fadedPrompt.replace(
+    /\\square/g,
+    `\\underline{\\textcolor{${color}}{\\mathbf{${ansTex}}}}`
+  );
+}
+
+export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
+  nodeId,
+  activeKp,
+  highestUnlockedKp = activeKp,
+  phase,
+  topicTitle,
+  apiBaseUrl,
+  seed = 1,
+  theme = "light",
+  workedExample,
+  twinExample,
+  lessonMarkdown,
+  hasBlueprintLesson = false,
+  visualPayload,
+  glossaryToken,
+  onCloseGlossary,
+  compactTabs = false,
+  forceRevealAll = false,
+  onCollapse,
+  stageMode = "practice",
+  onExitLesson,
+  exitLessonLabel,
+  onReviewLesson,
+}) => {
+  const dateLabel = useSyncExternalStore(emptySubscribe, getTodayLabel, () => "");
+
+  const activeContextKey = `${nodeId}__${activeKp}`;
+  const [tabOverride, setTabOverride] = useState<{
+    forKey: string;
+    kp: number;
+  } | null>(null);
+  const selectedKp =
+    tabOverride && tabOverride.forKey === activeContextKey
+      ? tabOverride.kp
+      : activeKp;
+
+  const [cache, setCache] = useState<Record<string, CachedKp>>({});
+  const [loadingTabKey, setLoadingTabKey] = useState<string | null>(null);
+  const [tabError, setTabError] = useState<string | null>(null);
+  const [shownByKey, setShownByKey] = useState<Record<string, number>>({});
+  const [mobileTab, setMobileTab] = useState<"EXAMPLE" | "DIAGRAM">("EXAMPLE");
+  const [fetchedLessons, setFetchedLessons] = useState<
+    Record<string, string | null>
+  >({});
+  const [notebookViewOverride, setNotebookViewOverride] = useState<{
+    forKey: string;
+    view: "LESSON_MD" | "WORKED_EXAMPLE";
+  } | null>(null);
+
+  const isLoadingLesson =
+    !lessonMarkdown && hasBlueprintLesson && !(nodeId in fetchedLessons);
+
+  // Fetch /v1/curriculum/nodes/{node_id}/lesson on-demand if lessonMarkdown was not
+  // already returned inline by /v1/practice/next.
+  useEffect(() => {
+    if (lessonMarkdown || !hasBlueprintLesson) return;
+    if (nodeId in fetchedLessons) return;
+    let cancelled = false;
+    const resolvedApiBase = apiBaseUrl || getApiBaseUrl();
+    fetch(
+      `${resolvedApiBase}/v1/curriculum/nodes/${encodeURIComponent(nodeId)}/lesson`,
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      }
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { lesson_markdown?: string } | null) => {
+        if (cancelled) return;
+        setFetchedLessons((prev) => ({
+          ...prev,
+          [nodeId]: data?.lesson_markdown ?? null,
+        }));
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setFetchedLessons((prev) => ({ ...prev, [nodeId]: null }));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [nodeId, lessonMarkdown, hasBlueprintLesson, apiBaseUrl, fetchedLessons]);
+
+  const effectiveLessonMarkdown =
+    lessonMarkdown ?? fetchedLessons[nodeId] ?? null;
+  const hasLessonMarkdown = Boolean(effectiveLessonMarkdown?.trim());
+  const viewKey = `${nodeId}__${stageMode}`;
+  const defaultNotebookView: "LESSON_MD" | "WORKED_EXAMPLE" =
+    stageMode === "lesson" && hasLessonMarkdown
+      ? "LESSON_MD"
+      : "WORKED_EXAMPLE";
+  const activeNotebookView: "LESSON_MD" | "WORKED_EXAMPLE" =
+    hasLessonMarkdown &&
+    notebookViewOverride &&
+    notebookViewOverride.forKey === viewKey
+      ? notebookViewOverride.view
+      : hasLessonMarkdown && !workedExample && !twinExample
+      ? "LESSON_MD"
+      : defaultNotebookView;
+
+  const syncKey = `${nodeId}__${activeKp}__${workedExample?.example_prompt_sa_latex ?? ""}__${twinExample?.example_prompt_sa_latex ?? ""}`;
+  const [prevSyncKey, setPrevSyncKey] = useState<string>("");
+  if (syncKey !== prevSyncKey) {
+    setPrevSyncKey(syncKey);
+    if (workedExample || twinExample) {
+      const k = `${nodeId}__${activeKp}`;
+      setCache((prev) => ({
+        ...prev,
+        [k]: {
+          main: workedExample
+            ? toNotebookExample(workedExample, activeKp, topicTitle)
+            : prev[k]?.main,
+          twin: twinExample
+            ? toNotebookExample(twinExample, activeKp, topicTitle)
+            : prev[k]?.twin,
+        },
+      }));
+    }
+  }
+
+  const key = `${nodeId}__${selectedKp}`;
+  const propFallbackEntry: CachedKp | undefined = useMemo(() => {
+    if (selectedKp !== activeKp || (!workedExample && !twinExample)) {
+      return undefined;
+    }
+    return {
+      main: workedExample
+        ? toNotebookExample(workedExample, activeKp, topicTitle)
+        : undefined,
+      twin: twinExample
+        ? toNotebookExample(twinExample, activeKp, topicTitle)
+        : undefined,
+    };
+  }, [selectedKp, activeKp, workedExample, twinExample, topicTitle]);
+
+  const entry = cache[key] ?? propFallbackEntry;
+  // I Do shows the example the faded step belongs to; We/You Do pins the twin.
+  const example =
+    phase === "I_DO" && selectedKp === activeKp
+      ? entry?.main ?? entry?.twin
+      : entry?.twin ?? entry?.main;
+
+  const dark = theme === "slate";
+  const isLesson = stageMode === "lesson";
+  const hideFinalAnswer = phase === "I_DO" && selectedKp === activeKp;
+
+  const displaySteps: DisplayStep[] = useMemo(() => {
+    if (!example) return [];
+    const hasExplicitFinal = example.steps.some(
+      (s) => s.margin_badge?.text?.toLowerCase() === "final answer"
+    );
+    const list: DisplayStep[] = [];
+    for (const s of example.steps) {
+      const isFinal = s.margin_badge?.text?.toLowerCase() === "final answer";
+      if (hideFinalAnswer && isFinal) continue;
+      list.push({
+        latex: adaptLatexColorsForTheme(s.step_latex, dark),
+        explanationShort: s.explanation_short,
+        badge: s.margin_badge,
+        diagramAnchor: s.diagram_anchor,
+        hopVisual: detectDecimalHopSpec({
+          nodeId,
+          promptLatex: example.prompt_latex,
+          step: s,
+          isFinalAnswer: isFinal,
+        }),
+        isFinalAnswer: isFinal,
+        revealMs: s.reveal_ms ?? (isFinal ? 1400 : 1500),
+      });
+    }
+    if (
+      !hideFinalAnswer &&
+      !hasExplicitFinal &&
+      example.faded_prompt_latex &&
+      example.faded_answer_raw
+    ) {
+      list.push({
+        latex: buildCompletedFinalStepLatex(
+          example.faded_prompt_latex,
+          example.faded_answer_raw,
+          dark
+        ),
+        explanationShort: "Write the final answer neatly.",
+        badge: { text: "Final answer", tone: "green" },
+        isFinalAnswer: true,
+        revealMs: 1400,
+      });
+    }
+    return list;
+  }, [example, dark, hideFinalAnswer, nodeId]);
+
+  const totalSteps = displaySteps.length;
+  const playheadKey = `${nodeId}__${selectedKp}__${hideFinalAnswer ? "IDO" : "TWIN"}__${example?.prompt_latex ?? ""}`;
+  const isShowAll = forceRevealAll;
+  const shown =
+    totalSteps === 0
+      ? 0
+      : isShowAll
+      ? totalSteps
+      : Math.min(totalSteps, Math.max(1, shownByKey[playheadKey] ?? 1));
+  const activeStep = shown > 0 ? displaySteps[shown - 1] : undefined;
+
+  const parsedRule = useMemo(
+    () => (example ? parseRuleBullets(example.rule_latex) : { bullets: [] }),
+    [example]
+  );
+
+  const handleNextStep = () => {
+    setShownByKey((p) => ({
+      ...p,
+      [playheadKey]: Math.min(totalSteps, shown + 1),
+    }));
+  };
+
+  const maxReachableKp = Math.max(activeKp, highestUnlockedKp);
+
+  const handleTabClick = async (k: number) => {
+    setTabOverride({ forKey: activeContextKey, kp: k });
+    setTabError(null);
+    const tabKey = `${nodeId}__${k}`;
+    const alreadyCached = Boolean(cache[tabKey]?.main || cache[tabKey]?.twin);
+    if (alreadyCached || (k === activeKp && (workedExample || twinExample))) {
+      return;
+    }
+
+    setLoadingTabKey(tabKey);
+    try {
+      const params = new URLSearchParams({
+        node_id: nodeId,
+        cognitive_level: String(k),
+        seed: String(seed),
+      });
+      const resolvedApiBase = apiBaseUrl || getApiBaseUrl();
+      const res = await fetch(
+        `${resolvedApiBase}/v1/practice/example?${params.toString()}`,
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+        }
+      );
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data: {
+        topic_title?: string;
+        worked_example?: NotebookSource | null;
+        twin_example?: NotebookSource | null;
+        lesson_markdown?: string | null;
+      } = await res.json();
+      const titleForTab = data.topic_title || topicTitle;
+      if (data.lesson_markdown) {
+        setFetchedLessons((prev) => ({
+          ...prev,
+          [nodeId]: data.lesson_markdown ?? null,
+        }));
+      }
+      setCache((prev) => ({
+        ...prev,
+        [tabKey]: {
+          main: data.worked_example
+            ? toNotebookExample(data.worked_example, k, titleForTab)
+            : prev[tabKey]?.main,
+          twin: data.twin_example
+            ? toNotebookExample(data.twin_example, k, titleForTab)
+            : prev[tabKey]?.twin,
+        },
+      }));
+    } catch {
+      setTabError("Could not load that stage's example.");
+    } finally {
+      setLoadingTabKey((cur) => (cur === tabKey ? null : cur));
+    }
+  };
+
+  const paper = dark
+    ? "bg-slate-900 text-slate-100 border-slate-700"
+    : "bg-[#fffef7] text-slate-900 border-slate-300";
+  const gridLine = dark ? "rgba(148,163,184,0.12)" : "rgba(59,130,246,0.14)";
+  const showDiagram = Boolean(visualPayload);
+  const showTabs =
+    Boolean(example) || loadingTabKey !== null || maxReachableKp > 1;
+
+  return (
+    <aside
+      aria-label="Teacher's Notebook"
+      className={`min-w-0 max-w-full rounded-2xl border shadow-xs ${paper}`}
+      style={{
+        backgroundImage: `linear-gradient(${gridLine} 1px, transparent 1px), linear-gradient(90deg, ${gridLine} 1px, transparent 1px)`,
+        backgroundSize: "24px 24px",
+      }}
+    >
+      {/* Header: topic (left, underlined) + review/date/collapse (right) */}
+      <div className="flex items-start justify-between gap-3 rounded-t-2xl border-b border-current/10 px-4 pt-3.5 pb-2.5">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <h2 className="text-base sm:text-lg font-bold leading-snug underline decoration-2 underline-offset-4 decoration-rose-400">
+            {example?.title || topicTitle}
+          </h2>
+          {isLesson && (
+            <span
+              className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                dark
+                  ? "border-indigo-700/70 bg-indigo-950/70 text-indigo-200"
+                  : "border-indigo-200 bg-indigo-50 text-indigo-700"
+              }`}
+            >
+              Guided Lesson
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          {!isLesson && onReviewLesson && (
+            <button
+              type="button"
+              onClick={onReviewLesson}
+              className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold transition cursor-pointer ${
+                dark
+                  ? "border-indigo-700/70 bg-indigo-950/60 text-indigo-200 hover:bg-indigo-900/70"
+                  : "border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+              }`}
+            >
+              ← Review Lesson
+            </button>
+          )}
+          <span
+            className={`text-xs font-medium italic opacity-80 ${
+              isLesson ? "" : "hidden sm:inline"
+            }`}
+            suppressHydrationWarning
+          >
+            {dateLabel}
+          </span>
+          {!isLesson && onCollapse && (
+            <button
+              type="button"
+              onClick={onCollapse}
+              className="rounded-md border border-current/20 px-2 py-0.5 text-[11px] font-semibold opacity-80 hover:opacity-100 cursor-pointer"
+            >
+              Collapse
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Lesson Notes vs Worked Example view toggle (for compiled blueprint nodes) */}
+      {(hasLessonMarkdown || isLoadingLesson) && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 px-3 pt-2"
+          role="tablist"
+          aria-label="Notebook view"
+        >
+          <div className="inline-flex gap-1">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeNotebookView === "LESSON_MD"}
+              onClick={() =>
+                setNotebookViewOverride({ forKey: viewKey, view: "LESSON_MD" })
+              }
+              className={`rounded-lg px-3 py-1 text-xs font-semibold transition cursor-pointer ${
+                activeNotebookView === "LESSON_MD"
+                  ? "bg-indigo-600 text-white shadow-2xs"
+                  : dark
+                  ? "border border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white"
+                  : "border border-slate-300/80 bg-white/80 text-slate-700 hover:bg-indigo-50"
+              }`}
+            >
+              Full Lesson Notes
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeNotebookView === "WORKED_EXAMPLE"}
+              onClick={() =>
+                setNotebookViewOverride({
+                  forKey: viewKey,
+                  view: "WORKED_EXAMPLE",
+                })
+              }
+              className={`rounded-lg px-3 py-1 text-xs font-semibold transition cursor-pointer ${
+                activeNotebookView === "WORKED_EXAMPLE"
+                  ? "bg-indigo-600 text-white shadow-2xs"
+                  : dark
+                  ? "border border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white"
+                  : "border border-slate-300/80 bg-white/80 text-slate-700 hover:bg-indigo-50"
+              }`}
+            >
+              Worked Example
+            </button>
+          </div>
+          {isLesson && activeNotebookView === "LESSON_MD" && onExitLesson && (
+            <button
+              type="button"
+              onClick={onExitLesson}
+              className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-500 cursor-pointer"
+            >
+              {exitLessonLabel ?? "Start Practice →"}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Mobile tabs */}
+      {compactTabs && showDiagram && activeNotebookView === "WORKED_EXAMPLE" && (
+        <div className="flex gap-1 px-3 pt-2">
+          {(["EXAMPLE", "DIAGRAM"] as const).map((t) => (
+            <button
+              key={t}
+              type="button"
+              onClick={() => setMobileTab(t)}
+              className={`rounded-md px-2.5 py-1 text-xs font-semibold cursor-pointer ${
+                mobileTab === t
+                  ? "bg-indigo-600 text-white"
+                  : "border border-current/20 opacity-80"
+              }`}
+            >
+              {t === "EXAMPLE" ? "Notebook Example" : "Diagram"}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* KP-synced example tabs */}
+      {showTabs && activeNotebookView === "WORKED_EXAMPLE" && (
+        <div className="flex flex-wrap gap-1 px-3 pt-2" role="tablist">
+          {[1, 2, 3, 4].map((k) => {
+            const tabKey = `${nodeId}__${k}`;
+            const reachable =
+              k <= maxReachableKp ||
+              Boolean(cache[tabKey]?.main || cache[tabKey]?.twin);
+            return (
+              <button
+                key={k}
+                role="tab"
+                aria-selected={selectedKp === k}
+                type="button"
+                disabled={!reachable}
+                onClick={() => handleTabClick(k)}
+                className={`rounded-t-lg px-3 py-1 text-xs font-semibold transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-30 ${
+                  selectedKp === k
+                    ? "bg-rose-500 text-white"
+                    : "border border-current/20 opacity-85 hover:opacity-100"
+                }`}
+              >
+                Example {k}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="px-4 py-3 space-y-3 min-h-[160px]">
+        {glossaryToken && (
+          <div
+            className={`rounded-lg border px-3 py-2 text-xs space-y-1 ${
+              dark
+                ? "border-indigo-700/70 bg-indigo-950/70 text-indigo-100"
+                : "border-indigo-300 bg-indigo-50 text-indigo-950"
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <span>
+                <strong className="underline">{glossaryToken.term}</strong>
+                {" — "}
+                {glossaryToken.definition}
+              </span>
+              <button
+                type="button"
+                onClick={onCloseGlossary}
+                aria-label="Close definition"
+                className="font-bold cursor-pointer"
+              >
+                ×
+              </button>
+            </div>
+            {glossaryToken.visual_cue_latex && (
+              <div className="text-sm">
+                <SaLatexMath content={glossaryToken.visual_cue_latex} />
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeNotebookView === "LESSON_MD" && hasLessonMarkdown ? (
+          <div className="space-y-4">
+            <LessonMarkdownRenderer
+              markdown={effectiveLessonMarkdown!}
+              dark={dark}
+            />
+            {isLesson && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-current/10 pt-3">
+                {Boolean(example) ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setNotebookViewOverride({
+                        forKey: viewKey,
+                        view: "WORKED_EXAMPLE",
+                      })
+                    }
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                      dark
+                        ? "border-indigo-700/70 bg-indigo-950/60 text-indigo-200 hover:bg-indigo-900/70"
+                        : "border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+                    }`}
+                  >
+                    Step Through Worked Example →
+                  </button>
+                ) : (
+                  <span />
+                )}
+                {onExitLesson && (
+                  <button
+                    type="button"
+                    onClick={onExitLesson}
+                    className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-500 cursor-pointer"
+                  >
+                    {exitLessonLabel ?? "Start Practice →"}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        ) : activeNotebookView === "LESSON_MD" && isLoadingLesson ? (
+          <p className="text-sm italic opacity-75">Loading full lesson notes...</p>
+        ) : compactTabs && mobileTab === "DIAGRAM" && showDiagram ? (
+          <NotebookDiagram
+            visualPayload={visualPayload}
+            activeAnchor={activeStep?.diagramAnchor}
+            calloutText={activeStep?.badge?.text}
+          />
+        ) : loadingTabKey === key ? (
+          <p className="text-sm italic opacity-75">
+            Loading Example {selectedKp}...
+          </p>
+        ) : tabError && !example ? (
+          <p className="text-xs text-rose-500 font-medium">{tabError}</p>
+        ) : !example ? (
+          showDiagram ? (
+            <NotebookDiagram visualPayload={visualPayload} />
+          ) : (
+            <p className="text-sm italic opacity-70">
+              No example is available for this stage yet.
+            </p>
+          )
+        ) : (
+          <>
+            {/* Concise Key Rule Bullets */}
+            <div
+              className={`rounded-lg border px-3 py-2 text-xs sm:text-sm space-y-1 overflow-x-auto max-w-full ${
+                dark
+                  ? "border-amber-700/60 bg-amber-950/50 text-amber-100"
+                  : "border-amber-300/70 bg-amber-50/80 text-amber-950"
+              }`}
+            >
+              <div className="flex flex-wrap items-baseline gap-1.5">
+                <span className="text-[11px] font-bold tracking-wide">
+                  Key Rule
+                </span>
+                {parsedRule.heading && (
+                  <span className="text-[11px] font-semibold opacity-80">
+                    · <RichInline text={parsedRule.heading} dark={dark} />
+                  </span>
+                )}
+              </div>
+              <ul className="space-y-0.5 pl-3.5 list-disc">
+                {parsedRule.bullets.map((bullet, bi) => (
+                  <li key={bi} className="leading-snug">
+                    <RichInline text={bullet} dark={dark} />
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            <div className="text-base font-semibold overflow-x-auto max-w-full">
+              <SaLatexMath
+                content={sanitizeLatexForSaMath(example.prompt_latex)}
+              />
+            </div>
+
+            {!compactTabs && showDiagram && (
+              <NotebookDiagram
+                visualPayload={visualPayload}
+                activeAnchor={activeStep?.diagramAnchor}
+                calloutText={activeStep?.badge?.text}
+              />
+            )}
+
+            {/* Two-Column Workbook Working Lines: Black Pen (Left) + Blue Pen (Right) */}
+            {displaySteps.length > 0 && (
+              <div>
+                <div
+                  className={`hidden md:grid md:grid-cols-[minmax(0,38fr)_minmax(0,62fr)] border-b pb-1.5 mb-2 text-[11px] font-bold tracking-wide ${
+                    dark ? "border-slate-700/80" : "border-slate-300/70"
+                  }`}
+                >
+                  <span
+                    className={`${isLesson ? "md:pr-4" : "md:pr-2.5"} ${
+                      dark ? "text-slate-300" : "text-slate-600"
+                    }`}
+                  >
+                    Steps to Follow
+                  </span>
+                  <span
+                    className={`${isLesson ? "md:pl-5" : "md:pl-3"} ${
+                      dark ? "text-[#60A5FA]" : "text-[#1D4ED8]"
+                    }`}
+                  >
+                    What You Write
+                  </span>
+                </div>
+
+                <ol className="space-y-2.5">
+                  {displaySteps.slice(0, shown).map((step, idx) => {
+                    const isActive = idx === shown - 1 && !isShowAll;
+                    const rowTone = step.isFinalAnswer
+                      ? dark
+                        ? "rounded-lg border px-2.5 py-2 bg-emerald-950/50 border-emerald-700/60"
+                        : "rounded-lg border px-2.5 py-2 bg-emerald-50/75 border-emerald-200/80"
+                      : isActive
+                      ? dark
+                        ? "border-b border-dashed border-current/15 pb-2 pl-2 border-l-2 border-l-indigo-400"
+                        : "border-b border-dashed border-current/15 pb-2 pl-2 border-l-2 border-l-indigo-500"
+                      : "border-b border-dashed border-current/15 pb-2";
+
+                    const stepRenderKey = `${playheadKey}-${idx}`;
+                    const leftText = formatNotebookStepLabel(
+                      step.explanationShort,
+                      step.badge?.text,
+                      step.latex,
+                      idx
+                    );
+                    const sanitizedStepLatex = sanitizeLatexForSaMath(
+                      step.latex
+                    );
+                    const penDotColor = dark ? "#60A5FA" : "#1D4ED8";
+                    const penDotRing = dark
+                      ? "rgba(96, 165, 250, 0.28)"
+                      : "rgba(29, 78, 216, 0.22)";
+                    const penDotGlow = dark
+                      ? "rgba(96, 165, 250, 0.65)"
+                      : "rgba(29, 78, 216, 0.55)";
+
+                    return (
+                      <li
+                        key={stepRenderKey}
+                        className={`grid grid-cols-1 md:grid-cols-[minmax(0,38fr)_minmax(0,62fr)] ${
+                          isLesson ? "gap-2 md:gap-0" : "gap-1.5 md:gap-0"
+                        } transition-colors ${rowTone}`}
+                      >
+                        {/* Left Column (~38%): Black Pen Steps to Follow */}
+                        <div
+                          className={`min-w-0 font-sans leading-snug ${
+                            isLesson ? "text-[13px] sm:text-sm md:pr-4" : "text-xs md:pr-2.5"
+                          } ${dark ? "text-[#F1F5F9]" : "text-[#0F172A]"} md:border-r ${
+                            dark ? "md:border-slate-700/80" : "md:border-rose-300/60"
+                          } ${isActive ? "axiom-step-enter" : ""}`}
+                        >
+                          <div className="flex items-start gap-1.5">
+                            <span className="shrink-0 font-bold opacity-60 tabular-nums">
+                              {idx + 1}.
+                            </span>
+                            <p className="min-w-0">
+                              <RichInline text={leftText} dark={dark} />
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Right Column (~62%): Blue Pen Student Working */}
+                        <div
+                          className={`min-w-0 overflow-x-auto space-y-2 ${
+                            isLesson ? "md:pl-5" : "md:pl-3"
+                          } ${dark ? "text-[#60A5FA]" : "text-[#1D4ED8]"}`}
+                        >
+                          <div
+                            className={`px-1.5 break-words ${
+                              isLesson ? "text-base sm:text-lg" : "text-sm"
+                            } ${step.isFinalAnswer ? "font-semibold py-1" : "font-medium py-0.5"}`}
+                          >
+                            {isActive ? (
+                              <span
+                                className="axiom-ink-stage"
+                                style={
+                                  {
+                                    "--ink-ms": `${step.revealMs}ms`,
+                                    "--ink-delay": "120ms",
+                                    "--pen-dot-color": penDotColor,
+                                    "--pen-dot-ring": penDotRing,
+                                    "--pen-dot-glow": penDotGlow,
+                                  } as React.CSSProperties
+                                }
+                              >
+                                <span className="axiom-ink-write">
+                                  <SaLatexMath content={sanitizedStepLatex} />
+                                </span>
+                                <span aria-hidden className="axiom-ink-cursor" />
+                              </span>
+                            ) : (
+                              <SaLatexMath content={sanitizedStepLatex} />
+                            )}
+                          </div>
+
+                          {step.hopVisual && (
+                            <div className="px-1.5">
+                              <DecimalHopVisual
+                                numberStr={step.hopVisual.numberStr}
+                                direction={step.hopVisual.direction}
+                                hops={step.hopVisual.hops}
+                                dark={dark}
+                                instant={!isActive}
+                                startDelayMs={250}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </div>
+            )}
+
+            {/* Simplified Playhead Bar */}
+            {totalSteps > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-current/10 pt-2.5">
+                <div className="flex items-center gap-2">
+                  {shown < totalSteps && (
+                    <button
+                      type="button"
+                      onClick={handleNextStep}
+                      className="rounded-lg bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-500 cursor-pointer"
+                    >
+                      Next Step ▶
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2.5">
+                  <span className="text-[11px] opacity-65 tabular-nums">
+                    Step {shown} of {totalSteps}
+                  </span>
+                  {shown >= totalSteps && isLesson && onExitLesson && (
+                    <button
+                      type="button"
+                      onClick={onExitLesson}
+                      className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-500 cursor-pointer"
+                    >
+                      {exitLessonLabel ?? "Start Practice →"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </aside>
+  );
+};
+
+export default TeachersNotebook;

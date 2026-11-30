@@ -1,0 +1,1010 @@
+"use client";
+
+import React, { useState } from "react";
+import type { WorkspaceTheme } from "./notebook/theme";
+
+export interface DailyXPPoint {
+  day_short: string;
+  date_iso: string;
+  xp_earned: number;
+  active_minutes: number;
+  questions_answered: number;
+}
+
+export interface LeagueMemberEntry {
+  rank: number;
+  display_name: string;
+  weekly_xp: number;
+  is_current_learner: boolean;
+}
+
+export interface PrerequisiteSummary {
+  node_id: string;
+  topic_title: string;
+  is_mastered: boolean;
+}
+
+export interface ModuleLessonCard {
+  node_id: string;
+  grade: number;
+  topic_title: string;
+  macro_strand: string;
+  status: "MASTERED" | "UNLOCKED" | "LOCKED" | string;
+  progress_pct: number;
+  consecutive_passes: number;
+  passes_target: number;
+  xp_reward: number;
+  prerequisites: PrerequisiteSummary[];
+}
+
+export interface CompiledBlueprintSummary {
+  node_id: string;
+  title: string;
+  grade: number;
+  term: number;
+  topic: string;
+  macro_strand: string;
+  generator_module: string;
+  working_mode: string;
+  calculator_policy: string;
+  mastery_streak_required: number;
+  streak_reset_policy: string;
+  review_reps_required: number;
+  is_diagnostic_anchor: boolean;
+  prerequisite_ids: string[];
+  prerequisite_weights?: Record<string, number>;
+  fire_credit_weights: Record<string, number>;
+  unlocks: string[];
+  target_seconds_per_item?: number | null;
+  has_lesson_markdown: boolean;
+}
+
+export interface LearnerDashboardData {
+  learner_id: string;
+  display_name: string;
+  enrolled_grade: number;
+  module_title: string;
+  module_completion_pct: number;
+  total_xp: number;
+  today_xp: number;
+  daily_goal_xp: number;
+  week_total_xp: number;
+  weekly_series: DailyXPPoint[];
+  league_name: string;
+  league_days_left: number;
+  league_entries: LeagueMemberEntry[];
+  lessons: ModuleLessonCard[];
+  /** Optional backend streak data; hidden gracefully when absent. */
+  streak_days?: number;
+  streak_freeze_active?: boolean;
+}
+
+interface LearnerDashboardProps {
+  data: LearnerDashboardData;
+  localProgressByNode: Record<string, number>;
+  blueprints?: CompiledBlueprintSummary[];
+  onSelectLesson: (nodeId: string, startKp?: number) => void;
+  /** Inspector On shows raw node IDs; Off hides them. */
+  inspector?: boolean;
+  theme?: WorkspaceTheme;
+}
+
+const PROMOTION_ZONE_RANKS = 3;
+const NEIGHBOURHOOD = 2;
+
+/** Top-3 promotion zone + ±2 ranks around the learner; "gap" marks hidden ranks. */
+export function windowLeagueEntries(
+  entries: LeagueMemberEntry[]
+): (LeagueMemberEntry | "gap")[] {
+  const sorted = [...entries].sort((a, b) => a.rank - b.rank);
+  const me = sorted.find((e) => e.is_current_learner);
+  const keep = sorted.filter(
+    (e) =>
+      e.rank <= PROMOTION_ZONE_RANKS ||
+      (me !== undefined && Math.abs(e.rank - me.rank) <= NEIGHBOURHOOD && e.rank <= me.rank + NEIGHBOURHOOD)
+  );
+  const out: (LeagueMemberEntry | "gap")[] = [];
+  keep.forEach((e, i) => {
+    if (i > 0 && e.rank - keep[i - 1].rank > 1) out.push("gap");
+    out.push(e);
+  });
+  return out;
+}
+
+export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
+  data,
+  localProgressByNode,
+  blueprints = [],
+  onSelectLesson,
+  inspector = true,
+  theme = "light",
+}) => {
+  const isSlate = theme === "slate";
+  const [showCompletedLessons, setShowCompletedLessons] =
+    useState<boolean>(true);
+  const [blueprintTopicFilter, setBlueprintTopicFilter] =
+    useState<string>("ALL");
+
+  const blueprintTopics = Array.from(
+    new Set(blueprints.map((bp) => bp.topic))
+  );
+  const blueprintTitleById: Record<string, string> = {};
+  for (const bp of blueprints) {
+    blueprintTitleById[bp.node_id] = bp.title;
+  }
+  const filteredBlueprints =
+    blueprintTopicFilter === "ALL"
+      ? blueprints
+      : blueprints.filter((bp) => bp.topic === blueprintTopicFilter);
+
+  const blueprintMasteredCount = blueprints.filter(
+    (bp) => (localProgressByNode[bp.node_id] || 0) >= 100
+  ).length;
+  const blueprintCompletionPct =
+    blueprints.length > 0
+      ? Math.round(
+          blueprints.reduce(
+            (sum, bp) => sum + Math.min(100, localProgressByNode[bp.node_id] || 0),
+            0
+          ) / blueprints.length
+        )
+      : data.module_completion_pct;
+
+  const windowedLeague = windowLeagueEntries(data.league_entries);
+
+  const todayPct = Math.min(
+    100,
+    Math.round((data.today_xp / Math.max(1, data.daily_goal_xp)) * 100)
+  );
+  const maxChartScale = Math.max(
+    100,
+    ...data.weekly_series.map((d) => d.xp_earned)
+  );
+
+  // Merge local session KP passes into lesson progress
+  const enrichedLessons = data.lessons.map((lesson) => {
+    const localPct = localProgressByNode[lesson.node_id] || 0;
+    const effectivePct =
+      lesson.status === "MASTERED"
+        ? 100
+        : Math.max(lesson.progress_pct, localPct);
+    return {
+      ...lesson,
+      progress_pct: effectivePct,
+    };
+  });
+
+  // Separate unmastered (Up Next / Locked) from Mastered (100%) lessons
+  const activeAndUpcomingLessons = enrichedLessons.filter(
+    (l) => l.status !== "MASTERED" && l.progress_pct < 100
+  );
+  const completedLessons = enrichedLessons.filter(
+    (l) => l.status === "MASTERED" || l.progress_pct >= 100
+  );
+
+  // Identify the primary active lesson to highlight at the very top
+  const primaryActiveNodeId =
+    activeAndUpcomingLessons.find(
+      (l) => l.status === "UNLOCKED" && l.progress_pct > 0
+    )?.node_id ||
+    activeAndUpcomingLessons.find((l) => l.status === "UNLOCKED")?.node_id ||
+    activeAndUpcomingLessons[0]?.node_id ||
+    enrichedLessons[0]?.node_id;
+
+  const renderLessonCard = (lesson: ModuleLessonCard) => {
+    const isPrimaryActive = lesson.node_id === primaryActiveNodeId;
+    const isMastered =
+      lesson.status === "MASTERED" || lesson.progress_pct >= 100;
+    const prereqsMet = lesson.prerequisites.every((p) => p.is_mastered);
+    const isUnlocked =
+      !isMastered && (lesson.status === "UNLOCKED" || prereqsMet);
+    const isLocked = !isMastered && !isUnlocked;
+    const estMinutes = lesson.grade >= 9 ? 10 : 8;
+
+    return (
+      <div
+        key={lesson.node_id}
+        className={`rounded-2xl border transition-all ${
+          isPrimaryActive
+            ? isSlate
+              ? "bg-slate-900 border-indigo-500 shadow-sm ring-2 ring-indigo-500/20 p-5 sm:p-6"
+              : "bg-white border-indigo-400 shadow-sm ring-2 ring-indigo-100 p-5 sm:p-6"
+            : isMastered
+            ? isSlate
+              ? "border-emerald-800/80 bg-emerald-950/25 p-4 sm:p-5"
+              : "border-emerald-200/90 bg-emerald-50/15 bg-white p-4 sm:p-5"
+            : isUnlocked
+            ? isSlate
+              ? "bg-slate-900 border-slate-700 hover:border-indigo-500 p-5"
+              : "bg-white border-slate-200/90 hover:border-indigo-200 p-5"
+            : isSlate
+            ? "border-slate-800 bg-slate-900/60 opacity-85 p-5"
+            : "border-slate-200/70 bg-slate-50/40 opacity-85 p-5"
+        }`}
+      >
+        {/* Top Row: Status Icon + Lesson Badge + XP Reward */}
+        <div className="flex items-center justify-between gap-2 mb-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {isMastered ? (
+              <span
+                className={`inline-flex h-5 w-5 items-center justify-center rounded-full text-xs font-bold ${
+                  isSlate
+                    ? "bg-emerald-900 text-emerald-300"
+                    : "bg-emerald-100 text-emerald-700"
+                }`}
+              >
+                ✓
+              </span>
+            ) : isUnlocked ? (
+              <svg
+                className={`h-4 w-4 ${
+                  isSlate ? "text-indigo-400" : "text-indigo-600"
+                }`}
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2.2}
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M8 11V7a4 4 0 118 0m-4 8v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2z"
+                />
+              </svg>
+            ) : (
+              <svg
+                className="h-4 w-4 text-slate-400"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2.2}
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"
+                />
+              </svg>
+            )}
+
+            <span
+              className={`text-xs font-bold ${
+                isSlate ? "text-indigo-200" : "text-indigo-950"
+              }`}
+            >
+              Lesson · Grade {lesson.grade}
+            </span>
+            {!isMastered &&
+              (isUnlocked ? (
+                <span
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
+                    isSlate
+                      ? "bg-emerald-950/70 border-emerald-700 text-emerald-300"
+                      : "bg-emerald-50 border-emerald-300 text-emerald-700"
+                  }`}
+                >
+                  🔓 Ready
+                </span>
+              ) : (
+                <span
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
+                    isSlate
+                      ? "bg-slate-800 border-slate-700 text-slate-400"
+                      : "bg-slate-100 border-slate-300 text-slate-500"
+                  }`}
+                >
+                  🔒 Locked
+                </span>
+              ))}
+            {inspector && (
+              <span
+                className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                  isSlate
+                    ? "bg-slate-800 text-slate-300"
+                    : "bg-slate-100 text-slate-600"
+                }`}
+              >
+                {lesson.node_id}
+              </span>
+            )}
+            {isPrimaryActive && (
+              <span
+                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
+                  isSlate
+                    ? "bg-indigo-950 border-indigo-700 text-indigo-300"
+                    : "bg-indigo-50 border-indigo-200 text-indigo-700"
+                }`}
+              >
+                Up Next
+              </span>
+            )}
+          </div>
+
+          <span className="text-xs font-semibold text-slate-400">
+            {isMastered
+              ? `${lesson.xp_reward} XP`
+              : `~${estMinutes} mins • ${lesson.xp_reward} XP`}
+          </span>
+        </div>
+
+        {/* Specific Lesson Concept Title */}
+        <h3
+          className={`text-base sm:text-lg font-bold ${
+            isSlate ? "text-slate-100" : "text-slate-900"
+          }`}
+        >
+          {lesson.topic_title}
+        </h3>
+
+        {/* Progress Bar */}
+        {(isPrimaryActive || lesson.progress_pct > 0 || isMastered) && (
+          <div className="mt-2.5 flex items-center gap-3">
+            <div
+              className={`flex-1 h-2 rounded-full overflow-hidden ${
+                isSlate ? "bg-slate-800" : "bg-slate-100"
+              }`}
+            >
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${
+                  isMastered ? "bg-emerald-500" : "bg-indigo-600"
+                }`}
+                style={{ width: `${lesson.progress_pct}%` }}
+              />
+            </div>
+            <span
+              className={`text-xs font-semibold w-10 text-right ${
+                isSlate ? "text-slate-400" : "text-slate-500"
+              }`}
+            >
+              {lesson.progress_pct}%
+            </span>
+          </div>
+        )}
+
+        {/* Prerequisites Section */}
+        {lesson.prerequisites.length > 0 && (
+          <div
+            className={`mt-3.5 pt-3 border-t space-y-1.5 ${
+              isSlate ? "border-slate-800" : "border-slate-100"
+            }`}
+          >
+            <span
+              className={`block text-[11px] font-bold tracking-wider ${
+                isSlate ? "text-indigo-300" : "text-indigo-950"
+              }`}
+            >
+              Prerequisites
+            </span>
+            <ul className="space-y-1">
+              {lesson.prerequisites.map((prereq) => (
+                <li
+                  key={prereq.node_id}
+                  className="flex items-center gap-2 text-xs"
+                >
+                  {prereq.is_mastered ? (
+                    <span className="font-bold text-emerald-500">✓</span>
+                  ) : (
+                    <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-400 ml-1 mr-0.5" />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onSelectLesson(prereq.node_id, 1)}
+                    className={`hover:underline font-medium text-left cursor-pointer ${
+                      isSlate
+                        ? "text-indigo-400 hover:text-indigo-300"
+                        : "text-indigo-600 hover:text-indigo-800"
+                    }`}
+                  >
+                    {prereq.topic_title}
+                    {inspector && (
+                      <>
+                        {" "}
+                        <span className="text-slate-400 font-mono text-[11px]">
+                          ({prereq.node_id})
+                        </span>
+                      </>
+                    )}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {/* Action Button Row */}
+        <div className="mt-4 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => onSelectLesson(lesson.node_id, 1)}
+            className={`inline-flex items-center justify-center rounded-lg px-4 py-2 text-xs font-semibold transition cursor-pointer ${
+              isPrimaryActive
+                ? "bg-indigo-600 text-white hover:bg-indigo-500 shadow-2xs"
+                : isMastered
+                ? isSlate
+                  ? "border border-emerald-700 bg-slate-900 text-emerald-300 hover:bg-emerald-950/60"
+                  : "border border-emerald-200 bg-white text-emerald-800 hover:bg-emerald-50"
+                : isUnlocked
+                ? isSlate
+                  ? "bg-indigo-600 text-white hover:bg-indigo-500"
+                  : "bg-slate-900 text-white hover:bg-slate-800"
+                : isSlate
+                ? "border border-slate-700 bg-slate-900 text-slate-300 hover:border-indigo-400 hover:text-white"
+                : "border border-slate-200 bg-white text-slate-600 hover:border-indigo-200 hover:text-indigo-700"
+            }`}
+          >
+            {isMastered
+              ? "Review Lesson"
+              : lesson.progress_pct > 0
+              ? "Resume Lesson"
+              : isUnlocked
+              ? "Start Lesson"
+              : inspector
+              ? "Preview in Inspector"
+              : "Preview Lesson"}
+          </button>
+
+          {isLocked && (
+            <span className="text-[11px] font-medium text-slate-400">
+              Complete prerequisites to unlock in Adaptive Mode
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="max-w-5xl mx-auto py-5 px-4 sm:px-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* =================================================================
+            LEFT COLUMN (4 COLS): COURSE RING, XP VELOCITY CHART, & LEAGUE
+           ================================================================= */}
+        <div className="lg:col-span-4 space-y-5">
+          {/* 1. Module Progress Ring Card */}
+          <div
+            className={`rounded-2xl border shadow-2xs p-5 flex items-center justify-between gap-4 ${
+              isSlate
+                ? "bg-slate-900 border-slate-700"
+                : "bg-white border-slate-200/90"
+            }`}
+          >
+            <div className="space-y-1">
+              <span
+                className={`text-[11px] font-bold tracking-wider ${
+                  isSlate ? "text-indigo-400" : "text-indigo-600"
+                }`}
+              >
+                Active CAPS Spine
+              </span>
+              <h2
+                className={`text-sm font-bold leading-snug ${
+                  isSlate ? "text-slate-100" : "text-slate-900"
+                }`}
+              >
+                {blueprints.length > 0
+                  ? "Grade 9 Term 1 — Compiled CAPS Spine"
+                  : data.module_title}
+              </h2>
+              <p className="text-xs text-slate-400">
+                {blueprints.length > 0
+                  ? `${blueprintMasteredCount} of ${blueprints.length} Nodes Mastered`
+                  : `${completedLessons.length} of ${enrichedLessons.length} Nodes Mastered`}
+              </p>
+            </div>
+
+            <div
+              className={`relative flex h-14 w-14 shrink-0 items-center justify-center rounded-full border-4 border-indigo-500 ${
+                isSlate ? "bg-indigo-950/60" : "bg-indigo-50/60"
+              }`}
+            >
+              <span
+                className={`text-xs font-extrabold ${
+                  isSlate ? "text-indigo-200" : "text-indigo-950"
+                }`}
+              >
+                {blueprints.length > 0
+                  ? blueprintCompletionPct
+                  : data.module_completion_pct}
+                %
+              </span>
+            </div>
+          </div>
+
+          {/* 2. Total Earned XP + Today Meter + Last 7 Days Bar Chart */}
+          <div
+            className={`rounded-2xl border shadow-2xs divide-y ${
+              isSlate
+                ? "bg-slate-900 border-slate-700 divide-slate-800"
+                : "bg-white border-slate-200/90 divide-slate-100"
+            }`}
+          >
+            <div className="p-5 text-center space-y-1">
+              <span className="text-xs font-semibold tracking-wide text-slate-400">
+                Total Earned
+              </span>
+              <div
+                className={`text-2xl font-extrabold tracking-tight ${
+                  isSlate ? "text-indigo-200" : "text-indigo-950"
+                }`}
+              >
+                {data.total_xp} XP
+              </div>
+            </div>
+
+            <div className="p-5 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-400">Today</span>
+                <span
+                  className={`font-bold ${
+                    isSlate ? "text-slate-200" : "text-slate-700"
+                  }`}
+                >
+                  {data.today_xp} / {data.daily_goal_xp} XP
+                </span>
+              </div>
+              <div
+                className={`h-3 w-full rounded-full overflow-hidden ${
+                  isSlate ? "bg-slate-800" : "bg-slate-100"
+                }`}
+              >
+                <div
+                  className="h-full rounded-full bg-emerald-500 transition-all duration-300"
+                  style={{ width: `${todayPct}%` }}
+                />
+              </div>
+              {data.streak_days !== undefined && (
+                <div
+                  className="flex items-center justify-between pt-1 text-xs"
+                  data-testid="daily-streak"
+                >
+                  <span className="font-bold text-orange-500">
+                    🔥 {data.streak_days}-day streak
+                  </span>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                      data.streak_freeze_active
+                        ? isSlate
+                          ? "border-sky-700 bg-sky-950/60 text-sky-300"
+                          : "border-sky-300 bg-sky-50 text-sky-700"
+                        : isSlate
+                        ? "border-slate-700 text-slate-400"
+                        : "border-slate-200 text-slate-400"
+                    }`}
+                    title="Weekends are a grace period: a quiet Saturday or Sunday won't break your streak."
+                  >
+                    {data.streak_freeze_active
+                      ? "❄ Weekend freeze active"
+                      : "Weekend grace on"}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Rolling 7-Day Bar Chart */}
+            <div className="p-5 space-y-4">
+              <div className="text-center space-y-0.5">
+                <span className="text-xs font-semibold tracking-wide text-slate-400">
+                  Last 7 Days
+                </span>
+                <div
+                  className={`text-base font-extrabold ${
+                    isSlate ? "text-indigo-200" : "text-indigo-950"
+                  }`}
+                >
+                  {data.week_total_xp} XP
+                </div>
+              </div>
+
+              <div className="relative pt-2">
+                <div
+                  className={`flex items-end justify-between gap-2 h-32 border-b pb-2 px-2 ${
+                    isSlate ? "border-slate-700" : "border-slate-200"
+                  }`}
+                >
+                  {data.weekly_series.map((pt, idx) => {
+                    const heightPct = Math.min(
+                      100,
+                      Math.round((pt.xp_earned / maxChartScale) * 100)
+                    );
+                    return (
+                      <div
+                        key={idx}
+                        title={`${pt.date_iso}: ${pt.xp_earned} XP (${pt.active_minutes} min, ${pt.questions_answered} items)`}
+                        className="flex-1 flex flex-col items-center justify-end h-full group"
+                      >
+                        <span
+                          className={`text-[10px] font-semibold mb-1 transition ${
+                            isSlate ? "text-slate-300" : "text-slate-600"
+                          } ${
+                            pt.xp_earned > 0
+                              ? "opacity-100"
+                              : "opacity-0 group-hover:opacity-100"
+                          }`}
+                        >
+                          {pt.xp_earned > 0 ? pt.xp_earned : "0"}
+                        </span>
+                        <div
+                          className={`w-full max-w-[16px] rounded-t-md h-24 flex items-end overflow-hidden ${
+                            isSlate ? "bg-slate-800" : "bg-slate-100"
+                          }`}
+                        >
+                          <div
+                            className={`w-full rounded-t-md transition-all duration-300 ${
+                              pt.xp_earned > 0
+                                ? "bg-amber-400"
+                                : "bg-transparent"
+                            }`}
+                            style={{
+                              height:
+                                pt.xp_earned > 0
+                                  ? `${Math.max(10, heightPct)}%`
+                                  : "0%",
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center justify-between px-2 pt-2 text-[11px] font-semibold text-slate-400">
+                  {data.weekly_series.map((pt, idx) => (
+                    <span
+                      key={idx}
+                      className={`flex-1 text-center ${
+                        idx === 6
+                          ? isSlate
+                            ? "text-indigo-400 font-bold"
+                            : "text-indigo-700 font-bold"
+                          : ""
+                      }`}
+                    >
+                      {pt.day_short}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 3. Weekly Cohort League Card */}
+          <div
+            className={`rounded-2xl border shadow-2xs p-5 space-y-4 ${
+              isSlate
+                ? "bg-slate-900 border-slate-700"
+                : "bg-white border-slate-200/90"
+            }`}
+          >
+            <div
+              className={`text-center space-y-0.5 border-b pb-3 ${
+                isSlate ? "border-slate-800" : "border-slate-100"
+              }`}
+            >
+              <h3
+                className={`text-base font-extrabold ${
+                  isSlate ? "text-indigo-200" : "text-indigo-950"
+                }`}
+              >
+                {data.league_name}
+              </h3>
+              <p className="text-xs font-medium text-slate-400">
+                {data.league_days_left}{" "}
+                {data.league_days_left === 1 ? "day" : "days"} left this week
+              </p>
+              <p
+                className={`text-[11px] font-semibold ${
+                  isSlate ? "text-emerald-400" : "text-emerald-700"
+                }`}
+              >
+                🟢 Top {PROMOTION_ZONE_RANKS} move up to the next division
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              {windowedLeague.map((item, gi) => {
+                if (item === "gap") {
+                  return (
+                    <div
+                      key={`gap-${gi}`}
+                      aria-hidden
+                      className="text-center text-xs text-slate-400 leading-none"
+                    >
+                      ⋮
+                    </div>
+                  );
+                }
+                const entry = item;
+                return (
+                  <div
+                    key={`${entry.rank}-${entry.display_name}`}
+                    className={`flex items-center justify-between rounded-xl px-3 py-2 text-xs transition ${
+                      entry.is_current_learner
+                        ? isSlate
+                          ? "bg-indigo-950/70 border border-indigo-600 font-bold text-indigo-100"
+                          : "bg-indigo-50/80 border border-indigo-200 font-bold text-indigo-950"
+                        : entry.rank <= PROMOTION_ZONE_RANKS
+                        ? isSlate
+                          ? "bg-emerald-950/40 text-slate-200"
+                          : "bg-emerald-50/60 text-slate-700"
+                        : isSlate
+                        ? "text-slate-300 hover:bg-slate-800"
+                        : "text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 truncate">
+                      <span
+                        className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold ${
+                          entry.rank === 1
+                            ? "bg-amber-100 text-amber-800"
+                            : entry.rank === 2
+                            ? "bg-slate-200 text-slate-700"
+                            : entry.rank === 3
+                            ? "bg-orange-100 text-orange-800"
+                            : "text-slate-400"
+                        }`}
+                      >
+                        {entry.rank}
+                      </span>
+                      <span className="truncate">
+                        {entry.display_name}
+                        {entry.is_current_learner && " (You)"}
+                      </span>
+                    </div>
+                    <span className="font-semibold text-slate-400 shrink-0 ml-2">
+                      {entry.weekly_xp} XP
+                    </span>
+                  </div>
+                );
+              })}
+              {windowedLeague.some(
+                (e) => e !== "gap" && e.is_current_learner && e.rank > 3
+              ) && (
+                <p
+                  className={`pt-1 text-center text-[11px] font-medium ${
+                    isSlate ? "text-emerald-400" : "text-emerald-700"
+                  }`}
+                >
+                  Next milestone: reach the Top 3 Promotion Zone 🚀
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* =================================================================
+            RIGHT COLUMN (8 COLS): COMPILED GRADE 9 TERM 1 MAP + ACTIVE LESSONS
+           ================================================================= */}
+        <div className="lg:col-span-8 space-y-5">
+          {/* Grade 9 Term 1 Compiled Blueprint Nodes (from /v1/curriculum/blueprints) */}
+          {blueprints.length > 0 && (
+            <section
+              aria-label="Grade 9 Term 1 Compiled Curriculum Map"
+              data-testid="blueprint-curriculum-map"
+              className="space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                <div>
+                  <h3
+                    className={`text-xs font-extrabold tracking-wider uppercase ${
+                      isSlate ? "text-indigo-300" : "text-indigo-700"
+                    }`}
+                  >
+                    Grade 9 Term 1 Curriculum Map ({blueprints.length} Compiled
+                    Nodes)
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    Launch any Grade 9 Term 1 topic directly for full lesson
+                    notes, interactive practice, and trap diagnostics.
+                  </p>
+                </div>
+              </div>
+
+              {/* Topic Filter Pills */}
+              <div className="flex flex-wrap gap-1.5 px-0.5">
+                <button
+                  type="button"
+                  onClick={() => setBlueprintTopicFilter("ALL")}
+                  className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                    blueprintTopicFilter === "ALL"
+                      ? "border-indigo-500 bg-indigo-600 text-white"
+                      : isSlate
+                      ? "border-slate-700 bg-slate-900 text-slate-300 hover:border-indigo-500"
+                      : "border-slate-200 bg-white text-slate-600 hover:border-indigo-300"
+                  }`}
+                >
+                  All ({blueprints.length})
+                </button>
+                {blueprintTopics.map((topic) => {
+                  const count = blueprints.filter(
+                    (b) => b.topic === topic
+                  ).length;
+                  const active = blueprintTopicFilter === topic;
+                  return (
+                    <button
+                      key={topic}
+                      type="button"
+                      onClick={() => setBlueprintTopicFilter(topic)}
+                      className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                        active
+                          ? "border-indigo-500 bg-indigo-600 text-white"
+                          : isSlate
+                          ? "border-slate-700 bg-slate-900 text-slate-300 hover:border-indigo-500"
+                          : "border-slate-200 bg-white text-slate-600 hover:border-indigo-300"
+                      }`}
+                    >
+                      {topic} ({count})
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {filteredBlueprints.map((bp) => {
+                  const pct = localProgressByNode[bp.node_id] || 0;
+                  const calcAllowed =
+                    bp.calculator_policy?.toLowerCase() === "allowed";
+                  const isMultiPart =
+                    bp.working_mode === "multi_part_scenario";
+                  const isGuidedSteps = bp.working_mode === "guided_steps";
+                  return (
+                    <div
+                      key={bp.node_id}
+                      data-testid={`blueprint-card-${bp.node_id}`}
+                      className={`flex flex-col justify-between rounded-2xl border p-4 transition-all ${
+                        isSlate
+                          ? "border-slate-700 bg-slate-900 hover:border-indigo-500"
+                          : "border-slate-200/90 bg-white hover:border-indigo-300 shadow-2xs"
+                      }`}
+                    >
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span
+                            className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold ${
+                              isSlate
+                                ? "bg-indigo-950 text-indigo-300 border border-indigo-800"
+                                : "bg-indigo-50 text-indigo-700 border border-indigo-200/80"
+                            }`}
+                          >
+                            {bp.node_id}
+                          </span>
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                              calcAllowed
+                                ? isSlate
+                                  ? "border-emerald-700/80 bg-emerald-950/60 text-emerald-300"
+                                  : "border-emerald-300 bg-emerald-50 text-emerald-800"
+                                : isSlate
+                                ? "border-rose-700/80 bg-rose-950/60 text-rose-300"
+                                : "border-rose-300 bg-rose-50 text-rose-800"
+                            }`}
+                          >
+                            {calcAllowed ? "Calculator Allowed" : "No Calculator"}
+                          </span>
+                        </div>
+
+                        <h4
+                          className={`text-sm font-bold leading-snug ${
+                            isSlate ? "text-slate-100" : "text-slate-900"
+                          }`}
+                        >
+                          {bp.title}
+                        </h4>
+
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                          <span>{bp.topic}</span>
+                          <span>·</span>
+                          <span className="font-semibold">
+                            {bp.mastery_streak_required}-streak
+                            {isMultiPart
+                              ? " · Multi-Part"
+                              : isGuidedSteps
+                              ? " · Guided Steps"
+                              : ""}
+                          </span>
+                        </div>
+
+                        {pct > 0 && (
+                          <div className="flex items-center gap-2 pt-0.5">
+                            <div
+                              className={`flex-1 h-1.5 rounded-full overflow-hidden ${
+                                isSlate ? "bg-slate-800" : "bg-slate-100"
+                              }`}
+                            >
+                              <div
+                                className={`h-full rounded-full ${
+                                  pct >= 100
+                                    ? "bg-emerald-500"
+                                    : "bg-indigo-600"
+                                }`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
+                              {pct}%
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="mt-3 pt-2.5 border-t border-current/10 flex items-center justify-between gap-2">
+                        {bp.prerequisite_ids.length > 0 ? (
+                          <span
+                            className="text-[11px] text-slate-400 truncate"
+                            title={`Prerequisites: ${bp.prerequisite_ids
+                              .map((pid) => blueprintTitleById[pid] || pid)
+                              .join(", ")}`}
+                          >
+                            Prereq:{" "}
+                            {bp.prerequisite_ids
+                              .map((pid) => blueprintTitleById[pid] || pid)
+                              .join(", ")}
+                          </span>
+                        ) : (
+                          <span className="text-[11px] font-semibold text-emerald-500">
+                            Term 1 Entry Node
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onSelectLesson(bp.node_id, 1)}
+                          className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 cursor-pointer"
+                        >
+                          {pct > 0 ? "Resume" : "Launch"} &rarr;
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Active & Upcoming Lessons */}
+          {activeAndUpcomingLessons.length > 0 && (
+            <div className="space-y-3.5">
+              <div className="flex items-center justify-between px-1">
+                <h3 className="text-xs font-bold tracking-wider text-slate-400">
+                  Up Next & Active Lessons (
+                  {activeAndUpcomingLessons.length})
+                </h3>
+              </div>
+              {activeAndUpcomingLessons.map((lesson) =>
+                renderLessonCard(lesson)
+              )}
+            </div>
+          )}
+
+          {/* Completed (100% Mastered) Lessons */}
+          {completedLessons.length > 0 && (
+            <div className="space-y-3.5 pt-2">
+              <div className="flex items-center justify-between px-1">
+                <h3
+                  className={`text-xs font-bold tracking-wider ${
+                    isSlate ? "text-emerald-400" : "text-emerald-700"
+                  }`}
+                >
+                  Completed Lessons ({completedLessons.length})
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setShowCompletedLessons(!showCompletedLessons)}
+                  className={`text-xs font-semibold cursor-pointer ${
+                    isSlate
+                      ? "text-indigo-400 hover:text-indigo-300"
+                      : "text-indigo-600 hover:text-indigo-800"
+                  }`}
+                >
+                  {showCompletedLessons ? "Hide Completed" : "Show Completed"}
+                </button>
+              </div>
+              {showCompletedLessons &&
+                completedLessons.map((lesson) => renderLessonCard(lesson))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default LearnerDashboard;
