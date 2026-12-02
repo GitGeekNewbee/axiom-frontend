@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   rawInputToPreviewLatex,
   SaLatexMath,
@@ -9,6 +9,7 @@ import {
 import DecimalHopVisual, { detectDecimalHopSpec } from "./DecimalHopVisual";
 import LessonMarkdownRenderer, {
   RichInline,
+  RichMarkdownPrompt,
   sanitizeLatexForSaMath,
 } from "./LessonMarkdownRenderer";
 import NotebookDiagram from "./NotebookDiagram";
@@ -61,6 +62,18 @@ interface TeachersNotebookProps {
   exitLessonLabel?: string;
   /** Re-open full-stage lesson from docked practice header. */
   onReviewLesson?: () => void;
+  /** Controlled active Example tab (1..4). When provided with onSelectKp, the parent owns tab selection & fetching. */
+  selectedKp?: number;
+  /** Callback when the learner clicks an Example 1..4 tab. */
+  onSelectKp?: (kp: number) => void;
+  /** Controlled loading state for the currently selected Example tab. */
+  isLoadingExample?: boolean;
+  /** Controlled error state for the currently selected Example tab. */
+  exampleError?: string | null;
+  /** Explicit override for hiding the completed final answer line (defaults to phase === "I_DO"). */
+  hideFinalAnswer?: boolean;
+  /** Additional Example tab KPs cached by the parent for the current node + seed. */
+  cachedKps?: number[];
 }
 
 interface CachedKp {
@@ -155,18 +168,27 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
   onExitLesson,
   exitLessonLabel,
   onReviewLesson,
+  selectedKp: selectedKpProp,
+  onSelectKp,
+  isLoadingExample = false,
+  exampleError = null,
+  hideFinalAnswer: hideFinalAnswerProp,
+  cachedKps,
 }) => {
   const dateLabel = useSyncExternalStore(emptySubscribe, getTodayLabel, () => "");
 
-  const activeContextKey = `${nodeId}__${activeKp}`;
+  const isControlledTabs =
+    selectedKpProp !== undefined && onSelectKp !== undefined;
+  const activeContextKey = `${nodeId}__${activeKp}__${seed}`;
   const [tabOverride, setTabOverride] = useState<{
     forKey: string;
     kp: number;
   } | null>(null);
-  const selectedKp =
-    tabOverride && tabOverride.forKey === activeContextKey
-      ? tabOverride.kp
-      : activeKp;
+  const selectedKp = isControlledTabs
+    ? selectedKpProp
+    : tabOverride && tabOverride.forKey === activeContextKey
+    ? tabOverride.kp
+    : activeKp;
 
   const [cache, setCache] = useState<Record<string, CachedKp>>({});
   const [loadingTabKey, setLoadingTabKey] = useState<string | null>(null);
@@ -181,6 +203,20 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
     view: "LESSON_MD" | "WORKED_EXAMPLE";
   } | null>(null);
 
+  const fetchedLessonKeysRef = useRef<Set<string>>(new Set());
+  const tabFetchAbortRef = useRef<AbortController | null>(null);
+  const tabFetchSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      if (tabFetchAbortRef.current) {
+        tabFetchAbortRef.current.abort();
+        tabFetchAbortRef.current = null;
+      }
+      tabFetchSeqRef.current += 1;
+    };
+  }, [activeContextKey]);
+
   const isLoadingLesson =
     !lessonMarkdown && hasBlueprintLesson && !(nodeId in fetchedLessons);
 
@@ -188,8 +224,11 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
   // already returned inline by /v1/practice/next.
   useEffect(() => {
     if (lessonMarkdown || !hasBlueprintLesson) return;
-    if (nodeId in fetchedLessons) return;
-    let cancelled = false;
+    const fetchedKeys = fetchedLessonKeysRef.current;
+    if (fetchedKeys.has(nodeId)) return;
+    const controller = new AbortController();
+    let settled = false;
+    fetchedKeys.add(nodeId);
     const resolvedApiBase = apiBaseUrl || getApiBaseUrl();
     fetch(
       `${resolvedApiBase}/v1/curriculum/nodes/${encodeURIComponent(nodeId)}/lesson`,
@@ -197,24 +236,30 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
         method: "GET",
         headers: { Accept: "application/json" },
         cache: "no-store",
+        signal: controller.signal,
       }
     )
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { lesson_markdown?: string } | null) => {
-        if (cancelled) return;
+        settled = true;
+        if (controller.signal.aborted) return;
         setFetchedLessons((prev) => ({
           ...prev,
           [nodeId]: data?.lesson_markdown ?? null,
         }));
       })
       .catch(() => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
+        settled = true;
         setFetchedLessons((prev) => ({ ...prev, [nodeId]: null }));
       });
     return () => {
-      cancelled = true;
+      controller.abort();
+      if (!settled) {
+        fetchedKeys.delete(nodeId);
+      }
     };
-  }, [nodeId, lessonMarkdown, hasBlueprintLesson, apiBaseUrl, fetchedLessons]);
+  }, [nodeId, lessonMarkdown, hasBlueprintLesson, apiBaseUrl]);
 
   const effectiveLessonMarkdown =
     lessonMarkdown ?? fetchedLessons[nodeId] ?? null;
@@ -229,55 +274,75 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
     notebookViewOverride &&
     notebookViewOverride.forKey === viewKey
       ? notebookViewOverride.view
-      : hasLessonMarkdown && !workedExample && !twinExample
+      : hasLessonMarkdown && !workedExample && !twinExample && !isLoadingExample
       ? "LESSON_MD"
       : defaultNotebookView;
 
-  const syncKey = `${nodeId}__${activeKp}__${workedExample?.example_prompt_sa_latex ?? ""}__${twinExample?.example_prompt_sa_latex ?? ""}`;
+  const syncKey = [
+    isControlledTabs ? "CTRL" : "UNCTRL",
+    nodeId,
+    activeKp,
+    seed,
+    workedExample?.example_prompt_sa_latex ?? "",
+    workedExample?.faded_step_prompt_latex ?? "",
+    workedExample?.faded_step_canonical_answer ?? "",
+    twinExample?.example_prompt_sa_latex ?? "",
+    twinExample?.faded_step_prompt_latex ?? "",
+    twinExample?.faded_step_canonical_answer ?? "",
+  ].join("__");
   const [prevSyncKey, setPrevSyncKey] = useState<string>("");
   if (syncKey !== prevSyncKey) {
     setPrevSyncKey(syncKey);
-    if (workedExample || twinExample) {
-      const k = `${nodeId}__${activeKp}`;
+    if (!isControlledTabs) {
+      const k = `${nodeId}__${activeKp}__seed_${seed}`;
       setCache((prev) => ({
         ...prev,
         [k]: {
           main: workedExample
             ? toNotebookExample(workedExample, activeKp, topicTitle)
-            : prev[k]?.main,
+            : undefined,
           twin: twinExample
             ? toNotebookExample(twinExample, activeKp, topicTitle)
-            : prev[k]?.twin,
+            : undefined,
         },
       }));
     }
   }
 
-  const key = `${nodeId}__${selectedKp}`;
-  const propFallbackEntry: CachedKp | undefined = useMemo(() => {
-    if (selectedKp !== activeKp || (!workedExample && !twinExample)) {
+  const key = `${nodeId}__${selectedKp}__seed_${seed}`;
+  const propEntry: CachedKp | undefined = useMemo(() => {
+    if ((!isControlledTabs && selectedKp !== activeKp) || (!workedExample && !twinExample)) {
       return undefined;
     }
     return {
       main: workedExample
-        ? toNotebookExample(workedExample, activeKp, topicTitle)
+        ? toNotebookExample(workedExample, selectedKp, topicTitle)
         : undefined,
       twin: twinExample
-        ? toNotebookExample(twinExample, activeKp, topicTitle)
+        ? toNotebookExample(twinExample, selectedKp, topicTitle)
         : undefined,
     };
-  }, [selectedKp, activeKp, workedExample, twinExample, topicTitle]);
+  }, [isControlledTabs, selectedKp, activeKp, workedExample, twinExample, topicTitle]);
 
-  const entry = cache[key] ?? propFallbackEntry;
-  // I Do shows the example the faded step belongs to; We/You Do pins the twin.
+  // Controlled tabs ALWAYS read directly from the parent-provided worked/twin props
+  // for the active Example tab (zero stale cache drift). In uncontrolled mode,
+  // fresh props for activeKp always take precedence over any cached entry.
+  const entry = isControlledTabs
+    ? propEntry
+    : selectedKp === activeKp
+    ? propEntry ?? cache[key]
+    : cache[key];
+  // I Do shows the exact worked example the right-hand faded step belongs to;
+  // We/You Do pins the twin example.
   const example =
-    phase === "I_DO" && selectedKp === activeKp
+    phase === "I_DO"
       ? entry?.main ?? entry?.twin
       : entry?.twin ?? entry?.main;
 
   const dark = theme === "slate";
   const isLesson = stageMode === "lesson";
-  const hideFinalAnswer = phase === "I_DO" && selectedKp === activeKp;
+  const hideFinalAnswer =
+    hideFinalAnswerProp !== undefined ? hideFinalAnswerProp : phase === "I_DO";
 
   const displaySteps: DisplayStep[] = useMemo(() => {
     if (!example) return [];
@@ -325,7 +390,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
   }, [example, dark, hideFinalAnswer, nodeId]);
 
   const totalSteps = displaySteps.length;
-  const playheadKey = `${nodeId}__${selectedKp}__${hideFinalAnswer ? "IDO" : "TWIN"}__${example?.prompt_latex ?? ""}`;
+  const playheadKey = `${nodeId}__${selectedKp}__seed_${seed}__${hideFinalAnswer ? "IDO" : "TWIN"}__${example?.prompt_latex ?? ""}`;
   const isShowAll = forceRevealAll;
   const shown =
     totalSteps === 0
@@ -350,13 +415,31 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
   const maxReachableKp = Math.max(activeKp, highestUnlockedKp);
 
   const handleTabClick = async (k: number) => {
-    setTabOverride({ forKey: activeContextKey, kp: k });
-    setTabError(null);
-    const tabKey = `${nodeId}__${k}`;
-    const alreadyCached = Boolean(cache[tabKey]?.main || cache[tabKey]?.twin);
-    if (alreadyCached || (k === activeKp && (workedExample || twinExample))) {
+    if (isControlledTabs) {
+      onSelectKp(k);
       return;
     }
+
+    setTabOverride({ forKey: activeContextKey, kp: k });
+    setTabError(null);
+    const tabKey = `${nodeId}__${k}__seed_${seed}`;
+    const alreadyCached = Boolean(cache[tabKey]?.main || cache[tabKey]?.twin);
+    if (alreadyCached || (k === activeKp && (workedExample || twinExample))) {
+      if (tabFetchAbortRef.current) {
+        tabFetchAbortRef.current.abort();
+        tabFetchAbortRef.current = null;
+      }
+      tabFetchSeqRef.current += 1;
+      setLoadingTabKey(null);
+      return;
+    }
+
+    if (tabFetchAbortRef.current) {
+      tabFetchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    tabFetchAbortRef.current = controller;
+    const seq = ++tabFetchSeqRef.current;
 
     setLoadingTabKey(tabKey);
     try {
@@ -372,6 +455,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
           method: "GET",
           headers: { Accept: "application/json" },
           cache: "no-store",
+          signal: controller.signal,
         }
       );
       if (!res.ok) {
@@ -383,8 +467,12 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
         twin_example?: NotebookSource | null;
         lesson_markdown?: string | null;
       } = await res.json();
+      if (controller.signal.aborted || seq !== tabFetchSeqRef.current) {
+        return;
+      }
       const titleForTab = data.topic_title || topicTitle;
       if (data.lesson_markdown) {
+        fetchedLessonKeysRef.current.add(nodeId);
         setFetchedLessons((prev) => ({
           ...prev,
           [nodeId]: data.lesson_markdown ?? null,
@@ -395,18 +483,34 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
         [tabKey]: {
           main: data.worked_example
             ? toNotebookExample(data.worked_example, k, titleForTab)
-            : prev[tabKey]?.main,
+            : undefined,
           twin: data.twin_example
             ? toNotebookExample(data.twin_example, k, titleForTab)
-            : prev[tabKey]?.twin,
+            : undefined,
         },
       }));
-    } catch {
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        seq !== tabFetchSeqRef.current ||
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        return;
+      }
       setTabError("Could not load that stage's example.");
     } finally {
+      if (tabFetchAbortRef.current === controller) {
+        tabFetchAbortRef.current = null;
+      }
       setLoadingTabKey((cur) => (cur === tabKey ? null : cur));
     }
   };
+
+  const isLoadingCurrentTab = isControlledTabs
+    ? isLoadingExample
+    : loadingTabKey === key;
+  const currentTabError = isControlledTabs ? exampleError : tabError;
 
   const paper = dark
     ? "bg-slate-900 text-slate-100 border-slate-700"
@@ -414,7 +518,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
   const gridLine = dark ? "rgba(148,163,184,0.12)" : "rgba(59,130,246,0.14)";
   const showDiagram = Boolean(visualPayload);
   const showTabs =
-    Boolean(example) || loadingTabKey !== null || maxReachableKp > 1;
+    Boolean(example) || isLoadingCurrentTab || loadingTabKey !== null || maxReachableKp > 1;
 
   return (
     <aside
@@ -559,9 +663,10 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
       {showTabs && activeNotebookView === "WORKED_EXAMPLE" && (
         <div className="flex flex-wrap gap-1 px-3 pt-2" role="tablist">
           {[1, 2, 3, 4].map((k) => {
-            const tabKey = `${nodeId}__${k}`;
+            const tabKey = `${nodeId}__${k}__seed_${seed}`;
             const reachable =
               k <= maxReachableKp ||
+              (cachedKps ? cachedKps.includes(k) : false) ||
               Boolean(cache[tabKey]?.main || cache[tabKey]?.twin);
             return (
               <button
@@ -664,12 +769,12 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
             activeAnchor={activeStep?.diagramAnchor}
             calloutText={activeStep?.badge?.text}
           />
-        ) : loadingTabKey === key ? (
+        ) : isLoadingCurrentTab ? (
           <p className="text-sm italic opacity-75">
             Loading Example {selectedKp}...
           </p>
-        ) : tabError && !example ? (
-          <p className="text-xs text-rose-500 font-medium">{tabError}</p>
+        ) : currentTabError && !example ? (
+          <p className="text-xs text-rose-500 font-medium">{currentTabError}</p>
         ) : !example ? (
           showDiagram ? (
             <NotebookDiagram visualPayload={visualPayload} />
@@ -708,9 +813,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
             </div>
 
             <div className="text-base font-semibold overflow-x-auto max-w-full">
-              <SaLatexMath
-                content={sanitizeLatexForSaMath(example.prompt_latex)}
-              />
+              <RichMarkdownPrompt content={example.prompt_latex} dark={dark} />
             </div>
 
             {!compactTabs && showDiagram && (

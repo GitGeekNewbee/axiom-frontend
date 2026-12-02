@@ -1,7 +1,11 @@
 "use client";
 
-import React from "react";
+import React, { useMemo } from "react";
 import { SaLatexMath } from "../LessonPlayer";
+import {
+  MarkdownTableBlock,
+  splitContentWithMarkdownTables,
+} from "./LessonMarkdownRenderer";
 import type { EalTokenDef } from "./types";
 
 /** Default glossary used when the backend sends no eal_tokens. */
@@ -26,45 +30,114 @@ interface EalPromptProps {
   dark?: boolean;
 }
 
-/** Renders a prompt with math via KaTeX and register words as tap-to-define tokens. */
+/** Renders a prompt with math via KaTeX, Markdown tables, and register words as tap-to-define tokens. */
 export const EalPrompt: React.FC<EalPromptProps> = ({
   content,
   tokens,
   onSelect,
   dark = false,
 }) => {
-  const defs = tokens && tokens.length > 0 ? tokens : DEFAULT_GLOSSARY;
-  const wordRe = new RegExp(`\\b(${defs.map((d) => escapeRe(d.term)).join("|")})\\b`, "gi");
-  const parts = content.split(/(\$\$[\s\S]+?\$\$|\$[^$]+?\$)/g);
+  const defs = useMemo(() => {
+    const source = tokens && tokens.length > 0 ? tokens : DEFAULT_GLOSSARY;
+    return source
+      .filter((d) => d && typeof d.term === "string" && d.term.trim().length > 0)
+      .sort((a, b) => b.term.trim().length - a.term.trim().length);
+  }, [tokens]);
+
+  const defMap = useMemo(() => {
+    const map = new Map<string, EalTokenDef>();
+    for (const d of defs) {
+      map.set(d.term.trim().toLowerCase(), d);
+    }
+    return map;
+  }, [defs]);
+
+  const wordRe = useMemo(() => {
+    if (defs.length === 0) return null;
+    return new RegExp(
+      `\\b(${defs.map((d) => escapeRe(d.term.trim())).join("|")})\\b`,
+      "gi"
+    );
+  }, [defs]);
+
+  const blocks = useMemo(
+    () => splitContentWithMarkdownTables(content),
+    [content]
+  );
+
+  const renderInlineSegment = (segmentText: string, keyPrefix: string) => {
+    const lines = segmentText.split("\n");
+    return lines.map((line, lineIdx) => {
+      const parts = line.split(/(\$\$[\s\S]+?\$\$|\$[^$]+?\$)/g);
+      return (
+        <React.Fragment key={`${keyPrefix}-l${lineIdx}`}>
+          {lineIdx > 0 && <br />}
+          {parts.map((part, i) => {
+            if (!part) return null;
+            if (part.startsWith("$")) {
+              return <SaLatexMath key={i} content={part} />;
+            }
+            if (!wordRe) {
+              return <SaLatexMath key={i} content={part} />;
+            }
+            return (
+              <span key={i}>
+                {part.split(wordRe).map((chunk, j) => {
+                  if (!chunk) return null;
+                  const def = defMap.get(chunk.toLowerCase());
+                  if (!def) return <SaLatexMath key={j} content={chunk} />;
+                  return (
+                    <button
+                      key={j}
+                      type="button"
+                      onClick={() => onSelect(def)}
+                      title="Tap to see what this means"
+                      className={`underline decoration-dotted decoration-2 underline-offset-4 rounded-sm cursor-pointer ${
+                        dark
+                          ? "decoration-indigo-400 text-indigo-300 hover:bg-indigo-950/70"
+                          : "decoration-indigo-500 text-indigo-900 hover:bg-indigo-50"
+                      }`}
+                    >
+                      {chunk}
+                    </button>
+                  );
+                })}
+              </span>
+            );
+          })}
+        </React.Fragment>
+      );
+    });
+  };
+
+  if (blocks.length === 0) return null;
+
+  if (blocks.length === 1 && blocks[0].kind === "text") {
+    return (
+      <span className="leading-relaxed">
+        {renderInlineSegment(blocks[0].text, "single")}
+      </span>
+    );
+  }
 
   return (
-    <span className="leading-relaxed">
-      {parts.map((part, i) => {
-        if (part.startsWith("$")) return <SaLatexMath key={i} content={part} />;
-        return (
-          <span key={i}>
-            {part.split(wordRe).map((chunk, j) => {
-              const def = defs.find((d) => d.term.toLowerCase() === chunk.toLowerCase());
-              if (!def) return <SaLatexMath key={j} content={chunk} />;
-              return (
-                <button
-                  key={j}
-                  type="button"
-                  onClick={() => onSelect(def)}
-                  title="Tap to see what this means"
-                  className={`underline decoration-dotted decoration-2 underline-offset-4 rounded-sm cursor-pointer ${
-                    dark
-                      ? "decoration-indigo-400 text-indigo-300 hover:bg-indigo-950/70"
-                      : "decoration-indigo-500 text-indigo-900 hover:bg-indigo-50"
-                  }`}
-                >
-                  {chunk}
-                </button>
-              );
-            })}
-          </span>
-        );
-      })}
-    </span>
+    <div className="space-y-3">
+      {blocks.map((block, idx) =>
+        block.kind === "table" ? (
+          <MarkdownTableBlock
+            key={idx}
+            headers={block.headers}
+            alignments={block.alignments}
+            rows={block.rows}
+            dark={dark}
+            variant="prompt"
+          />
+        ) : (
+          <p key={idx} className="leading-relaxed">
+            {renderInlineSegment(block.text, `b${idx}`)}
+          </p>
+        )
+      )}
+    </div>
   );
 };

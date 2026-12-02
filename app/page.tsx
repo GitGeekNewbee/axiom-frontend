@@ -5,6 +5,7 @@ import React, {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { useSearchParams } from "next/navigation";
@@ -14,7 +15,9 @@ import LessonPlayer, {
 } from "../components/LessonPlayer";
 import LearnerDashboard, {
   CompiledBlueprintSummary,
+  groupBlueprintsByTopic,
   LearnerDashboardData,
+  sortBlueprintsCanonical,
 } from "../components/LearnerDashboard";
 import { useWorkspaceTheme } from "../components/notebook/theme";
 import { getApiBaseUrl } from "../lib/api";
@@ -85,29 +88,6 @@ function computeNextUnlockedLesson(params: {
 
 const DEFAULT_KP_MASTERY_TARGET = 3;
 
-const BLUEPRINT_TOPIC_ORDER = [
-  "gr9_num_",
-  "gr9_int_",
-  "gr9_rat_",
-  "gr9_fin_",
-  "gr9_exp_",
-];
-
-function sortBlueprintsCanonical(
-  nodes: CompiledBlueprintSummary[]
-): CompiledBlueprintSummary[] {
-  const rank = (nodeId: string) => {
-    const idx = BLUEPRINT_TOPIC_ORDER.findIndex((p) => nodeId.startsWith(p));
-    return idx === -1 ? 99 : idx;
-  };
-  return [...nodes].sort((a, b) => {
-    const ra = rank(a.node_id);
-    const rb = rank(b.node_id);
-    if (ra !== rb) return ra - rb;
-    return a.node_id.localeCompare(b.node_id);
-  });
-}
-
 const LEARNER_PROFILES = [
   {
     id: "00000000-0000-4000-8000-000000000001",
@@ -160,13 +140,16 @@ type DashboardPayload = LearnerDashboardData & {
   kp_targets_by_node?: Record<string, Record<string, number>>;
 };
 
-async function requestBlueprintsCatalog(): Promise<CompiledBlueprintSummary[]> {
+async function requestBlueprintsCatalog(
+  signal?: AbortSignal
+): Promise<CompiledBlueprintSummary[]> {
   try {
     const apiBase = getApiBaseUrl();
     const res = await fetch(`${apiBase}/v1/curriculum/blueprints`, {
       method: "GET",
       headers: { Accept: "application/json" },
       cache: "no-store",
+      signal,
     });
     if (!res.ok) return [];
     const data: { node_count?: number; nodes?: CompiledBlueprintSummary[] } =
@@ -182,7 +165,12 @@ async function requestProblemBundle(opts: {
   seed: number;
   nodeId?: string;
   cognitiveLevel?: number;
-}): Promise<{ bundle: GeneratedProblemBundle | null; error: string | null }> {
+  signal?: AbortSignal;
+}): Promise<{
+  bundle: GeneratedProblemBundle | null;
+  error: string | null;
+  aborted?: boolean;
+}> {
   try {
     const params = new URLSearchParams({
       learner_id: opts.learnerId,
@@ -201,6 +189,7 @@ async function requestProblemBundle(opts: {
         method: "GET",
         headers: { Accept: "application/json" },
         cache: "no-store",
+        signal: opts.signal,
       }
     );
     if (!res.ok) {
@@ -216,6 +205,13 @@ async function requestProblemBundle(opts: {
     }
     return { bundle: data as GeneratedProblemBundle, error: null };
   } catch (err) {
+    if (
+      opts.signal?.aborted ||
+      (err instanceof DOMException && err.name === "AbortError") ||
+      (err instanceof Error && err.name === "AbortError")
+    ) {
+      return { bundle: null, error: null, aborted: true };
+    }
     return {
       bundle: null,
       error:
@@ -227,7 +223,8 @@ async function requestProblemBundle(opts: {
 }
 
 async function requestDashboardData(
-  learnerId: string
+  learnerId: string,
+  signal?: AbortSignal
 ): Promise<DashboardPayload | null> {
   try {
     const params = new URLSearchParams({ learner_id: learnerId });
@@ -238,6 +235,7 @@ async function requestDashboardData(
         method: "GET",
         headers: { Accept: "application/json" },
         cache: "no-store",
+        signal,
       }
     );
     if (!res.ok) return null;
@@ -291,6 +289,28 @@ function AxiomPracticeContent() {
     useState<PracticeSubmitResponse | null>(null);
   const [copiedSnapshot, setCopiedSnapshot] = useState<boolean>(false);
 
+  // Strict in-flight request guards: switching nodes cancels any pending
+  // /v1/practice/next call and prevents duplicate concurrent DB collisions.
+  const practiceAbortRef = useRef<AbortController | null>(null);
+  const practiceReqSeqRef = useRef<number>(0);
+  const inFlightPracticeKeyRef = useRef<string | null>(null);
+  const initialLoadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dashboardAbortRef = useRef<AbortController | null>(null);
+  const dashboardReqSeqRef = useRef<number>(0);
+
+  const cancelPendingPracticeFetch = useCallback(() => {
+    if (initialLoadTimerRef.current !== null) {
+      clearTimeout(initialLoadTimerRef.current);
+      initialLoadTimerRef.current = null;
+    }
+    if (practiceAbortRef.current) {
+      practiceAbortRef.current.abort();
+      practiceAbortRef.current = null;
+    }
+    inFlightPracticeKeyRef.current = null;
+    practiceReqSeqRef.current += 1;
+  }, []);
+
   const applyDashboardPayload = useCallback(
     (dData: DashboardPayload | null, forLearner: string) => {
       if (!dData) return;
@@ -313,29 +333,91 @@ function AxiomPracticeContent() {
     []
   );
 
-  // Initial load on mount / URL-profile change (all setState calls happen after await).
+  // Initial load on mount / URL-profile change.
+  // Deferred by 0ms so React StrictMode's synchronous unmount-remount cancels
+  // the first timer before firing any HTTP call, avoiding duplicate concurrent
+  // /v1/practice/next requests on localhost.
   useEffect(() => {
     let cancelled = false;
-    (async () => {
-      const [probRes, dashRes, bpList] = await Promise.all([
-        requestProblemBundle({
-          learnerId: initialLearnerId,
-          seed: 1,
-          nodeId: "gr9_num_001",
-          cognitiveLevel: 1,
-        }),
-        requestDashboardData(initialLearnerId),
-        requestBlueprintsCatalog(),
-      ]);
+    const metaAbort = new AbortController();
+
+    if (initialLoadTimerRef.current !== null) {
+      clearTimeout(initialLoadTimerRef.current);
+    }
+
+    const timerId = setTimeout(() => {
+      initialLoadTimerRef.current = null;
       if (cancelled) return;
-      setBundle(probRes.bundle);
-      setError(probRes.error);
-      setBlueprints(bpList);
-      applyDashboardPayload(dashRes, initialLearnerId);
-      setLoading(false);
-    })();
+
+      const reqKey = JSON.stringify({
+        learnerId: initialLearnerId,
+        seed: 1,
+        nodeId: "gr9_num_001",
+        cognitiveLevel: 1,
+      });
+
+      if (practiceAbortRef.current) {
+        practiceAbortRef.current.abort();
+      }
+      const practiceController = new AbortController();
+      practiceAbortRef.current = practiceController;
+      inFlightPracticeKeyRef.current = reqKey;
+      const seq = ++practiceReqSeqRef.current;
+
+      (async () => {
+        const [probRes, dashRes, bpList] = await Promise.all([
+          requestProblemBundle({
+            learnerId: initialLearnerId,
+            seed: 1,
+            nodeId: "gr9_num_001",
+            cognitiveLevel: 1,
+            signal: practiceController.signal,
+          }),
+          requestDashboardData(initialLearnerId, metaAbort.signal),
+          requestBlueprintsCatalog(metaAbort.signal),
+        ]);
+
+        if (!cancelled && !metaAbort.signal.aborted) {
+          if (bpList.length > 0) setBlueprints(bpList);
+          applyDashboardPayload(dashRes, initialLearnerId);
+        }
+
+        if (
+          cancelled ||
+          practiceController.signal.aborted ||
+          probRes.aborted ||
+          seq !== practiceReqSeqRef.current
+        ) {
+          return;
+        }
+        if (practiceAbortRef.current === practiceController) {
+          practiceAbortRef.current = null;
+          inFlightPracticeKeyRef.current = null;
+        }
+        setBundle(probRes.bundle);
+        setError(probRes.error);
+        setLoading(false);
+      })();
+    }, 0);
+
+    initialLoadTimerRef.current = timerId;
+
     return () => {
       cancelled = true;
+      clearTimeout(timerId);
+      if (initialLoadTimerRef.current === timerId) {
+        initialLoadTimerRef.current = null;
+      }
+      metaAbort.abort();
+      if (practiceAbortRef.current) {
+        practiceAbortRef.current.abort();
+        practiceAbortRef.current = null;
+      }
+      inFlightPracticeKeyRef.current = null;
+      if (dashboardAbortRef.current) {
+        dashboardAbortRef.current.abort();
+        dashboardAbortRef.current = null;
+      }
     };
   }, [initialLearnerId, applyDashboardPayload]);
 
@@ -346,6 +428,11 @@ function AxiomPracticeContent() {
     }
     return map;
   }, [blueprints]);
+
+  const groupedBlueprints = useMemo(
+    () => groupBlueprintsByTopic(blueprints),
+    [blueprints]
+  );
 
   const getMasteryTargetForNode = useCallback(
     (nodeId: string, kp?: number): number => {
@@ -371,24 +458,27 @@ function AxiomPracticeContent() {
       ? bundle.mastery_streak_required
       : getMasteryTargetForNode(activeNodeId, activeKpValue);
 
-  const kpPassesByKp: Record<number, number> = {
-    1: Math.min(
-      activeMasteryTarget,
-      kpMasteryProgress[`${learnerId}__${activeNodeId}__kp_1`] || 0
-    ),
-    2: Math.min(
-      activeMasteryTarget,
-      kpMasteryProgress[`${learnerId}__${activeNodeId}__kp_2`] || 0
-    ),
-    3: Math.min(
-      activeMasteryTarget,
-      kpMasteryProgress[`${learnerId}__${activeNodeId}__kp_3`] || 0
-    ),
-    4: Math.min(
-      activeMasteryTarget,
-      kpMasteryProgress[`${learnerId}__${activeNodeId}__kp_4`] || 0
-    ),
-  };
+  const kpPassesByKp: Record<number, number> = useMemo(
+    () => ({
+      1: Math.min(
+        activeMasteryTarget,
+        kpMasteryProgress[`${learnerId}__${activeNodeId}__kp_1`] || 0
+      ),
+      2: Math.min(
+        activeMasteryTarget,
+        kpMasteryProgress[`${learnerId}__${activeNodeId}__kp_2`] || 0
+      ),
+      3: Math.min(
+        activeMasteryTarget,
+        kpMasteryProgress[`${learnerId}__${activeNodeId}__kp_3`] || 0
+      ),
+      4: Math.min(
+        activeMasteryTarget,
+        kpMasteryProgress[`${learnerId}__${activeNodeId}__kp_4`] || 0
+      ),
+    }),
+    [activeMasteryTarget, kpMasteryProgress, learnerId, activeNodeId]
+  );
 
   const currentKpPasses = kpPassesByKp[activeKpValue] || 0;
 
@@ -402,12 +492,25 @@ function AxiomPracticeContent() {
   );
 
   // Compute local percentage per node using each node's mastery_streak_required (4 * target)
+  // merged with backend dashboard mastery status (so seeded-UUID mastery persists cleanly).
   const localProgressByNode = useMemo(() => {
     const out: Record<string, number> = {};
+    const dashByNode: Record<
+      string,
+      { status: string; progress_pct: number }
+    > = {};
+    for (const lesson of dashboardData?.lessons || []) {
+      dashByNode[lesson.node_id] = {
+        status: lesson.status,
+        progress_pct: lesson.progress_pct,
+      };
+    }
     const nodeIds = Array.from(
       new Set([
         ...INSPECTOR_NODES.map((n) => n.id),
         ...blueprints.map((b) => b.node_id),
+        ...(dashboardData?.lessons.map((l) => l.node_id) ?? []),
+        activeNodeId,
       ])
     );
     for (const nid of nodeIds) {
@@ -418,17 +521,45 @@ function AxiomPracticeContent() {
         const k = `${learnerId}__${nid}__kp_${kp}`;
         nodePasses += Math.min(target, kpMasteryProgress[k] || 0);
       }
-      if (nodePasses > 0) {
-        out[nid] = Math.min(100, Math.round((nodePasses / totalTarget) * 100));
+      const localPct =
+        nodePasses > 0
+          ? Math.min(100, Math.round((nodePasses / totalTarget) * 100))
+          : 0;
+      const dash = dashByNode[nid];
+      const dashPct =
+        dash?.status === "MASTERED" ? 100 : dash?.progress_pct || 0;
+      const effectivePct = Math.max(localPct, dashPct);
+      if (effectivePct > 0) {
+        out[nid] = effectivePct;
       }
     }
     return out;
-  }, [learnerId, kpMasteryProgress, blueprints, getMasteryTargetForNode]);
+  }, [
+    learnerId,
+    kpMasteryProgress,
+    blueprints,
+    dashboardData,
+    activeNodeId,
+    getMasteryTargetForNode,
+  ]);
 
   const fetchDashboard = useCallback(
     async (overrideLearner?: string) => {
       const useLearner = overrideLearner ?? learnerId;
-      const dData = await requestDashboardData(useLearner);
+      if (dashboardAbortRef.current) {
+        dashboardAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      dashboardAbortRef.current = controller;
+      const seq = ++dashboardReqSeqRef.current;
+
+      const dData = await requestDashboardData(useLearner, controller.signal);
+      if (controller.signal.aborted || seq !== dashboardReqSeqRef.current) {
+        return;
+      }
+      if (dashboardAbortRef.current === controller) {
+        dashboardAbortRef.current = null;
+      }
       applyDashboardPayload(dData, useLearner);
     },
     [learnerId, applyDashboardPayload]
@@ -442,22 +573,67 @@ function AxiomPracticeContent() {
       overrideLearner?: string,
       explicitTarget: boolean = false
     ) => {
-      setLoading(true);
-      setError(null);
-      setLastRawInput("");
-      setLastSubmitResponse(null);
-      const useNode = overrideNode ?? selectedNodeId;
+      const useNode = (overrideNode ?? selectedNodeId).trim();
       const useKp = overrideKp ?? selectedKp;
       const useSeed = overrideSeed ?? seedInput;
       const useLearner = overrideLearner ?? learnerId;
 
-      const sendTarget = (inspectorMode || explicitTarget) && Boolean(useNode.trim());
+      const sendTarget = (inspectorMode || explicitTarget) && Boolean(useNode);
+      const reqKey = JSON.stringify({
+        learnerId: useLearner,
+        seed: useSeed,
+        nodeId: sendTarget ? useNode : "",
+        cognitiveLevel: sendTarget ? useKp : null,
+      });
+
+      // Strict in-flight lock: never fire duplicate concurrent requests for the same target.
+      if (
+        inFlightPracticeKeyRef.current === reqKey &&
+        practiceAbortRef.current &&
+        !practiceAbortRef.current.signal.aborted
+      ) {
+        return;
+      }
+
+      // Cancel any pending initial load or earlier node's in-flight request.
+      if (initialLoadTimerRef.current !== null) {
+        clearTimeout(initialLoadTimerRef.current);
+        initialLoadTimerRef.current = null;
+      }
+      if (practiceAbortRef.current) {
+        practiceAbortRef.current.abort();
+      }
+
+      const controller = new AbortController();
+      practiceAbortRef.current = controller;
+      inFlightPracticeKeyRef.current = reqKey;
+      const seq = ++practiceReqSeqRef.current;
+
+      setLoading(true);
+      setError(null);
+      setLastRawInput("");
+      setLastSubmitResponse(null);
+
       const res = await requestProblemBundle({
         learnerId: useLearner,
         seed: useSeed,
         nodeId: sendTarget ? useNode : undefined,
         cognitiveLevel: sendTarget ? useKp : undefined,
+        signal: controller.signal,
       });
+
+      if (
+        controller.signal.aborted ||
+        res.aborted ||
+        seq !== practiceReqSeqRef.current
+      ) {
+        return;
+      }
+
+      if (practiceAbortRef.current === controller) {
+        practiceAbortRef.current = null;
+        inFlightPracticeKeyRef.current = null;
+      }
       setBundle(res.bundle);
       setError(res.error);
       setLoading(false);
@@ -541,7 +717,12 @@ function AxiomPracticeContent() {
     }
 
     if (response.next_problem && response.next_problem.node_id) {
+      cancelPendingPracticeFetch();
       setBundle(response.next_problem);
+      setSelectedNodeId(response.next_problem.node_id);
+      setSelectedKp(response.next_problem.cognitive_level);
+      setLoading(false);
+      setError(null);
       return;
     }
 
@@ -646,7 +827,8 @@ function AxiomPracticeContent() {
       }),
     });
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.detail || `HTTP ${res.status}`);
     }
     setKpMasteryProgress((prev) => {
       const next = { ...prev };
@@ -864,10 +1046,17 @@ function AxiomPracticeContent() {
                   className="max-w-[230px] rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
                 >
                   <option value="">Jump to Gr 9 Term 1 node...</option>
-                  {blueprints.map((bp) => (
-                    <option key={bp.node_id} value={bp.node_id}>
-                      {bp.node_id} — {bp.title}
-                    </option>
+                  {groupedBlueprints.map((group) => (
+                    <optgroup
+                      key={group.topic}
+                      label={`${group.topic} (${group.nodes.length})`}
+                    >
+                      {group.nodes.map((bp) => (
+                        <option key={bp.node_id} value={bp.node_id}>
+                          {bp.node_id} — {bp.title}
+                        </option>
+                      ))}
+                    </optgroup>
                   ))}
                 </select>
               </label>
@@ -898,17 +1087,18 @@ function AxiomPracticeContent() {
                   }}
                   className="max-w-[280px] rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
                 >
-                  {blueprints.length > 0 && (
+                  {groupedBlueprints.map((group) => (
                     <optgroup
-                      label={`Grade 9 Term 1 — Compiled Blueprints (${blueprints.length})`}
+                      key={group.topic}
+                      label={`Gr 9 — ${group.topic} (${group.nodes.length})`}
                     >
-                      {blueprints.map((bp) => (
+                      {group.nodes.map((bp) => (
                         <option key={bp.node_id} value={bp.node_id}>
                           {bp.node_id} ({bp.title})
                         </option>
                       ))}
                     </optgroup>
-                  )}
+                  ))}
                   <optgroup label="Legacy Exponents Spine (11)">
                     {INSPECTOR_NODES.map((n) => (
                       <option key={n.id} value={n.id}>

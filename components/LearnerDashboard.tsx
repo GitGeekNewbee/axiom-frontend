@@ -26,6 +26,7 @@ export interface PrerequisiteSummary {
 
 export interface ModuleLessonCard {
   node_id: string;
+  node_uuid?: string | null;
   grade: number;
   topic_title: string;
   macro_strand: string;
@@ -39,6 +40,7 @@ export interface ModuleLessonCard {
 
 export interface CompiledBlueprintSummary {
   node_id: string;
+  node_uuid?: string | null;
   title: string;
   grade: number;
   term: number;
@@ -57,6 +59,111 @@ export interface CompiledBlueprintSummary {
   unlocks: string[];
   target_seconds_per_item?: number | null;
   has_lesson_markdown: boolean;
+}
+
+export const BLUEPRINT_TOPIC_ORDER = [
+  "gr9_num_",
+  "gr9_int_",
+  "gr9_rat_",
+  "gr9_fin_",
+  "gr9_exp_",
+  "gr9_pat_",
+  "gr9_fnc_",
+] as const;
+
+const BLUEPRINT_TOPIC_FALLBACKS: Record<string, string> = {
+  gr9_num_: "Whole Numbers",
+  gr9_int_: "Integers",
+  gr9_rat_: "Common Fractions, Ratio & Proportion",
+  gr9_fin_: "Financial Mathematics",
+  gr9_exp_: "Exponents",
+  gr9_pat_: "Numeric and Geometric Patterns",
+  gr9_fnc_: "Functions and Relationships",
+};
+
+const BLUEPRINT_STRAND_FALLBACKS: Record<string, string> = {
+  gr9_num_: "Numbers, Operations and Relationships",
+  gr9_int_: "Numbers, Operations and Relationships",
+  gr9_rat_: "Numbers, Operations and Relationships",
+  gr9_fin_: "Numbers, Operations and Relationships",
+  gr9_exp_: "Numbers, Operations and Relationships",
+  gr9_pat_: "Patterns, Functions and Algebra",
+  gr9_fnc_: "Patterns, Functions and Algebra",
+};
+
+export function resolveBlueprintTopic(bp: CompiledBlueprintSummary): string {
+  const raw = bp.topic?.trim();
+  if (raw) return raw;
+  const prefix = BLUEPRINT_TOPIC_ORDER.find((p) => bp.node_id.startsWith(p));
+  return (prefix && BLUEPRINT_TOPIC_FALLBACKS[prefix]) || "Grade 9 Term 1";
+}
+
+export function formatStrandLabel(raw?: string | null, nodeId?: string): string {
+  const cleaned = raw?.trim();
+  if (cleaned) {
+    if (cleaned === cleaned.toUpperCase() || cleaned.includes("_")) {
+      return cleaned
+        .toLowerCase()
+        .replace(/_/g, " ")
+        .replace(/\b\w/g, (c) => c.toUpperCase())
+        .replace(/\bAnd\b/g, "and")
+        .replace(/\bOf\b/g, "of");
+    }
+    return cleaned;
+  }
+  if (nodeId) {
+    const prefix = BLUEPRINT_TOPIC_ORDER.find((p) => nodeId.startsWith(p));
+    if (prefix && BLUEPRINT_STRAND_FALLBACKS[prefix]) {
+      return BLUEPRINT_STRAND_FALLBACKS[prefix];
+    }
+  }
+  return "";
+}
+
+export function sortBlueprintsCanonical(
+  nodes: CompiledBlueprintSummary[]
+): CompiledBlueprintSummary[] {
+  const rank = (nodeId: string) => {
+    const idx = BLUEPRINT_TOPIC_ORDER.findIndex((p) => nodeId.startsWith(p));
+    return idx === -1 ? 99 : idx;
+  };
+  return [...nodes].sort((a, b) => {
+    const ra = rank(a.node_id);
+    const rb = rank(b.node_id);
+    if (ra !== rb) return ra - rb;
+    return a.node_id.localeCompare(b.node_id);
+  });
+}
+
+export interface BlueprintTopicGroup {
+  topic: string;
+  macroStrand: string;
+  nodes: CompiledBlueprintSummary[];
+}
+
+export function groupBlueprintsByTopic(
+  nodes: CompiledBlueprintSummary[]
+): BlueprintTopicGroup[] {
+  const ordered = sortBlueprintsCanonical(nodes);
+  const groups: BlueprintTopicGroup[] = [];
+  const byTopic = new Map<string, BlueprintTopicGroup>();
+
+  for (const bp of ordered) {
+    const topic = resolveBlueprintTopic(bp);
+    let group = byTopic.get(topic);
+    if (!group) {
+      group = {
+        topic,
+        macroStrand: formatStrandLabel(bp.macro_strand, bp.node_id),
+        nodes: [],
+      };
+      byTopic.set(topic, group);
+      groups.push(group);
+    }
+    group.nodes.push(bp);
+  }
+
+  return groups;
 }
 
 export interface LearnerDashboardData {
@@ -125,28 +232,27 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
   const [blueprintTopicFilter, setBlueprintTopicFilter] =
     useState<string>("ALL");
 
-  const blueprintTopics = Array.from(
-    new Set(blueprints.map((bp) => bp.topic))
-  );
+  const sortedBlueprints = sortBlueprintsCanonical(blueprints);
+  const allTopicGroups = groupBlueprintsByTopic(sortedBlueprints);
   const blueprintTitleById: Record<string, string> = {};
-  for (const bp of blueprints) {
+  for (const bp of sortedBlueprints) {
     blueprintTitleById[bp.node_id] = bp.title;
   }
-  const filteredBlueprints =
+  const visibleTopicGroups =
     blueprintTopicFilter === "ALL"
-      ? blueprints
-      : blueprints.filter((bp) => bp.topic === blueprintTopicFilter);
+      ? allTopicGroups
+      : allTopicGroups.filter((g) => g.topic === blueprintTopicFilter);
 
-  const blueprintMasteredCount = blueprints.filter(
+  const blueprintMasteredCount = sortedBlueprints.filter(
     (bp) => (localProgressByNode[bp.node_id] || 0) >= 100
   ).length;
   const blueprintCompletionPct =
-    blueprints.length > 0
+    sortedBlueprints.length > 0
       ? Math.round(
-          blueprints.reduce(
+          sortedBlueprints.reduce(
             (sum, bp) => sum + Math.min(100, localProgressByNode[bp.node_id] || 0),
             0
-          ) / blueprints.length
+          ) / sortedBlueprints.length
         )
       : data.module_completion_pct;
 
@@ -814,16 +920,13 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                 >
                   All ({blueprints.length})
                 </button>
-                {blueprintTopics.map((topic) => {
-                  const count = blueprints.filter(
-                    (b) => b.topic === topic
-                  ).length;
-                  const active = blueprintTopicFilter === topic;
+                {allTopicGroups.map((group) => {
+                  const active = blueprintTopicFilter === group.topic;
                   return (
                     <button
-                      key={topic}
+                      key={group.topic}
                       type="button"
-                      onClick={() => setBlueprintTopicFilter(topic)}
+                      onClick={() => setBlueprintTopicFilter(group.topic)}
                       className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
                         active
                           ? "border-indigo-500 bg-indigo-600 text-white"
@@ -832,125 +935,199 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                           : "border-slate-200 bg-white text-slate-600 hover:border-indigo-300"
                       }`}
                     >
-                      {topic} ({count})
+                      {group.topic} ({group.nodes.length})
                     </button>
                   );
                 })}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {filteredBlueprints.map((bp) => {
-                  const pct = localProgressByNode[bp.node_id] || 0;
-                  const calcAllowed =
-                    bp.calculator_policy?.toLowerCase() === "allowed";
-                  const isMultiPart =
-                    bp.working_mode === "multi_part_scenario";
-                  const isGuidedSteps = bp.working_mode === "guided_steps";
+              <div className="space-y-4">
+                {visibleTopicGroups.map((group) => {
+                  const groupMastered = group.nodes.filter(
+                    (bp) => (localProgressByNode[bp.node_id] || 0) >= 100
+                  ).length;
                   return (
                     <div
-                      key={bp.node_id}
-                      data-testid={`blueprint-card-${bp.node_id}`}
-                      className={`flex flex-col justify-between rounded-2xl border p-4 transition-all ${
-                        isSlate
-                          ? "border-slate-700 bg-slate-900 hover:border-indigo-500"
-                          : "border-slate-200/90 bg-white hover:border-indigo-300 shadow-2xs"
-                      }`}
+                      key={group.topic}
+                      data-testid={`blueprint-topic-group-${group.topic
+                        .toLowerCase()
+                        .replace(/[^a-z0-9]+/g, "-")}`}
+                      className="space-y-2.5"
                     >
-                      <div className="space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-1.5">
-                          <span
-                            className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold ${
-                              isSlate
-                                ? "bg-indigo-950 text-indigo-300 border border-indigo-800"
-                                : "bg-indigo-50 text-indigo-700 border border-indigo-200/80"
+                      <div
+                        className={`flex flex-wrap items-center justify-between gap-2 border-b pb-1.5 px-0.5 ${
+                          isSlate ? "border-slate-800" : "border-slate-200/80"
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4
+                            className={`text-xs font-extrabold tracking-wide ${
+                              isSlate ? "text-slate-100" : "text-slate-900"
                             }`}
                           >
-                            {bp.node_id}
-                          </span>
-                          <span
-                            className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
-                              calcAllowed
-                                ? isSlate
-                                  ? "border-emerald-700/80 bg-emerald-950/60 text-emerald-300"
-                                  : "border-emerald-300 bg-emerald-50 text-emerald-800"
-                                : isSlate
-                                ? "border-rose-700/80 bg-rose-950/60 text-rose-300"
-                                : "border-rose-300 bg-rose-50 text-rose-800"
-                            }`}
-                          >
-                            {calcAllowed ? "Calculator Allowed" : "No Calculator"}
-                          </span>
-                        </div>
-
-                        <h4
-                          className={`text-sm font-bold leading-snug ${
-                            isSlate ? "text-slate-100" : "text-slate-900"
-                          }`}
-                        >
-                          {bp.title}
-                        </h4>
-
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
-                          <span>{bp.topic}</span>
-                          <span>·</span>
-                          <span className="font-semibold">
-                            {bp.mastery_streak_required}-streak
-                            {isMultiPart
-                              ? " · Multi-Part"
-                              : isGuidedSteps
-                              ? " · Guided Steps"
-                              : ""}
-                          </span>
-                        </div>
-
-                        {pct > 0 && (
-                          <div className="flex items-center gap-2 pt-0.5">
-                            <div
-                              className={`flex-1 h-1.5 rounded-full overflow-hidden ${
-                                isSlate ? "bg-slate-800" : "bg-slate-100"
+                            {group.topic}
+                          </h4>
+                          {group.macroStrand && (
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                isSlate
+                                  ? "border-indigo-800/70 bg-indigo-950/60 text-indigo-300"
+                                  : "border-indigo-200 bg-indigo-50/70 text-indigo-700"
                               }`}
                             >
-                              <div
-                                className={`h-full rounded-full ${
-                                  pct >= 100
-                                    ? "bg-emerald-500"
-                                    : "bg-indigo-600"
-                                }`}
-                                style={{ width: `${pct}%` }}
-                              />
-                            </div>
-                            <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
-                              {pct}%
+                              {group.macroStrand}
                             </span>
-                          </div>
-                        )}
+                          )}
+                        </div>
+                        <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
+                          {groupMastered} / {group.nodes.length} Mastered
+                        </span>
                       </div>
 
-                      <div className="mt-3 pt-2.5 border-t border-current/10 flex items-center justify-between gap-2">
-                        {bp.prerequisite_ids.length > 0 ? (
-                          <span
-                            className="text-[11px] text-slate-400 truncate"
-                            title={`Prerequisites: ${bp.prerequisite_ids
-                              .map((pid) => blueprintTitleById[pid] || pid)
-                              .join(", ")}`}
-                          >
-                            Prereq:{" "}
-                            {bp.prerequisite_ids
-                              .map((pid) => blueprintTitleById[pid] || pid)
-                              .join(", ")}
-                          </span>
-                        ) : (
-                          <span className="text-[11px] font-semibold text-emerald-500">
-                            Term 1 Entry Node
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onSelectLesson(bp.node_id, 1)}
-                          className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 cursor-pointer"
-                        >
-                          {pct > 0 ? "Resume" : "Launch"} &rarr;
-                        </button>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {group.nodes.map((bp) => {
+                          const pct = localProgressByNode[bp.node_id] || 0;
+                          const isMastered = pct >= 100;
+                          const calcAllowed =
+                            bp.calculator_policy?.toLowerCase() === "allowed";
+                          const isMultiPart =
+                            bp.working_mode === "multi_part_scenario";
+                          const isGuidedSteps =
+                            bp.working_mode === "guided_steps" ||
+                            bp.working_mode === "multi_line_steps";
+                          return (
+                            <div
+                              key={bp.node_id}
+                              data-testid={`blueprint-card-${bp.node_id}`}
+                              className={`flex flex-col justify-between rounded-2xl border p-4 transition-all ${
+                                isMastered
+                                  ? isSlate
+                                    ? "border-emerald-700/80 bg-emerald-950/20 hover:border-emerald-500"
+                                    : "border-emerald-300/90 bg-emerald-50/20 hover:border-emerald-400 shadow-2xs"
+                                  : isSlate
+                                  ? "border-slate-700 bg-slate-900 hover:border-indigo-500"
+                                  : "border-slate-200/90 bg-white hover:border-indigo-300 shadow-2xs"
+                              }`}
+                            >
+                              <div className="space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold ${
+                                        isSlate
+                                          ? "bg-indigo-950 text-indigo-300 border border-indigo-800"
+                                          : "bg-indigo-50 text-indigo-700 border border-indigo-200/80"
+                                      }`}
+                                    >
+                                      {bp.node_id}
+                                    </span>
+                                    {isMastered && (
+                                      <span
+                                        className={`inline-flex items-center gap-0.5 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                                          isSlate
+                                            ? "border-emerald-700 bg-emerald-950 text-emerald-300"
+                                            : "border-emerald-300 bg-emerald-50 text-emerald-700"
+                                        }`}
+                                      >
+                                        ✓ Mastered
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span
+                                    className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                                      calcAllowed
+                                        ? isSlate
+                                          ? "border-emerald-700/80 bg-emerald-950/60 text-emerald-300"
+                                          : "border-emerald-300 bg-emerald-50 text-emerald-800"
+                                        : isSlate
+                                        ? "border-rose-700/80 bg-rose-950/60 text-rose-300"
+                                        : "border-rose-300 bg-rose-50 text-rose-800"
+                                    }`}
+                                  >
+                                    {calcAllowed
+                                      ? "Calculator Allowed"
+                                      : "No Calculator"}
+                                  </span>
+                                </div>
+
+                                <h4
+                                  className={`text-sm font-bold leading-snug ${
+                                    isSlate ? "text-slate-100" : "text-slate-900"
+                                  }`}
+                                >
+                                  {bp.title}
+                                </h4>
+
+                                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                                  <span>{resolveBlueprintTopic(bp)}</span>
+                                  <span>·</span>
+                                  <span className="font-semibold">
+                                    {bp.mastery_streak_required}-streak
+                                    {isMultiPart
+                                      ? " · Multi-Part"
+                                      : isGuidedSteps
+                                      ? " · Guided Steps"
+                                      : ""}
+                                  </span>
+                                </div>
+
+                                {pct > 0 && (
+                                  <div className="flex items-center gap-2 pt-0.5">
+                                    <div
+                                      className={`flex-1 h-1.5 rounded-full overflow-hidden ${
+                                        isSlate ? "bg-slate-800" : "bg-slate-100"
+                                      }`}
+                                    >
+                                      <div
+                                        className={`h-full rounded-full ${
+                                          isMastered
+                                            ? "bg-emerald-500"
+                                            : "bg-indigo-600"
+                                        }`}
+                                        style={{ width: `${pct}%` }}
+                                      />
+                                    </div>
+                                    <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
+                                      {pct}%
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="mt-3 pt-2.5 border-t border-current/10 flex items-center justify-between gap-2">
+                                {bp.prerequisite_ids.length > 0 ? (
+                                  <span
+                                    className="text-[11px] text-slate-400 truncate"
+                                    title={`Prerequisites: ${bp.prerequisite_ids
+                                      .map((pid) => blueprintTitleById[pid] || pid)
+                                      .join(", ")}`}
+                                  >
+                                    Prereq:{" "}
+                                    {bp.prerequisite_ids
+                                      .map((pid) => blueprintTitleById[pid] || pid)
+                                      .join(", ")}
+                                  </span>
+                                ) : (
+                                  <span className="text-[11px] font-semibold text-emerald-500">
+                                    Term 1 Entry Node
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectLesson(bp.node_id, 1)}
+                                  className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 cursor-pointer"
+                                >
+                                  {isMastered
+                                    ? "Review"
+                                    : pct > 0
+                                    ? "Resume"
+                                    : "Launch"}{" "}
+                                  &rarr;
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   );

@@ -4,7 +4,10 @@ import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } fro
 import katex from "katex";
 import "katex/dist/katex.min.css";
 import TeachersNotebook from "./notebook/TeachersNotebook";
-import { sanitizeLatexForSaMath } from "./notebook/LessonMarkdownRenderer";
+import {
+  RichMarkdownPrompt,
+  sanitizeLatexForSaMath,
+} from "./notebook/LessonMarkdownRenderer";
 import { EalPrompt } from "./notebook/EalToken";
 import type { WorkspaceTheme } from "./notebook/theme";
 import { getApiBaseUrl } from "../lib/api";
@@ -87,6 +90,7 @@ export type UiInputType =
 export interface GeneratedProblemBundle {
   problem_instance_id?: string | null;
   node_id: string;
+  node_uuid?: string | null;
   macro_strand?: string | null;
   cognitive_level: number;
   fsm_state?: string;
@@ -216,9 +220,31 @@ function hasTopLevelAddSubBeforeSlash(str: string, slashIdx: number): boolean {
   return false;
 }
 
+function hasTopLevelAddSubAfterSlash(str: string, slashIdx: number): boolean {
+  let depth = 0;
+  for (let i = slashIdx + 1; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === "(" || ch === "{") depth++;
+    else if (ch === ")" || ch === "}") depth = Math.max(0, depth - 1);
+    else if (
+      depth === 0 &&
+      (ch === "+" ||
+        (ch === "-" &&
+          i > slashIdx + 1 &&
+          !/^\s*$/.test(str.slice(slashIdx + 1, i))))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function formatSaDecimalInput(raw: string): string {
   return raw
+    .trim()
+    .replace(/^\$+|\$+$/g, "")
     .replace(/\*\*/g, "^")
+    .replace(/\{,\}/g, ",")
     .replace(/(\d)\.(?=\d)/g, "$1,");
 }
 
@@ -255,11 +281,16 @@ function convertExpressionToLatex(seg: string): string {
   s = s.replace(/\^\s*(-?\d+(?:,\d+)?|[a-zA-Z])/g, "^{$1}");
   s = s.replace(/\^\s*$/g, "^{\\square}");
 
+  // Support multi-character subscripts like T_n, T_10, T_(n+1)
+  s = s.replace(/_\s*\(([^()]+)\)/g, "_{$1}");
+  s = s.replace(/_\s*(-?\d+|[a-zA-Z])/g, "_{$1}");
+
   const slashIdx = s.indexOf("/");
   if (
     slashIdx > 0 &&
     s.indexOf("/", slashIdx + 1) === -1 &&
-    !hasTopLevelAddSubBeforeSlash(s, slashIdx)
+    !hasTopLevelAddSubBeforeSlash(s, slashIdx) &&
+    !hasTopLevelAddSubAfterSlash(s, slashIdx)
   ) {
     let num = s.slice(0, slashIdx).trim();
     let den = s.slice(slashIdx + 1).trim();
@@ -272,6 +303,16 @@ function convertExpressionToLatex(seg: string): string {
     if (num) {
       s = `\\dfrac{${num}}{${den || "\\square"}}`;
     }
+  } else if (slashIdx > 0) {
+    // Inline fractions inside multi-term expressions (e.g. x/2 + 3, 1/2x - 4)
+    s = s.replace(
+      /\(([^()]+)\)\s*\/\s*(\d+|[a-zA-Z](?:\^\{[^}]+\})?)/g,
+      "\\dfrac{$1}{$2}"
+    );
+    s = s.replace(
+      /(?<![a-zA-Z0-9_\\])(\d+|[a-zA-Z](?:\^\{[^}]+\})?)\s*\/\s*(\d+|[a-zA-Z](?:\^\{[^}]+\})?)/g,
+      "\\dfrac{$1}{$2}"
+    );
   }
 
   s = s.replace(/\*/g, " \\cdot ");
@@ -453,10 +494,18 @@ export const SaLatexMath: React.FC<SaLatexMathProps> = ({
 // Quick-Insert Math Toolbar + Live Typeset Preview Bar
 // ---------------------------------------------------------------------------
 
+type MultiLineStepMode =
+  | "equation_x"
+  | "equation_n"
+  | "pattern_rule"
+  | "inverse_ops";
+
 interface MathToolbarProps {
   disabled?: boolean;
   dark?: boolean;
   showEquationTools?: boolean;
+  equationMode?: MultiLineStepMode;
+  targetVar?: string;
   onInsertSnippet: (snippet: string, cursorOffset?: number) => void;
 }
 
@@ -464,8 +513,58 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
   disabled = false,
   dark = false,
   showEquationTools = false,
+  equationMode = "equation_x",
+  targetVar = "x",
   onInsertSnippet,
 }) => {
+  const equationButtons: {
+    labelLatex: string;
+    title: string;
+    snippet: string;
+    offset?: number;
+  }[] =
+    equationMode === "pattern_rule"
+      ? [
+          {
+            labelLatex: "$=$",
+            title: "Insert Equals Sign (=)",
+            snippet: " = ",
+            offset: 3,
+          },
+          {
+            labelLatex: "$d =$",
+            title: "Insert Constant Difference (d = )",
+            snippet: "d = ",
+            offset: 4,
+          },
+          {
+            labelLatex: "$c =$",
+            title: "Insert Constant Term (c = )",
+            snippet: "c = ",
+            offset: 4,
+          },
+          {
+            labelLatex: "$T_n =$",
+            title: "Insert General Term Prefix (T_n = )",
+            snippet: "T_n = ",
+            offset: 6,
+          },
+        ]
+      : [
+          {
+            labelLatex: "$=$",
+            title: "Insert Equals Sign (=)",
+            snippet: " = ",
+            offset: 3,
+          },
+          {
+            labelLatex: `$${targetVar} =$`,
+            title: `Insert Final Line Prefix (${targetVar} = )`,
+            snippet: `${targetVar} = `,
+            offset: targetVar.length + 3,
+          },
+        ];
+
   const buttons: {
     labelLatex: string;
     title: string;
@@ -503,20 +602,7 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
       offset: 1,
     },
     ...(showEquationTools
-      ? [
-          {
-            labelLatex: "$=$",
-            title: "Insert Equals Sign (=)",
-            snippet: " = ",
-            offset: 3,
-          },
-          {
-            labelLatex: "$x =$",
-            title: "Insert Final Line Prefix (x = )",
-            snippet: "x = ",
-            offset: 4,
-          },
-        ]
+      ? equationButtons
       : [
           {
             labelLatex: "$;$",
@@ -628,12 +714,16 @@ const LiveMathPreviewBadge: React.FC<LiveMathPreviewBadgeProps> = ({
 interface LiveMultiLineMathPreviewProps {
   rawInput: string;
   expectedSteps: number;
+  mode?: MultiLineStepMode;
+  targetVar?: string;
   dark?: boolean;
 }
 
 const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
   rawInput,
   expectedSteps,
+  mode = "equation_x",
+  targetVar = "x",
   dark = false,
 }) => {
   const parsedLines = useMemo(() => {
@@ -648,7 +738,7 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
       const eqCount = (cleaned.match(/=/g) || []).length;
       const isFinalPosition =
         rawLines.length >= expectedSteps && idx === rawLines.length - 1;
-      const hasExplicitXEq =
+      const hasExplicitVarEq =
         /^[a-zA-Z]\s*=\s*.+$/.test(cleaned) || /^.+\s*=\s*[a-zA-Z]$/.test(cleaned);
       const tex = convertSingleSegmentToLatex(cleaned).replace(
         /(\d)[.,](?=\d)/g,
@@ -675,17 +765,41 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
       let note: { text: string; tone: "warn" | "ok" } | null = null;
       if (eqCount > 1) {
         note = { text: "Keep strictly one = per line", tone: "warn" };
-      } else if (!isFinalPosition && eqCount === 0) {
-        note = { text: "Write as an equation (LHS = RHS)", tone: "warn" };
-      } else if (isFinalPosition && !hasExplicitXEq) {
-        note = { text: "Tip: write final line as x = ...", tone: "warn" };
-      } else if (isFinalPosition && hasExplicitXEq) {
-        note = { text: "Final x = ...", tone: "ok" };
+      } else if (mode === "pattern_rule") {
+        if (isFinalPosition) {
+          note = { text: "Final rule", tone: "ok" };
+        } else if (idx === 0) {
+          if (/^d\s*=\s*.+$/i.test(cleaned)) {
+            note = { text: "Constant diff (d)", tone: "ok" };
+          } else if (eqCount === 0) {
+            note = { text: "Write as d = ...", tone: "warn" };
+          }
+        } else if (idx === 1) {
+          if (/^c\s*=\s*.+$/i.test(cleaned)) {
+            note = { text: "Constant term (c)", tone: "ok" };
+          } else if (eqCount === 0) {
+            note = { text: "Write as c = ...", tone: "warn" };
+          }
+        } else if (eqCount === 0) {
+          note = { text: "Write as an equation (LHS = RHS)", tone: "warn" };
+        }
+      } else {
+        const finalVar = targetVar || (mode === "equation_n" ? "n" : "x");
+        if (!isFinalPosition && eqCount === 0) {
+          note = { text: "Write as an equation (LHS = RHS)", tone: "warn" };
+        } else if (isFinalPosition && !hasExplicitVarEq) {
+          note = {
+            text: `Tip: write final line as ${finalVar} = ...`,
+            tone: "warn",
+          };
+        } else if (isFinalPosition && hasExplicitVarEq) {
+          note = { text: `Final ${finalVar} = ...`, tone: "ok" };
+        }
       }
 
       return { idx, isFinalPosition, ok, html, note };
     });
-  }, [rawInput, expectedSteps]);
+  }, [rawInput, expectedSteps, mode, targetVar]);
 
   if (parsedLines.length === 0) return null;
 
@@ -1096,6 +1210,8 @@ function normalizeChoiceLabel(raw: string): string {
     .trim()
     .replace(/^\$+|\$+$/g, "")
     .replace(/\\dfrac/g, "\\frac")
+    .replace(/\{,\}/g, ",")
+    .replace(/(\d)\.(\d)/g, "$1,$2")
     .replace(/\s+/g, " ")
     .replace(/-\s+(\d)/g, "-$1")
     .replace(/\s*([<>])\s*/g, " $1 ")
@@ -1158,10 +1274,11 @@ export function isFadedStepAnswerCorrect(
     }
   }
 
-  // Strip optional leading "x = " when canonical faded answer is a bare value (e.g. gr9_exp_004)
+  // Strip optional leading "x = " / "n = " / "T_n = " / "T_5 = " when canonical faded answer is a bare value/expression
   const effectiveStudent =
-    !cTrim.includes("=") && /^[a-zA-Z]\s*=\s*(.+)$/.test(sTrim)
-      ? sTrim.replace(/^[a-zA-Z]\s*=\s*/, "").trim()
+    !cTrim.includes("=") &&
+    /^(?:T_\{?[a-zA-Z0-9]+\}?|[a-zA-Z])\s*=\s*(.+)$/i.test(sTrim)
+      ? sTrim.replace(/^(?:T_\{?[a-zA-Z0-9]+\}?|[a-zA-Z])\s*=\s*/i, "").trim()
       : sTrim;
 
   // 4. Currency / numeric rounded (strips R, spaces, trailing ,00 / .00, accepts , or .)
@@ -1177,9 +1294,15 @@ export function isFadedStepAnswerCorrect(
     if (Math.abs(sNum - cNum) <= tol) return true;
   }
 
-  // 5. Single-select MCQ / conceptual choice labels
-  if (ui === "single_select_mcq") {
+  // 5. Single-select MCQ / conceptual choice labels (also handles text classifications across tabs)
+  if (
+    ui === "single_select_mcq" ||
+    normalizeChoiceLabel(effectiveStudent) === normalizeChoiceLabel(cTrim)
+  ) {
     if (normalizeChoiceLabel(sTrim) === normalizeChoiceLabel(cTrim)) {
+      return true;
+    }
+    if (normalizeChoiceLabel(effectiveStudent) === normalizeChoiceLabel(cTrim)) {
       return true;
     }
   }
@@ -1188,6 +1311,41 @@ export function isFadedStepAnswerCorrect(
     normalizeMathExpression(effectiveStudent) ===
     normalizeMathExpression(canonicalAnswer)
   );
+}
+
+function isSetClassificationCanonical(canonical: string): boolean {
+  const parts = canonical
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .split(/[;,]/)
+    .map((p) => p.trim().replace(/^\$+|\$+$/g, "").trim())
+    .filter(Boolean);
+  return (
+    parts.length > 0 &&
+    parts.every((tok) => tok.toLowerCase() in SET_TOKEN_ALIASES)
+  );
+}
+
+function isTwoBoxBoundsCanonical(
+  canonical: string,
+  examplePrompt: string
+): boolean {
+  const parts = canonical.trim().split(/[;,\s]+/).filter(Boolean);
+  return (
+    parts.length === 2 &&
+    parseSaNumericScalar(parts[0]) !== null &&
+    parseSaNumericScalar(parts[1]) !== null &&
+    /\\sqrt/.test(examplePrompt)
+  );
+}
+
+interface FetchedExampleTabEntry {
+  workedExample: InteractiveWorkedExample | null;
+  twinExample: InteractiveWorkedExample | null;
+  topicTitle?: string | null;
+  lessonMarkdown?: string | null;
+  uiInputType?: UiInputType | string | null;
+  gradingMode?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1210,7 +1368,7 @@ const NUMBER_SET_CHIPS: {
 ];
 
 function resolveUiInputType(bundle: GeneratedProblemBundle): UiInputType {
-  const raw = bundle.ui_input_type;
+  const raw = (bundle.ui_input_type || "").toLowerCase();
   if (
     raw === "multi_select_chips" ||
     raw === "two_box_bounds" ||
@@ -1221,20 +1379,118 @@ function resolveUiInputType(bundle: GeneratedProblemBundle): UiInputType {
   ) {
     return raw;
   }
+  if (raw === "mcq" || raw === "multiple_choice") {
+    return "single_select_mcq";
+  }
+  if (bundle.mc_options && bundle.mc_options.length > 0) {
+    return "single_select_mcq";
+  }
   return "math_input";
 }
 
-function deriveMultiLineStepGuide(bundle: GeneratedProblemBundle): {
+interface MultiLineStepGuide {
   expectedSteps: number;
+  mode: MultiLineStepMode;
+  targetVar: string;
+  instructionLabel: string;
   hints: string[];
   placeholder: string;
-} {
+}
+
+function deriveMultiLineStepGuide(
+  bundle: GeneratedProblemBundle
+): MultiLineStepGuide {
   const expectedSteps = Math.max(2, bundle.expected_arity || 3);
+
+  // Wave 3B: Numeric Patterns general rule (d = ..., c = ..., dn + c) & equation steps
+  if (bundle.node_id === "gr9_pat_002") {
+    const lowPrompt = (bundle.prompt_sa_latex || "").toLowerCase();
+    const lowTask = (bundle.task_id || "").toLowerCase();
+    const isSolveForN =
+      lowTask.includes("solve") ||
+      lowTask.includes("position") ||
+      lowTask.includes("find_n") ||
+      lowTask.includes("term_num") ||
+      /\bwhich term\b|\bterm number\b|\bvalue of \$?n\$?|\bfind \$?n\$?|\bposition\b/.test(
+        lowPrompt
+      );
+    const steps = bundle.expected_arity || 3;
+    if (isSolveForN) {
+      return {
+        expectedSteps: steps,
+        mode: "equation_n",
+        targetVar: "n",
+        instructionLabel: "strictly one = per line, ending with n = ...",
+        hints: [
+          "Line 1: Set up equation (dn + c = Tₙ)",
+          "Line 2: Isolate the n-term",
+          "Line 3: Final n = ...",
+        ],
+        placeholder: "e.g.\n4n - 1 = 59\n4n = 60\nn = 15",
+      };
+    }
+    return {
+      expectedSteps: steps,
+      mode: "pattern_rule",
+      targetVar: "n",
+      instructionLabel:
+        "Line 1: d = ..., Line 2: c = ..., Line 3: general rule (dn + c)",
+      hints: [
+        "Line 1: d = constant difference",
+        "Line 2: c = T₁ − d",
+        "Line 3: General rule (dn + c)",
+      ],
+      placeholder: "e.g.\nd = 4\nc = -1\n4n - 1",
+    };
+  }
+
+  // Wave 3B: Functions & Relationships inverse-operation steps
+  if (bundle.node_id === "gr9_fnc_001") {
+    const lowPrompt = (bundle.prompt_sa_latex || "").toLowerCase();
+    const lowTask = (bundle.task_id || "").toLowerCase();
+    const isForwardY =
+      lowTask.includes("output") ||
+      lowTask.includes("forward") ||
+      (/\bfind (?:the )?(?:output|\$?y\$?)\b/.test(lowPrompt) &&
+        !/\binput\b|\bfind \$?x\$?/.test(lowPrompt));
+    const steps = bundle.expected_arity || 3;
+    if (isForwardY) {
+      return {
+        expectedSteps: steps,
+        mode: "inverse_ops",
+        targetVar: "y",
+        instructionLabel: "strictly one = per line, ending with y = ...",
+        hints: [
+          "Line 1: Substitute the input value",
+          "Line 2: Simplify multiplication / brackets",
+          "Line 3: Final y = ...",
+        ],
+        placeholder: "e.g.\ny = 3(4) - 5\ny = 12 - 5\ny = 7",
+      };
+    }
+    return {
+      expectedSteps: steps,
+      mode: "inverse_ops",
+      targetVar: "x",
+      instructionLabel:
+        "strictly one = per line (inverse operations), ending with x = ...",
+      hints: [
+        "Line 1: Set function rule equal to output",
+        "Line 2: Apply inverse operation (+ / −)",
+        "Line 3: Divide / multiply to get x = ...",
+      ],
+      placeholder: "e.g.\n3x - 5 = 16\n3x = 21\nx = 7",
+    };
+  }
+
   switch (bundle.task_id) {
     case "exp_eq_basic_or_linear_exponent":
       if (expectedSteps === 2) {
         return {
           expectedSteps,
+          mode: "equation_x",
+          targetVar: "x",
+          instructionLabel: "strictly one = per line, ending with x = ...",
           hints: [
             "Line 1: Match the bases",
             "Line 2: Equate the exponents (Final x = ...)",
@@ -1244,6 +1500,9 @@ function deriveMultiLineStepGuide(bundle: GeneratedProblemBundle): {
       }
       return {
         expectedSteps,
+        mode: "equation_x",
+        targetVar: "x",
+        instructionLabel: "strictly one = per line, ending with x = ...",
         hints: [
           "Line 1: Match the bases",
           "Line 2: Equate the exponents",
@@ -1255,6 +1514,9 @@ function deriveMultiLineStepGuide(bundle: GeneratedProblemBundle): {
       if (expectedSteps === 2) {
         return {
           expectedSteps,
+          mode: "equation_x",
+          targetVar: "x",
+          instructionLabel: "strictly one = per line, ending with x = ...",
           hints: [
             "Line 1: Match the bases",
             "Line 2: Equate the exponents (Final x = ...)",
@@ -1264,6 +1526,9 @@ function deriveMultiLineStepGuide(bundle: GeneratedProblemBundle): {
       }
       return {
         expectedSteps,
+        mode: "equation_x",
+        targetVar: "x",
+        instructionLabel: "strictly one = per line, ending with x = ...",
         hints: [
           "Line 1: Write denominator as power (1/a^k)",
           "Line 2: Rewrite with negative exponent (a^-k)",
@@ -1275,6 +1540,9 @@ function deriveMultiLineStepGuide(bundle: GeneratedProblemBundle): {
       if (expectedSteps === 3) {
         return {
           expectedSteps,
+          mode: "equation_x",
+          targetVar: "x",
+          instructionLabel: "strictly one = per line, ending with x = ...",
           hints: [
             "Line 1: Divide both sides by the coefficient",
             "Line 2: Match the bases",
@@ -1285,6 +1553,9 @@ function deriveMultiLineStepGuide(bundle: GeneratedProblemBundle): {
       }
       return {
         expectedSteps,
+        mode: "equation_x",
+        targetVar: "x",
+        instructionLabel: "strictly one = per line, ending with x = ...",
         hints: [
           "Line 1: Divide both sides by the coefficient",
           "Line 2: Match the bases",
@@ -1296,6 +1567,9 @@ function deriveMultiLineStepGuide(bundle: GeneratedProblemBundle): {
     case "exp_eq_change_both_bases":
       return {
         expectedSteps,
+        mode: "equation_x",
+        targetVar: "x",
+        instructionLabel: "strictly one = per line, ending with x = ...",
         hints: [
           "Line 1: Rewrite both bases as prime powers",
           "Line 2: Multiply the exponents",
@@ -1308,6 +1582,9 @@ function deriveMultiLineStepGuide(bundle: GeneratedProblemBundle): {
     default:
       return {
         expectedSteps,
+        mode: "equation_x",
+        targetVar: "x",
+        instructionLabel: "strictly one = per line, ending with x = ...",
         hints: [
           `Write ${expectedSteps} steps (one per line)`,
           "One '=' sign per line",
@@ -2161,6 +2438,37 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     useState<PracticeSubmitResponse | null>(null);
   const [networkError, setNetworkError] = useState<string | null>(null);
 
+  const effectiveSeed = seed ?? 1;
+  const exampleContextKey = `${learnerId}__${bundle.node_id}__${bundle.cognitive_level}__${bundle.problem_instance_id ?? ""}__${effectiveSeed}`;
+  const [exampleTabOverride, setExampleTabOverride] = useState<{
+    forKey: string;
+    kp: number;
+  } | null>(null);
+  const activeExampleKp =
+    exampleTabOverride && exampleTabOverride.forKey === exampleContextKey
+      ? exampleTabOverride.kp
+      : bundle.cognitive_level;
+
+  const [fetchedExamples, setFetchedExamples] = useState<
+    Record<string, FetchedExampleTabEntry>
+  >({});
+  const [loadingExampleKey, setLoadingExampleKey] = useState<string | null>(
+    null
+  );
+  const [exampleTabError, setExampleTabError] = useState<string | null>(null);
+  const exampleFetchAbortRef = useRef<AbortController | null>(null);
+  const exampleFetchSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      if (exampleFetchAbortRef.current) {
+        exampleFetchAbortRef.current.abort();
+        exampleFetchAbortRef.current = null;
+      }
+      exampleFetchSeqRef.current += 1;
+    };
+  }, [exampleContextKey]);
+
   const problemStartTimeRef = useRef<number | null>(null);
   const timedProblemKeyRef = useRef<string | null>(null);
   const fadedInputRef = useRef<HTMLInputElement | null>(null);
@@ -2171,7 +2479,17 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const firstMultiPartRef = useRef<HTMLInputElement | null>(null);
   const nextProblemBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  const problemKey = `${bundle.problem_instance_id ?? ""}__${bundle.node_id}__${bundle.cognitive_level}__${bundle.prompt_sa_latex}`;
+  const problemKey = [
+    learnerId,
+    bundle.problem_instance_id ?? "",
+    bundle.node_id,
+    bundle.cognitive_level,
+    effectiveSeed,
+    bundle.prompt_sa_latex,
+    bundle.worked_example?.example_prompt_sa_latex ?? "",
+    bundle.worked_example?.faded_step_prompt_latex ?? "",
+    bundle.worked_example?.faded_step_canonical_answer ?? "",
+  ].join("__");
   const [prevProblemKey, setPrevProblemKey] = useState<string>(problemKey);
   const [prevNodeId, setPrevNodeId] = useState<string>(bundle.node_id);
 
@@ -2191,6 +2509,16 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     const alreadySeenNodeLesson =
       seenLessonNodeKeys.includes(nodeLessonKey) || kpQuestionsCompleted > 0;
 
+    // Always clear faded-step inputs, feedback, and Example tab override on problem/node/KP/seed changes.
+    setExampleTabOverride(null);
+    setLoadingExampleKey(null);
+    setExampleTabError(null);
+    setFadedInput("");
+    setFadedChips([]);
+    setFadedLowerBound("");
+    setFadedUpperBound("");
+    setFadedMultiPartValues([]);
+
     if (withWe && alreadyCompletedThisKp) {
       if (!completedKpKeys.includes(kpKey)) {
         setCompletedKpKeys((prev) => [...prev, kpKey]);
@@ -2199,14 +2527,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       setFadedStatus("CORRECT");
     } else if (withWe) {
       setStage("STAGE_2_FADED_STEP");
-      setFadedInput("");
-      setFadedChips([]);
-      setFadedLowerBound("");
-      setFadedUpperBound("");
-      setFadedMultiPartValues([]);
       setFadedStatus("IDLE");
     } else {
       setStage("STAGE_3_PRACTICE");
+      setFadedStatus("IDLE");
     }
 
     // Show Study Cards / Full Lesson Notes automatically at the start of Stage 1 ONLY.
@@ -2237,10 +2561,126 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     setGodModeNotice(null);
   }
 
+  // Single source of truth for the currently displayed Example tab (1..4).
+  // Active KP ALWAYS reads directly from fresh bundle props; non-active tabs
+  // read from the node+KP+seed-keyed /v1/practice/example cache.
+  const isViewingBundleKp = activeExampleKp === bundle.cognitive_level;
+  const activeExampleCacheKey = `${bundle.node_id}__kp_${activeExampleKp}__seed_${effectiveSeed}`;
+  const fetchedForActiveTab = isViewingBundleKp
+    ? undefined
+    : fetchedExamples[activeExampleCacheKey];
+
+  const activeTabWorkedExample: InteractiveWorkedExample | null =
+    isViewingBundleKp
+      ? bundle.worked_example ?? null
+      : fetchedForActiveTab?.workedExample ?? null;
+  const activeTabTwinExample: InteractiveWorkedExample | null =
+    isViewingBundleKp
+      ? bundle.twin_example ?? null
+      : fetchedForActiveTab?.twinExample ?? null;
+
+  // The exact worked example shown in the left notebook during Stage 2 (I_DO),
+  // and used by the right-hand faded-step prompt, Check Step validator, and Auto-Fill.
+  const activeDisplayedWorkedExample: InteractiveWorkedExample | null =
+    activeTabWorkedExample ?? activeTabTwinExample ?? null;
+
+  const isLoadingActiveExample =
+    !isViewingBundleKp && loadingExampleKey === activeExampleCacheKey;
+  const activeExampleError = !isViewingBundleKp ? exampleTabError : null;
+
+  const cachedExampleKps = useMemo(() => {
+    return [1, 2, 3, 4].filter((k) => {
+      if (k === bundle.cognitive_level) {
+        return Boolean(bundle.worked_example || bundle.twin_example);
+      }
+      const entry =
+        fetchedExamples[`${bundle.node_id}__kp_${k}__seed_${effectiveSeed}`];
+      return Boolean(entry?.workedExample || entry?.twinExample);
+    });
+  }, [
+    bundle.cognitive_level,
+    bundle.node_id,
+    bundle.worked_example,
+    bundle.twin_example,
+    effectiveSeed,
+    fetchedExamples,
+  ]);
+
+  const activeFadedUiInputType: UiInputType = useMemo(() => {
+    const rawType = isViewingBundleKp
+      ? uiInputType
+      : fetchedForActiveTab?.uiInputType
+      ? resolveUiInputType({
+          ...bundle,
+          ui_input_type: fetchedForActiveTab.uiInputType,
+          mc_options: null,
+        })
+      : uiInputType;
+    const canon =
+      activeDisplayedWorkedExample?.faded_step_canonical_answer || "";
+    const exPrompt =
+      activeDisplayedWorkedExample?.example_prompt_sa_latex || "";
+
+    if (
+      rawType === "multi_select_chips" &&
+      !isSetClassificationCanonical(canon)
+    ) {
+      return "math_input";
+    }
+    if (
+      rawType === "two_box_bounds" &&
+      !isTwoBoxBoundsCanonical(canon, exPrompt)
+    ) {
+      return "math_input";
+    }
+    return rawType;
+  }, [
+    isViewingBundleKp,
+    uiInputType,
+    fetchedForActiveTab,
+    bundle,
+    activeDisplayedWorkedExample,
+  ]);
+
+  const activeFadedGradingMode: string | null = useMemo(() => {
+    const rawMode = isViewingBundleKp
+      ? bundle.grading_mode ?? null
+      : fetchedForActiveTab?.gradingMode ?? bundle.grading_mode ?? null;
+    const canon =
+      activeDisplayedWorkedExample?.faded_step_canonical_answer || "";
+    const exPrompt =
+      activeDisplayedWorkedExample?.example_prompt_sa_latex || "";
+
+    if (
+      rawMode?.toLowerCase() === "set_classification" &&
+      !isSetClassificationCanonical(canon)
+    ) {
+      return null;
+    }
+    if (
+      rawMode?.toLowerCase() === "integer_bounds" &&
+      !isTwoBoxBoundsCanonical(canon, exPrompt)
+    ) {
+      return null;
+    }
+    return rawMode;
+  }, [
+    isViewingBundleKp,
+    bundle.grading_mode,
+    fetchedForActiveTab,
+    activeDisplayedWorkedExample,
+  ]);
+
   useEffect(() => {
     if (stageMode !== "practice") return;
-    if (stage === "STAGE_2_FADED_STEP" && fadedStatus === "IDLE") {
-      setTimeout(() => {
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    if (
+      stage === "STAGE_2_FADED_STEP" &&
+      fadedStatus === "IDLE" &&
+      !isLoadingActiveExample &&
+      Boolean(activeDisplayedWorkedExample)
+    ) {
+      timerId = setTimeout(() => {
         fadedInputRef.current?.focus();
       }, 60);
     } else if (stage === "STAGE_3_PRACTICE") {
@@ -2248,7 +2688,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         timedProblemKeyRef.current = problemKey;
         problemStartTimeRef.current = Date.now();
       }
-      setTimeout(() => {
+      timerId = setTimeout(() => {
         if (uiInputType === "two_box_bounds") {
           lowerBoundInputRef.current?.focus();
         } else if (uiInputType === "multi_part_inputs") {
@@ -2260,7 +2700,19 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         }
       }, 60);
     }
-  }, [stageMode, stage, fadedStatus, problemKey, uiInputType]);
+    return () => {
+      if (timerId !== null) clearTimeout(timerId);
+    };
+  }, [
+    stageMode,
+    stage,
+    fadedStatus,
+    problemKey,
+    uiInputType,
+    activeExampleKp,
+    isLoadingActiveExample,
+    activeDisplayedWorkedExample,
+  ]);
 
   const insertIntoInput = (
     inputRef: React.RefObject<HTMLInputElement | HTMLTextAreaElement | null>,
@@ -2307,6 +2759,117 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     }, 0);
   };
 
+  const handleSelectExampleTab = async (k: number) => {
+    const isTabChanged = k !== activeExampleKp;
+    setExampleTabOverride(
+      k === bundle.cognitive_level
+        ? null
+        : { forKey: exampleContextKey, kp: k }
+    );
+    setExampleTabError(null);
+
+    if (isTabChanged || !isPracticeStage) {
+      setFadedInput("");
+      setFadedChips([]);
+      setFadedLowerBound("");
+      setFadedUpperBound("");
+      setFadedMultiPartValues([]);
+      if (!isPracticeStage) {
+        setFadedStatus("IDLE");
+      }
+    }
+
+    if (k === bundle.cognitive_level) {
+      if (exampleFetchAbortRef.current) {
+        exampleFetchAbortRef.current.abort();
+        exampleFetchAbortRef.current = null;
+      }
+      exampleFetchSeqRef.current += 1;
+      setLoadingExampleKey(null);
+      return;
+    }
+
+    const tabCacheKey = `${bundle.node_id}__kp_${k}__seed_${effectiveSeed}`;
+    const cached = fetchedExamples[tabCacheKey];
+    if (cached && (cached.workedExample || cached.twinExample)) {
+      if (exampleFetchAbortRef.current) {
+        exampleFetchAbortRef.current.abort();
+        exampleFetchAbortRef.current = null;
+      }
+      exampleFetchSeqRef.current += 1;
+      setLoadingExampleKey(null);
+      return;
+    }
+
+    if (exampleFetchAbortRef.current) {
+      exampleFetchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    exampleFetchAbortRef.current = controller;
+    const seq = ++exampleFetchSeqRef.current;
+
+    setLoadingExampleKey(tabCacheKey);
+    try {
+      const params = new URLSearchParams({
+        node_id: bundle.node_id,
+        cognitive_level: String(k),
+        seed: String(effectiveSeed),
+      });
+      const resolvedApiBase = apiBaseUrl || getApiBaseUrl();
+      const res = await fetch(
+        `${resolvedApiBase}/v1/practice/example?${params.toString()}`,
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+          signal: controller.signal,
+        }
+      );
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data: {
+        topic_title?: string;
+        worked_example?: InteractiveWorkedExample | null;
+        twin_example?: InteractiveWorkedExample | null;
+        lesson_markdown?: string | null;
+        ui_input_type?: UiInputType | string | null;
+        grading_mode?: string | null;
+      } = await res.json();
+
+      if (controller.signal.aborted || seq !== exampleFetchSeqRef.current) {
+        return;
+      }
+
+      setFetchedExamples((prev) => ({
+        ...prev,
+        [tabCacheKey]: {
+          workedExample: data.worked_example ?? null,
+          twinExample: data.twin_example ?? null,
+          topicTitle: data.topic_title ?? null,
+          lessonMarkdown: data.lesson_markdown ?? null,
+          uiInputType: data.ui_input_type ?? null,
+          gradingMode: data.grading_mode ?? null,
+        },
+      }));
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        seq !== exampleFetchSeqRef.current ||
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        return;
+      }
+      setExampleTabError("Could not load that stage's example.");
+    } finally {
+      if (exampleFetchAbortRef.current === controller) {
+        exampleFetchAbortRef.current = null;
+      }
+      setLoadingExampleKey((cur) => (cur === tabCacheKey ? null : cur));
+    }
+  };
+
   const markKpExampleDone = () => {
     setCompletedKpKeys((prev) => (prev.includes(kpKey) ? prev : [...prev, kpKey]));
   };
@@ -2318,23 +2881,29 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   };
 
   const fadedMultiPartCount = useMemo(() => {
-    const ans = bundle.worked_example?.faded_step_canonical_answer || "";
-    if (uiInputType !== "multi_part_inputs" || !ans.includes(";")) return 0;
+    const ans =
+      activeDisplayedWorkedExample?.faded_step_canonical_answer || "";
+    if (activeFadedUiInputType !== "multi_part_inputs" || !ans.includes(";")) {
+      return 0;
+    }
     return ans.split(";").map((s) => s.trim()).filter(Boolean).length;
-  }, [bundle.worked_example, uiInputType]);
+  }, [activeDisplayedWorkedExample, activeFadedUiInputType]);
 
   const getSerializedFadedInput = (): string => {
-    if (uiInputType === "multi_select_chips") {
+    if (activeFadedUiInputType === "multi_select_chips") {
       return NUMBER_SET_CHIPS.map((c) => c.value)
         .filter((v) => fadedChips.includes(v))
         .join("; ");
     }
-    if (uiInputType === "two_box_bounds") {
+    if (activeFadedUiInputType === "two_box_bounds") {
       const lo = fadedLowerBound.trim();
       const hi = fadedUpperBound.trim();
       return lo && hi ? `${lo}; ${hi}` : "";
     }
-    if (uiInputType === "multi_part_inputs" && fadedMultiPartCount > 1) {
+    if (
+      activeFadedUiInputType === "multi_part_inputs" &&
+      fadedMultiPartCount > 1
+    ) {
       const vals = Array.from(
         { length: fadedMultiPartCount },
         (_, i) => (fadedMultiPartValues[i] ?? "").trim()
@@ -2346,23 +2915,36 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
   const handleFadedStepSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!bundle.worked_example || fadedStatus === "CORRECT") {
-      handleProceedToPractice();
+    if (isLoadingActiveExample) return;
+    if (!activeDisplayedWorkedExample) {
+      if (isViewingBundleKp && !bundle.worked_example) {
+        handleProceedToPractice();
+      }
+      return;
+    }
+    if (fadedStatus === "CORRECT") {
+      if (isViewingBundleKp) {
+        handleProceedToPractice();
+      } else {
+        void handleSelectExampleTab(bundle.cognitive_level);
+      }
       return;
     }
 
     const submittedFaded = getSerializedFadedInput();
     const isMatch = isFadedStepAnswerCorrect(
       submittedFaded,
-      bundle.worked_example.faded_step_canonical_answer,
+      activeDisplayedWorkedExample.faded_step_canonical_answer,
       {
-        gradingMode: bundle.grading_mode,
-        uiInputType,
+        gradingMode: activeFadedGradingMode,
+        uiInputType: activeFadedUiInputType,
       }
     );
 
     if (isMatch) {
-      markKpExampleDone();
+      if (isViewingBundleKp) {
+        markKpExampleDone();
+      }
       setFadedStatus("CORRECT");
       setTimeout(() => {
         startPracticeBtnRef.current?.focus();
@@ -2381,19 +2963,27 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       setStageMode("practice");
     }
 
-    // Stage 2 (Faded Step): populate directly from workedExample.faded_step_canonical_answer
-    if (!isPracticeStage && bundle.worked_example && fadedStatus !== "CORRECT") {
+    // Stage 2 (Faded Step): populate directly from the currently displayed worked example's canonical answer
+    if (
+      !isPracticeStage &&
+      !isLoadingActiveExample &&
+      activeDisplayedWorkedExample &&
+      fadedStatus !== "CORRECT"
+    ) {
       const canon = formatSaDecimalInput(
-        bundle.worked_example.faded_step_canonical_answer
+        activeDisplayedWorkedExample.faded_step_canonical_answer
       );
       setFadedInput(canon);
-      if (uiInputType === "multi_select_chips") {
+      if (activeFadedUiInputType === "multi_select_chips") {
         setFadedChips(Array.from(normalizeSetTokens(canon)));
-      } else if (uiInputType === "two_box_bounds") {
+      } else if (activeFadedUiInputType === "two_box_bounds") {
         const parts = canon.split(/[;,\s]+/).filter(Boolean);
         setFadedLowerBound(parts[0] ?? "");
         setFadedUpperBound(parts[1] ?? "");
-      } else if (uiInputType === "multi_part_inputs" && fadedMultiPartCount > 1) {
+      } else if (
+        activeFadedUiInputType === "multi_part_inputs" &&
+        fadedMultiPartCount > 1
+      ) {
         const parts = canon.split(";").map((s) => s.trim());
         setFadedMultiPartValues(parts);
       }
@@ -2438,6 +3028,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         setUpperBound(data.canonical_answers[1] ?? "");
       } else if (uiInputType === "single_select_mcq") {
         const opts = bundle.mc_options || [];
+        const candidateLabel = data.correct_option_label || data.raw_input || "";
         const matched =
           opts.find(
             (o) =>
@@ -2447,9 +3038,12 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           opts.find(
             (o) =>
               normalizeChoiceLabel(o.label_sa_latex) ===
-              normalizeChoiceLabel(
-                data.correct_option_label || data.raw_input || ""
-              )
+              normalizeChoiceLabel(candidateLabel)
+          ) ||
+          opts.find(
+            (o) =>
+              normalizeMathExpression(o.label_sa_latex) ===
+              normalizeMathExpression(candidateLabel)
           );
         if (matched) {
           setSelectedMcqOptionId(matched.option_id);
@@ -2475,20 +3069,37 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           multiLineGuide?.expectedSteps ||
           bundle.expected_arity ||
           data.canonical_answers.length;
-        const lines = data.canonical_answers
-          .map((s) => formatSaDecimalInput(s.trim()))
+        let rawSourceLines =
+          data.canonical_answers && data.canonical_answers.length > 1
+            ? data.canonical_answers
+            : (data.raw_input || data.canonical_answers?.[0] || "")
+                .replace(/\r\n/g, "\n")
+                .split("\n");
+        if (
+          rawSourceLines.length <= 1 &&
+          (rawSourceLines[0] || "").includes(";")
+        ) {
+          rawSourceLines = rawSourceLines[0].split(";");
+        }
+        const lines = rawSourceLines
+          .map((s) => formatSaDecimalInput(s))
           .filter(Boolean)
           .slice(0, expectedCount);
-        if (lines.length > 0) {
+        if (lines.length > 0 && multiLineGuide?.mode !== "pattern_rule") {
           const last = lines[lines.length - 1];
-          if (!last.includes("=")) {
-            lines[lines.length - 1] = `x = ${last}`;
+          const isBareConstant = /^-?\d+(?:,\d+)?(?:\/-?\d+)?$/.test(last);
+          if (!last.includes("=") && isBareConstant) {
+            const targetVar = multiLineGuide?.targetVar || "x";
+            lines[lines.length - 1] = `${targetVar} = ${last}`;
           }
         }
         filledDisplay = lines.join("; ");
         setPracticeInput(lines.join("\n"));
       } else {
-        const formatted = formatSaDecimalInput(data.raw_input || "");
+        const rawSource =
+          data.raw_input ||
+          (data.canonical_answers ? data.canonical_answers.join("; ") : "");
+        const formatted = formatSaDecimalInput(rawSource);
         filledDisplay = formatted;
         setPracticeInput(formatted);
       }
@@ -2510,8 +3121,12 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     try {
       await onInstantMasterNode();
       setGodModeNotice(`Mastered ${bundle.node_id} & unlocked successors.`);
-    } catch {
-      setGodModeNotice("Could not master node.");
+    } catch (err) {
+      setGodModeNotice(
+        err instanceof Error && err.message
+          ? `Could not master node (${err.message}).`
+          : "Could not master node."
+      );
     } finally {
       setIsMasteringNode(false);
     }
@@ -2661,14 +3276,15 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const isPracticeInputDisabled =
     isSubmitting || submitResult?.evaluation_status === "CORRECT";
 
-  const fadedEquationLatex = workedExample
-    ? buildDynamicFadedPromptLatex(
-        workedExample.faded_step_prompt_latex,
-        fadedInput,
-        fadedStatus,
-        workedExample.faded_step_canonical_answer
-      )
-    : "";
+  const fadedEquationLatex =
+    !isLoadingActiveExample && activeDisplayedWorkedExample
+      ? buildDynamicFadedPromptLatex(
+          activeDisplayedWorkedExample.faded_step_prompt_latex,
+          fadedInput,
+          fadedStatus,
+          activeDisplayedWorkedExample.faded_step_canonical_answer
+        )
+      : "";
 
   const handleFadedToolbarInsert = (snippet: string, offset?: number) => {
     insertIntoInput(
@@ -2700,6 +3316,12 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       submitResult?.counted_for_mastery
   );
 
+  const progressFadedStatus: "IDLE" | "CORRECT" | "INCORRECT" =
+    isViewingBundleKp
+      ? fadedStatus
+      : completedKpKeys.includes(kpKey)
+      ? "CORRECT"
+      : "IDLE";
 
   const isTransferProblem = bundle.fsm_state === "S3_TRANSFER_PROBLEM";
   const activeQNum = Math.min(effectiveKpTarget, kpQuestionsCompleted + 1);
@@ -2711,7 +3333,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     kpQuestionsCompleted,
     kpQuestionsTarget: effectiveKpTarget,
     stage,
-    fadedStatus,
+    fadedStatus: progressFadedStatus,
     currentRoundCorrect,
     inspector,
   });
@@ -2725,11 +3347,14 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
   // --- Teacher's Notebook wiring -------------------------------------------
   const twinExample = bundle.twin_example ?? null;
+  const effectiveLessonMarkdown =
+    bundle.lesson_markdown ?? fetchedForActiveTab?.lessonMarkdown ?? null;
   const hasNotebook = Boolean(
     workedExample ||
       twinExample ||
+      activeDisplayedWorkedExample ||
       bundle.visual_payload ||
-      bundle.lesson_markdown ||
+      effectiveLessonMarkdown ||
       hasBlueprintLesson
   );
   const phase: NotebookPhase = !isPracticeStage
@@ -2738,9 +3363,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     ? "WE_DO"
     : "YOU_DO";
   const topicTitle =
+    activeTabWorkedExample?.notebook_title ||
+    fetchedForActiveTab?.topicTitle ||
     workedExample?.notebook_title ||
     topicTitleProp ||
-    (workedExample ? "Worked Examples" : "Diagram");
+    (workedExample || activeDisplayedWorkedExample ? "Worked Examples" : "Diagram");
   const isLessonMode = stageMode === "lesson" && hasNotebook;
   const notebookCols = "42fr 58fr";
 
@@ -2799,15 +3426,23 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         nodeId={bundle.node_id}
         activeKp={bundle.cognitive_level}
         highestUnlockedKp={highestUnlockedKp}
+        selectedKp={activeExampleKp}
+        onSelectKp={(k) => {
+          void handleSelectExampleTab(k);
+        }}
+        isLoadingExample={isLoadingActiveExample}
+        exampleError={activeExampleError}
+        hideFinalAnswer={phase === "I_DO" && fadedStatus !== "CORRECT"}
+        cachedKps={cachedExampleKps}
         phase={phase}
         topicTitle={topicTitle}
         apiBaseUrl={apiBaseUrl}
-        seed={seed}
+        seed={effectiveSeed}
         theme={theme}
-        workedExample={workedExample}
-        twinExample={twinExample}
-        lessonMarkdown={bundle.lesson_markdown}
-        hasBlueprintLesson={hasBlueprintLesson || Boolean(bundle.lesson_markdown)}
+        workedExample={activeTabWorkedExample}
+        twinExample={activeTabTwinExample}
+        lessonMarkdown={effectiveLessonMarkdown}
+        hasBlueprintLesson={hasBlueprintLesson || Boolean(effectiveLessonMarkdown)}
         visualPayload={bundle.visual_payload}
         glossaryToken={glossaryToken}
         onCloseGlossary={() => setGlossaryToken(null)}
@@ -2882,7 +3517,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           reviewReturnKp={reviewReturnKp}
           onSelectKpForReview={onSelectKpForReview}
           stage={stage}
-          fadedStatus={fadedStatus}
+          fadedStatus={progressFadedStatus}
           kpQuestionsCompleted={kpQuestionsCompleted}
           kpQuestionsTarget={effectiveKpTarget}
           streakResetPolicy={effectiveStreakResetPolicy}
@@ -2994,7 +3629,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                     isSlate ? "text-emerald-300" : "text-emerald-700"
                   }`}
                 >
-                  {godModeNotice}
+                  <SaLatexMath content={sanitizeLatexForSaMath(godModeNotice)} />
                 </span>
               )}
               {hasNotebook && !isLessonMode && !hideNotebookForMastery && expandBtn}
@@ -3043,7 +3678,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         {/* ===================================================================
             MODE A: SIDE-BY-SIDE CONCEPT & FADED WORKED EXAMPLE STAGE (STAGE 2)
            =================================================================== */}
-        {!isLessonMode && !isPracticeStage && workedExample && (
+        {!isLessonMode &&
+          !isPracticeStage &&
+          (workedExample || activeDisplayedWorkedExample || isLoadingActiveExample) && (
           <section
             aria-label="Concept and Faded Worked Example"
             className={gridClass}
@@ -3079,6 +3716,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   }`}
                 >
                   Your Turn: Complete the Final Step
+                  {!isViewingBundleKp ? ` (Example ${activeExampleKp})` : ""}
                 </span>
                 <div className="flex items-center gap-2">
                   {!inspector && isNotebookCollapsed && hasNotebook && expandBtn}
@@ -3108,6 +3746,36 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                 </div>
               </div>
 
+              {isLoadingActiveExample ? (
+                <div
+                  className={`rounded-xl border px-4 py-6 text-sm italic ${
+                    isSlate
+                      ? "bg-slate-800/60 border-slate-700 text-slate-300"
+                      : "bg-slate-50/80 border-slate-200/70 text-slate-500"
+                  }`}
+                >
+                  Loading Example {activeExampleKp} faded step...
+                </div>
+              ) : !activeDisplayedWorkedExample ? (
+                <div className="space-y-3">
+                  <p className="text-xs font-medium text-rose-500">
+                    {activeExampleError ||
+                      `No worked example step is available for Example ${activeExampleKp}.`}
+                  </p>
+                  {!isViewingBundleKp && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleSelectExampleTab(bundle.cognitive_level);
+                      }}
+                      className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 transition cursor-pointer"
+                    >
+                      Return to Example {bundle.cognitive_level}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <>
               <div
                 className={`rounded-xl border px-4 py-3 text-base sm:text-lg font-medium mb-3 overflow-x-auto max-w-full ${
                   isSlate
@@ -3120,7 +3788,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
               {fadedStatus !== "CORRECT" ? (
                 <form onSubmit={handleFadedStepSubmit} className="space-y-2.5">
-                  {uiInputType === "multi_select_chips" ? (
+                  {activeFadedUiInputType === "multi_select_chips" ? (
                     <div
                       className="space-y-2.5"
                       data-testid="faded-widget-multi-select-chips"
@@ -3188,7 +3856,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         Check Step
                       </button>
                     </div>
-                  ) : uiInputType === "two_box_bounds" ? (
+                  ) : activeFadedUiInputType === "two_box_bounds" ? (
                     <div
                       className="space-y-2.5"
                       data-testid="faded-widget-two-box-bounds"
@@ -3232,7 +3900,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         <div className="mt-4 text-base font-bold">
                           <SaLatexMath
                             content={extractSurdLatexFromPrompt(
-                              workedExample.example_prompt_sa_latex
+                              activeDisplayedWorkedExample.example_prompt_sa_latex
                             )}
                           />
                         </div>
@@ -3280,7 +3948,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         Check Step
                       </button>
                     </div>
-                  ) : uiInputType === "multi_part_inputs" &&
+                  ) : activeFadedUiInputType === "multi_part_inputs" &&
                     fadedMultiPartCount > 1 ? (
                     <div
                       className="space-y-2"
@@ -3405,6 +4073,39 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                     </div>
                   )}
                 </form>
+              ) : !isViewingBundleKp ? (
+                <div className="space-y-2.5 pt-1">
+                  <p
+                    className={`text-xs sm:text-sm font-medium ${
+                      isSlate ? "text-emerald-200" : "text-emerald-900"
+                    }`}
+                  >
+                    Example {activeExampleKp} complete! Continue to Example{" "}
+                    {bundle.cognitive_level} for your active stage, or jump
+                    straight into practice.
+                  </p>
+                  <button
+                    ref={startPracticeBtnRef}
+                    type="button"
+                    onClick={() => {
+                      void handleSelectExampleTab(bundle.cognitive_level);
+                    }}
+                    className="w-full inline-flex items-center justify-center rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-2xs hover:bg-indigo-500 transition cursor-pointer"
+                  >
+                    Continue to Example {bundle.cognitive_level} &rarr;
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleProceedToPractice}
+                    className={`w-full inline-flex items-center justify-center rounded-xl border px-4 py-2 text-xs font-semibold transition cursor-pointer ${
+                      isSlate
+                        ? "border-emerald-700 bg-emerald-950/60 text-emerald-200 hover:bg-emerald-900/70"
+                        : "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                    }`}
+                  >
+                    Start Practice ({effectiveKpTarget} Questions) &rarr;
+                  </button>
+                </div>
               ) : (
                 <div className="space-y-3 pt-1">
                   <p
@@ -3429,6 +4130,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                     Start Practice ({effectiveKpTarget} Questions) &rarr;
                   </button>
                 </div>
+              )}
+                </>
               )}
             </div>
           </section>
@@ -4251,7 +4954,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         )}
 
                         {/* =======================================================
-                            WIDGET 5: multi_line_steps (gr9_exp_004)
+                            WIDGET 5: multi_line_steps (gr9_exp_004, gr9_pat_002, gr9_fnc_001)
                            ======================================================= */}
                         {uiInputType === "multi_line_steps" && multiLineGuide && (
                           <div
@@ -4273,10 +4976,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                 >
                                   {multiLineGuide.expectedSteps} lines
                                 </strong>
-                                , strictly one{" "}
-                                <code className="font-mono">=</code> per line,
-                                ending with{" "}
-                                <code className="font-mono">x = ...</code>):
+                                , {multiLineGuide.instructionLabel}):
                               </label>
                               <div className="flex flex-wrap gap-1.5">
                                 {multiLineGuide.hints.map((hint, idx) => (
@@ -4298,6 +4998,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               disabled={isPracticeInputDisabled}
                               dark={isSlate}
                               showEquationTools
+                              equationMode={multiLineGuide.mode}
+                              targetVar={multiLineGuide.targetVar}
                               onInsertSnippet={handlePracticeToolbarInsert}
                             />
 
@@ -4336,6 +5038,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                             <LiveMultiLineMathPreview
                               rawInput={practiceInput}
                               expectedSteps={multiLineGuide.expectedSteps}
+                              mode={multiLineGuide.mode}
+                              targetVar={multiLineGuide.targetVar}
                               dark={isSlate}
                             />
 
@@ -4592,10 +5296,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                           trapTriggered ? "text-sm sm:text-base font-medium" : "text-sm"
                         }`}
                       >
-                        <SaLatexMath
-                          content={sanitizeLatexForSaMath(
-                            submitResult.feedback_sa_latex
-                          )}
+                        <RichMarkdownPrompt
+                          content={submitResult.feedback_sa_latex}
+                          dark={isSlate}
                         />
                       </div>
 
@@ -4621,10 +5324,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                           >
                             Guided Step-by-Step Hint
                           </span>
-                          <SaLatexMath
-                            content={sanitizeLatexForSaMath(
-                              submitResult.socratic_prompt
-                            )}
+                          <RichMarkdownPrompt
+                            content={submitResult.socratic_prompt}
+                            dark={isSlate}
                           />
                         </div>
                       )}

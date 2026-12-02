@@ -68,8 +68,13 @@ function findClosingDelimiter(
   return -1;
 }
 
-function tokenizeInline(input: string): InlineToken[] {
-  const src = sanitizeLatexForSaMath(input);
+const MAX_INLINE_DEPTH = 8;
+
+function tokenizeInlineClean(src: string, depth: number): InlineToken[] {
+  if (!src) return [];
+  if (depth >= MAX_INLINE_DEPTH) {
+    return [{ kind: "text", text: src }];
+  }
   const tokens: InlineToken[] = [];
   let buf = "";
 
@@ -111,7 +116,7 @@ function tokenizeInline(input: string): InlineToken[] {
         flushText();
         tokens.push({
           kind: "bold",
-          children: tokenizeInline(src.slice(i + 2, end)),
+          children: tokenizeInlineClean(src.slice(i + 2, end), depth + 1),
         });
         i = end + 2;
         continue;
@@ -125,7 +130,7 @@ function tokenizeInline(input: string): InlineToken[] {
         flushText();
         tokens.push({
           kind: "italic",
-          children: tokenizeInline(src.slice(i + 1, end)),
+          children: tokenizeInlineClean(src.slice(i + 1, end), depth + 1),
         });
         i = end + 1;
         continue;
@@ -149,6 +154,10 @@ function tokenizeInline(input: string): InlineToken[] {
 
   flushText();
   return tokens;
+}
+
+function tokenizeInline(input: string): InlineToken[] {
+  return tokenizeInlineClean(sanitizeLatexForSaMath(input), 0);
 }
 
 function renderInlineTokens(
@@ -203,20 +212,49 @@ export const RichInline: React.FC<{ text: string; dark?: boolean }> = ({
   return <>{renderInlineTokens(tokens, dark, "in")}</>;
 };
 
-function splitTableRowCells(line: string): string[] {
+export type TableAlign = "left" | "center" | "right" | "auto";
+
+export interface ParsedMarkdownTable {
+  headers: string[];
+  alignments: TableAlign[];
+  rows: string[][];
+}
+
+export type PromptContentBlock =
+  | { kind: "text"; text: string }
+  | ({ kind: "table" } & ParsedMarkdownTable);
+
+export function splitTableRowCells(line: string): string[] {
   const trimmed = line.trim();
-  const stripped = trimmed.replace(/^\|/, "").replace(/\|$/, "");
+  const stripped = trimmed.replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
   const cells: string[] = [];
   let cur = "";
   let inMath = false;
+  let mathDouble = false;
   for (let i = 0; i < stripped.length; i++) {
     const ch = stripped[i];
     if (ch === "$" && stripped[i - 1] !== "\\") {
-      inMath = !inMath;
+      if (!inMath) {
+        inMath = true;
+        mathDouble = stripped[i + 1] === "$";
+        if (mathDouble) {
+          cur += "$$";
+          i++;
+          continue;
+        }
+      } else if (mathDouble && stripped[i + 1] === "$") {
+        inMath = false;
+        mathDouble = false;
+        cur += "$$";
+        i++;
+        continue;
+      } else if (!mathDouble) {
+        inMath = false;
+      }
       cur += ch;
       continue;
     }
-    if (ch === "|" && !inMath) {
+    if (ch === "|" && !inMath && stripped[i - 1] !== "\\") {
       cells.push(cur.trim());
       cur = "";
       continue;
@@ -227,13 +265,297 @@ function splitTableRowCells(line: string): string[] {
   return cells;
 }
 
-function isTableSeparatorRow(line: string): boolean {
-  const cells = splitTableRowCells(line);
+function hasUnescapedOuterPipe(line: string): boolean {
+  let inMath = false;
+  let mathDouble = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "$" && line[i - 1] !== "\\") {
+      if (!inMath) {
+        inMath = true;
+        mathDouble = line[i + 1] === "$";
+        if (mathDouble) i++;
+      } else if (mathDouble && line[i + 1] === "$") {
+        inMath = false;
+        mathDouble = false;
+        i++;
+      } else if (!mathDouble) {
+        inMath = false;
+      }
+      continue;
+    }
+    if (ch === "|" && !inMath && line[i - 1] !== "\\") {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isTableHeaderCandidate(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || !hasUnescapedOuterPipe(trimmed)) return false;
+  const cells = splitTableRowCells(trimmed);
+  return cells.length >= 2 || (trimmed.startsWith("|") && trimmed.endsWith("|") && cells.length >= 1);
+}
+
+export function isTableSeparatorRow(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || !hasUnescapedOuterPipe(trimmed)) return false;
+  const cells = splitTableRowCells(trimmed);
   return (
     cells.length > 0 &&
-    cells.every((c) => /^:?-{3,}:?$/.test(c.replace(/\s+/g, "")))
+    cells.every((c) => /^:?-{1,}:?$/.test(c.replace(/\s+/g, "")))
   );
 }
+
+export function parseTableAlignments(separatorLine: string): TableAlign[] {
+  return splitTableRowCells(separatorLine).map((cell) => {
+    const c = cell.replace(/\s+/g, "");
+    const left = c.startsWith(":");
+    const right = c.endsWith(":");
+    if (left && right) return "center";
+    if (right) return "right";
+    if (left) return "left";
+    return "auto";
+  });
+}
+
+export function splitContentWithMarkdownTables(raw: string): PromptContentBlock[] {
+  if (!raw) return [];
+  const normalized = raw.replace(/\r\n/g, "\n");
+  if (!normalized.includes("|")) {
+    return [{ kind: "text", text: normalized }];
+  }
+
+  const lines = normalized.split("\n");
+  const blocks: PromptContentBlock[] = [];
+  let textLines: string[] = [];
+  let foundTable = false;
+
+  const flushText = () => {
+    const joined = textLines.join("\n").trim();
+    if (joined) {
+      for (const para of joined.split(/\n[ \t]*\n+/)) {
+        const clean = para.trim();
+        if (clean) {
+          blocks.push({ kind: "text", text: clean });
+        }
+      }
+    }
+    textLines = [];
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    if (
+      i + 1 < lines.length &&
+      isTableHeaderCandidate(lines[i]) &&
+      isTableSeparatorRow(lines[i + 1])
+    ) {
+      flushText();
+      foundTable = true;
+      const headers = splitTableRowCells(lines[i]);
+      const alignments = parseTableAlignments(lines[i + 1]);
+      i += 2;
+      const rows: string[][] = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() !== "" &&
+        isTableHeaderCandidate(lines[i])
+      ) {
+        rows.push(splitTableRowCells(lines[i]));
+        i++;
+      }
+      blocks.push({ kind: "table", headers, alignments, rows });
+      continue;
+    }
+    textLines.push(lines[i]);
+    i++;
+  }
+
+  flushText();
+
+  if (!foundTable) {
+    return [{ kind: "text", text: normalized }];
+  }
+  return blocks;
+}
+
+interface MarkdownTableBlockProps {
+  headers: string[];
+  alignments?: TableAlign[];
+  rows: string[][];
+  dark?: boolean;
+  variant?: "lesson" | "prompt";
+}
+
+export const MarkdownTableBlock: React.FC<MarkdownTableBlockProps> = ({
+  headers,
+  alignments = [],
+  rows,
+  dark = false,
+  variant = "lesson",
+}) => {
+  const colCount = rows.reduce(
+    (maxCols, r) => Math.max(maxCols, r.length),
+    headers.length
+  );
+  const isPrompt = variant === "prompt";
+
+  const alignClass = (ci: number) => {
+    const a = alignments[ci] ?? "auto";
+    if (a === "center") return "text-center";
+    if (a === "right") return "text-right";
+    if (a === "left") return "text-left";
+    return isPrompt && ci > 0 ? "text-center" : "text-left";
+  };
+
+  return (
+    <div
+      data-testid="markdown-table"
+      className={`w-full max-w-full overflow-x-auto rounded-xl border shadow-2xs ${
+        dark
+          ? "border-indigo-700/60 bg-slate-900/90"
+          : "border-indigo-200/90 bg-white"
+      }`}
+    >
+      <table
+        className={`w-full border-collapse tabular-nums ${
+          isPrompt ? "text-sm sm:text-base" : "text-xs sm:text-sm"
+        }`}
+      >
+        <thead>
+          <tr
+            className={
+              dark
+                ? "bg-indigo-950/75 text-indigo-100 border-b border-indigo-700/70"
+                : "bg-indigo-50/90 text-indigo-950 border-b border-indigo-200/90"
+            }
+          >
+            {Array.from({ length: colCount }, (_, hi) => {
+              const header = headers[hi] ?? "";
+              return (
+                <th
+                  key={hi}
+                  className={`px-3 py-2 font-bold ${alignClass(hi)} ${
+                    isPrompt ? "whitespace-nowrap" : ""
+                  } ${
+                    hi > 0
+                      ? dark
+                        ? "border-l border-indigo-800/70"
+                        : "border-l border-indigo-200/80"
+                      : ""
+                  }`}
+                >
+                  {header ? <RichInline text={header} dark={dark} /> : null}
+                </th>
+              );
+            })}
+          </tr>
+        </thead>
+        <tbody
+          className={
+            dark
+              ? "divide-y divide-slate-800 bg-slate-900/70"
+              : "divide-y divide-slate-200/80 bg-white"
+          }
+        >
+          {rows.map((row, ri) => (
+            <tr
+              key={ri}
+              className={
+                dark ? "even:bg-slate-800/35" : "even:bg-slate-50/60"
+              }
+            >
+              {Array.from({ length: colCount }, (_, ci) => {
+                const cell = row[ci] ?? "";
+                const isShortCell = cell.length <= 24;
+                return (
+                  <td
+                    key={ci}
+                    className={`px-3 py-2 leading-relaxed ${alignClass(ci)} ${
+                      isPrompt ? "align-middle" : "align-top"
+                    } ${
+                      isPrompt && (ci === 0 || isShortCell)
+                        ? "whitespace-nowrap"
+                        : ""
+                    } ${
+                      ci > 0
+                        ? dark
+                          ? "border-l border-slate-700/80 text-indigo-200"
+                          : "border-l border-slate-200/90 text-indigo-950"
+                        : isPrompt
+                        ? dark
+                          ? "bg-slate-800/55 font-semibold text-slate-100"
+                          : "bg-slate-50/85 font-semibold text-slate-900"
+                        : dark
+                        ? "text-slate-100"
+                        : "text-slate-900"
+                    }`}
+                  >
+                    {cell ? <RichInline text={cell} dark={dark} /> : null}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+};
+
+export const RichMarkdownPrompt: React.FC<{
+  content: string;
+  dark?: boolean;
+  className?: string;
+}> = ({ content, dark = false, className = "" }) => {
+  const blocks = useMemo(
+    () => splitContentWithMarkdownTables(sanitizeLatexForSaMath(content)),
+    [content]
+  );
+
+  if (blocks.length === 0) return null;
+  if (blocks.length === 1 && blocks[0].kind === "text") {
+    const lines = blocks[0].text.split("\n");
+    return (
+      <span className={`leading-relaxed ${className}`}>
+        {lines.map((line, idx) => (
+          <React.Fragment key={idx}>
+            {idx > 0 && <br />}
+            <RichInline text={line} dark={dark} />
+          </React.Fragment>
+        ))}
+      </span>
+    );
+  }
+
+  return (
+    <div className={`space-y-3 ${className}`}>
+      {blocks.map((block, idx) =>
+        block.kind === "table" ? (
+          <MarkdownTableBlock
+            key={idx}
+            headers={block.headers}
+            alignments={block.alignments}
+            rows={block.rows}
+            dark={dark}
+            variant="prompt"
+          />
+        ) : (
+          <p key={idx} className="leading-relaxed">
+            {block.text.split("\n").map((line, li) => (
+              <React.Fragment key={li}>
+                {li > 0 && <br />}
+                <RichInline text={line} dark={dark} />
+              </React.Fragment>
+            ))}
+          </p>
+        )
+      )}
+    </div>
+  );
+};
 
 interface ListItemBlock {
   text: string;
@@ -244,7 +566,12 @@ interface ListItemBlock {
 type MdBlock =
   | { kind: "h3"; text: string }
   | { kind: "math"; tex: string }
-  | { kind: "table"; headers: string[]; rows: string[][] }
+  | {
+      kind: "table";
+      headers: string[];
+      alignments: TableAlign[];
+      rows: string[][];
+    }
   | { kind: "ul"; items: ListItemBlock[] }
   | { kind: "ol"; items: ListItemBlock[] }
   | { kind: "hr" }
@@ -285,6 +612,7 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
 
   let i = 0;
   while (i < lines.length) {
+    const prevI = i;
     const rawLine = lines[i];
     const trimmed = rawLine.trim();
 
@@ -318,11 +646,11 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
       continue;
     }
 
-    // H3
-    if (trimmed.startsWith("### ")) {
+    // H3–H6 subheadings
+    if (/^#{3,6}\s+/.test(trimmed)) {
       currentSection().blocks.push({
         kind: "h3",
-        text: trimmed.slice(4).trim(),
+        text: trimmed.replace(/^#{3,6}\s+/, "").trim(),
       });
       i++;
       continue;
@@ -352,32 +680,52 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
       continue;
     }
 
-    // Markdown table
+    // Markdown table (supports leading/trailing pipes or pipe-less GFM tables)
     if (
-      trimmed.startsWith("|") &&
       i + 1 < lines.length &&
-      lines[i + 1].trim().startsWith("|") &&
+      isTableHeaderCandidate(rawLine) &&
       isTableSeparatorRow(lines[i + 1])
     ) {
       const headers = splitTableRowCells(rawLine);
+      const alignments = parseTableAlignments(lines[i + 1]);
       i += 2; // skip header + separator
       const rows: string[][] = [];
-      while (i < lines.length && lines[i].trim().startsWith("|")) {
+      while (
+        i < lines.length &&
+        lines[i].trim() !== "" &&
+        isTableHeaderCandidate(lines[i])
+      ) {
         rows.push(splitTableRowCells(lines[i]));
         i++;
       }
-      currentSection().blocks.push({ kind: "table", headers, rows });
+      currentSection().blocks.push({ kind: "table", headers, alignments, rows });
       continue;
     }
 
     // Unordered list (- or *)
-    if (/^[-*]\s+/.test(trimmed)) {
+    if (/^[-*]\s+\S/.test(trimmed)) {
+      const baseIndent = rawLine.length - rawLine.trimStart().length;
       const items: ListItemBlock[] = [];
       while (i < lines.length) {
         const l = lines[i];
         const lt = l.trim();
         if (!lt) break;
-        const topMatch = l.match(/^[-*]\s+(.+)$/);
+        const lIndent = l.length - l.trimStart().length;
+        if (lIndent > baseIndent && items.length > 0) {
+          const subMatch = lt.match(/^[-*]\s+(.+)$/);
+          if (subMatch) {
+            items[items.length - 1].subBullets.push(subMatch[1].trim());
+            i++;
+            continue;
+          }
+          if (lt.startsWith("$$")) {
+            items[items.length - 1].mathBlocks.push(lt);
+            i++;
+            continue;
+          }
+          break;
+        }
+        const topMatch = lt.match(/^[-*]\s+(.+)$/);
         if (topMatch) {
           items.push({
             text: topMatch[1].trim(),
@@ -387,31 +735,38 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
           i++;
           continue;
         }
-        const subMatch = l.match(/^\s{2,}[-*]\s+(.+)$/);
-        if (subMatch && items.length > 0) {
-          items[items.length - 1].subBullets.push(subMatch[1].trim());
-          i++;
-          continue;
-        }
-        if (/^\s{2,}\$\$/.test(l) && items.length > 0) {
-          items[items.length - 1].mathBlocks.push(lt);
-          i++;
-          continue;
-        }
         break;
       }
-      currentSection().blocks.push({ kind: "ul", items });
-      continue;
+      if (items.length > 0) {
+        currentSection().blocks.push({ kind: "ul", items });
+        continue;
+      }
     }
 
     // Ordered list (1. 2. ...)
-    if (/^\d+\.\s+/.test(trimmed)) {
+    if (/^\d+\.\s+\S/.test(trimmed)) {
+      const baseIndent = rawLine.length - rawLine.trimStart().length;
       const items: ListItemBlock[] = [];
       while (i < lines.length) {
         const l = lines[i];
         const lt = l.trim();
         if (!lt) break;
-        const topMatch = l.match(/^\d+\.\s+(.+)$/);
+        const lIndent = l.length - l.trimStart().length;
+        if (lIndent > baseIndent && items.length > 0) {
+          const subMatch = lt.match(/^[-*]\s+(.+)$/);
+          if (subMatch) {
+            items[items.length - 1].subBullets.push(subMatch[1].trim());
+            i++;
+            continue;
+          }
+          if (lt.startsWith("$$")) {
+            items[items.length - 1].mathBlocks.push(lt);
+            i++;
+            continue;
+          }
+          break;
+        }
+        const topMatch = lt.match(/^\d+\.\s+(.+)$/);
         if (topMatch) {
           items.push({
             text: topMatch[1].trim(),
@@ -421,21 +776,12 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
           i++;
           continue;
         }
-        const subMatch = l.match(/^\s{2,}[-*]\s+(.+)$/);
-        if (subMatch && items.length > 0) {
-          items[items.length - 1].subBullets.push(subMatch[1].trim());
-          i++;
-          continue;
-        }
-        if (/^\s{2,}\$\$/.test(l) && items.length > 0) {
-          items[items.length - 1].mathBlocks.push(lt);
-          i++;
-          continue;
-        }
         break;
       }
-      currentSection().blocks.push({ kind: "ol", items });
-      continue;
+      if (items.length > 0) {
+        currentSection().blocks.push({ kind: "ol", items });
+        continue;
+      }
     }
 
     // Paragraph (collect consecutive plain lines)
@@ -445,11 +791,13 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
       const lt = l.trim();
       if (
         !lt ||
-        lt.startsWith("#") ||
+        /^#{1,6}\s+/.test(lt) ||
         lt.startsWith("$$") ||
-        lt.startsWith("|") ||
-        /^[-*]\s+/.test(lt) ||
-        /^\d+\.\s+/.test(lt) ||
+        (i + 1 < lines.length &&
+          isTableHeaderCandidate(l) &&
+          isTableSeparatorRow(lines[i + 1])) ||
+        /^[-*]\s+\S/.test(lt) ||
+        /^\d+\.\s+\S/.test(lt) ||
         /^(-{3,}|\*{3,}|_{3,})$/.test(lt)
       ) {
         break;
@@ -459,6 +807,10 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
     }
     if (paraLines.length > 0) {
       currentSection().blocks.push({ kind: "paragraph", lines: paraLines });
+    } else if (i <= prevI) {
+      // Safety progress guard: never hang on an unrecognized line shape
+      currentSection().blocks.push({ kind: "paragraph", lines: [trimmed] });
+      i = prevI + 1;
     }
   }
 
@@ -663,70 +1015,14 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
 
       case "table":
         return (
-          <div
+          <MarkdownTableBlock
             key={idx}
-            className={`overflow-x-auto rounded-lg border ${
-              dark ? "border-slate-700" : "border-slate-300/80"
-            }`}
-          >
-            <table className="w-full border-collapse text-left text-xs sm:text-sm">
-              <thead>
-                <tr
-                  className={
-                    dark
-                      ? "bg-slate-800/90 text-slate-200 border-b border-slate-700"
-                      : "bg-slate-100/90 text-slate-800 border-b border-slate-300/80"
-                  }
-                >
-                  {block.headers.map((header, hi) => (
-                    <th
-                      key={hi}
-                      className={`px-3 py-2 font-bold ${
-                        hi > 0
-                          ? dark
-                            ? "border-l border-slate-700"
-                            : "border-l border-slate-200"
-                          : ""
-                      }`}
-                    >
-                      <RichInline text={header} dark={dark} />
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody
-                className={
-                  dark
-                    ? "divide-y divide-slate-800 bg-slate-900/60"
-                    : "divide-y divide-slate-200/80 bg-white/95"
-                }
-              >
-                {block.rows.map((row, ri) => (
-                  <tr key={ri}>
-                    {block.headers.map((_, ci) => {
-                      const cell = row[ci] ?? "";
-                      return (
-                        <td
-                          key={ci}
-                          className={`px-3 py-1.5 align-top leading-relaxed ${
-                            ci > 0
-                              ? dark
-                                ? "border-l border-slate-800 text-indigo-200"
-                                : "border-l border-slate-200/80 text-indigo-950"
-                              : dark
-                              ? "text-slate-100"
-                              : "text-slate-900"
-                          }`}
-                        >
-                          {cell ? <RichInline text={cell} dark={dark} /> : null}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+            headers={block.headers}
+            alignments={block.alignments}
+            rows={block.rows}
+            dark={dark}
+            variant="lesson"
+          />
         );
 
       case "ul":
