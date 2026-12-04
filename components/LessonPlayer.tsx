@@ -304,14 +304,17 @@ function convertExpressionToLatex(seg: string): string {
       s = `\\dfrac{${num}}{${den || "\\square"}}`;
     }
   } else if (slashIdx > 0) {
-    // Inline fractions inside multi-term expressions (e.g. x/2 + 3, 1/2x - 4)
+    // Inline fractions inside multi-term expressions (e.g. x/2 + 3, 1/2x - 4,
+    // 4x - 6 - 2/x^2, 4x^3/x^2 - 6x^2/x^2 - 2/x^2, 6a^2b/ab + 3ab^2/ab).
     s = s.replace(
-      /\(([^()]+)\)\s*\/\s*(\d+|[a-zA-Z](?:\^\{[^}]+\})?)/g,
-      "\\dfrac{$1}{$2}"
+      /\(([^()]+)\)\s*\/\s*(?:\(([^()]+)\)|(\d+(?:,\d+)?|(?:[a-zA-Z](?:\^\{[^}]+\})?)+))/g,
+      (_m, num: string, parenDen: string | undefined, simpleDen: string | undefined) =>
+        `\\dfrac{${num.trim()}}{${(parenDen ?? simpleDen ?? "").trim()}}`
     );
     s = s.replace(
-      /(?<![a-zA-Z0-9_\\])(\d+|[a-zA-Z](?:\^\{[^}]+\})?)\s*\/\s*(\d+|[a-zA-Z](?:\^\{[^}]+\})?)/g,
-      "\\dfrac{$1}{$2}"
+      /(?<![a-zA-Z0-9_\\{])(\\sqrt(?:\[\d+\])?\{[^}]+\}|\d+(?:,\d+)?(?:[a-zA-Z](?:\^\{[^}]+\})?)*|(?:[a-zA-Z](?:\^\{[^}]+\})?)+)\s*\/\s*(?:\(([^()]+)\)|(\d+(?:,\d+)?|(?:[a-zA-Z](?:\^\{[^}]+\})?)+))/g,
+      (_m, num: string, parenDen: string | undefined, simpleDen: string | undefined) =>
+        `\\dfrac{${num.trim()}}{${(parenDen ?? simpleDen ?? "").trim()}}`
     );
   }
 
@@ -322,16 +325,47 @@ function convertExpressionToLatex(seg: string): string {
   return s;
 }
 
+const RELATION_OPERATOR_SPLIT_RE =
+  /(<=|>=|≤|≥|\\leq|\\geq|\\le(?![a-zA-Z])|\\ge(?![a-zA-Z])|[=<>])/;
+
+function formatRelationOperatorLatex(op: string): string {
+  switch (op) {
+    case "<=":
+    case "≤":
+    case "\\le":
+    case "\\leq":
+      return "\\le";
+    case ">=":
+    case "≥":
+    case "\\ge":
+    case "\\geq":
+      return "\\ge";
+    case "<":
+      return "<";
+    case ">":
+      return ">";
+    case "=":
+    default:
+      return "=";
+  }
+}
+
 function convertSingleSegmentToLatex(seg: string): string {
   const s = seg.trim();
   if (!s) return "";
-  // Split equations on '=' so fractions on either side (e.g. 3^x = 1/3^2 or x = 3/2)
-  // render cleanly as separate sides rather than wrapping '=' inside a fraction.
-  if (s.includes("=")) {
-    return s
-      .split("=")
-      .map((side) => convertExpressionToLatex(side))
-      .join(" = ");
+  // Split equations and inequalities on relation operators (=, <=, >=, ≤, ≥, <, >)
+  // so each operand converts cleanly (e.g. 3^x = 1/3^2, 9<sqrt(98)<10, x<=5, x>=3/2)
+  // without swallowing relation symbols into fractions.
+  const parts = s.split(RELATION_OPERATOR_SPLIT_RE);
+  if (parts.length > 1) {
+    return parts
+      .map((part, idx) =>
+        idx % 2 === 1
+          ? formatRelationOperatorLatex(part)
+          : convertExpressionToLatex(part)
+      )
+      .filter((piece) => piece.length > 0)
+      .join(" ");
   }
   return convertExpressionToLatex(s);
 }
@@ -498,7 +532,8 @@ type MultiLineStepMode =
   | "equation_x"
   | "equation_n"
   | "pattern_rule"
-  | "inverse_ops";
+  | "inverse_ops"
+  | "algebraic_steps";
 
 interface MathToolbarProps {
   disabled?: boolean;
@@ -519,6 +554,7 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
 }) => {
   const equationButtons: {
     labelLatex: string;
+    ariaLabel: string;
     title: string;
     snippet: string;
     offset?: number;
@@ -527,38 +563,54 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
       ? [
           {
             labelLatex: "$=$",
+            ariaLabel: "Insert Equals Sign",
             title: "Insert Equals Sign (=)",
             snippet: " = ",
             offset: 3,
           },
           {
             labelLatex: "$d =$",
+            ariaLabel: "Insert Constant Difference",
             title: "Insert Constant Difference (d = )",
             snippet: "d = ",
             offset: 4,
           },
           {
             labelLatex: "$c =$",
+            ariaLabel: "Insert Constant Term",
             title: "Insert Constant Term (c = )",
             snippet: "c = ",
             offset: 4,
           },
           {
             labelLatex: "$T_n =$",
+            ariaLabel: "Insert General Term Prefix",
             title: "Insert General Term Prefix (T_n = )",
             snippet: "T_n = ",
             offset: 6,
           },
         ]
+      : equationMode === "algebraic_steps"
+      ? [
+          {
+            labelLatex: "$=$",
+            ariaLabel: "Insert Equals Sign",
+            title: "Insert Equals Sign (=)",
+            snippet: "= ",
+            offset: 2,
+          },
+        ]
       : [
           {
             labelLatex: "$=$",
+            ariaLabel: "Insert Equals Sign",
             title: "Insert Equals Sign (=)",
             snippet: " = ",
             offset: 3,
           },
           {
             labelLatex: `$${targetVar} =$`,
+            ariaLabel: `Insert Final Line Prefix ${targetVar} equals`,
             title: `Insert Final Line Prefix (${targetVar} = )`,
             snippet: `${targetVar} = `,
             offset: targetVar.length + 3,
@@ -567,36 +619,42 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
 
   const buttons: {
     labelLatex: string;
+    ariaLabel: string;
     title: string;
     snippet: string;
     offset?: number;
   }[] = [
     {
       labelLatex: "$x^{\\square}$",
+      ariaLabel: "Insert Exponent",
       title: "Insert Exponent (^)",
       snippet: "^",
       offset: 1,
     },
     {
       labelLatex: "$\\dfrac{a}{b}$",
+      ariaLabel: "Insert Fraction",
       title: "Insert Fraction (/)",
       snippet: "/",
       offset: 1,
     },
     {
       labelLatex: "$(\\ \\ )$",
+      ariaLabel: "Insert Brackets",
       title: "Insert Brackets ( )",
       snippet: "()",
       offset: 1,
     },
     {
       labelLatex: "$\\sqrt{\\square}$",
+      ariaLabel: "Insert Square Root",
       title: "Insert Square Root",
       snippet: "sqrt()",
       offset: 5,
     },
     {
       labelLatex: "$\\times$",
+      ariaLabel: "Insert Multiplication",
       title: "Insert Multiplication (*)",
       snippet: "*",
       offset: 1,
@@ -606,11 +664,40 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
       : [
           {
             labelLatex: "$;$",
+            ariaLabel: "Separate Multiple Values",
             title: "Separate Multiple Values (;)",
             snippet: "; ",
             offset: 2,
           },
         ]),
+    {
+      labelLatex: "$<$",
+      ariaLabel: "Insert Less Than (<)",
+      title: "Insert Less Than (<)",
+      snippet: "<",
+      offset: 1,
+    },
+    {
+      labelLatex: "$>$",
+      ariaLabel: "Insert Greater Than (>)",
+      title: "Insert Greater Than (>)",
+      snippet: ">",
+      offset: 1,
+    },
+    {
+      labelLatex: "$\\le$",
+      ariaLabel: "Insert Less Than or Equal To (<=)",
+      title: "Insert Less Than or Equal To (<=)",
+      snippet: "<=",
+      offset: 2,
+    },
+    {
+      labelLatex: "$\\ge$",
+      ariaLabel: "Insert Greater Than or Equal To (>=)",
+      title: "Insert Greater Than or Equal To (>=)",
+      snippet: ">=",
+      offset: 2,
+    },
   ];
 
   return (
@@ -623,6 +710,7 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
           key={idx}
           type="button"
           disabled={disabled}
+          aria-label={btn.ariaLabel}
           title={btn.title}
           onClick={() => onInsertSnippet(btn.snippet, btn.offset)}
           className={`inline-flex h-7 min-w-[2.1rem] items-center justify-center rounded-lg border px-2 text-xs font-medium shadow-2xs transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
@@ -735,7 +823,7 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
 
     return rawLines.map((line, idx) => {
       const cleaned = line.replace(/^\$+|\$+$/g, "").trim();
-      const eqCount = (cleaned.match(/=/g) || []).length;
+      const eqCount = (cleaned.match(/(?<![<>!=])=(?!=)/g) || []).length;
       const isFinalPosition =
         rawLines.length >= expectedSteps && idx === rawLines.length - 1;
       const hasExplicitVarEq =
@@ -765,6 +853,10 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
       let note: { text: string; tone: "warn" | "ok" } | null = null;
       if (eqCount > 1) {
         note = { text: "Keep strictly one = per line", tone: "warn" };
+      } else if (mode === "algebraic_steps") {
+        if (isFinalPosition) {
+          note = { text: "Final expression", tone: "ok" };
+        }
       } else if (mode === "pattern_rule") {
         if (isFinalPosition) {
           note = { text: "Final rule", tone: "ok" };
@@ -1115,7 +1207,11 @@ export function normalizeMathExpression(raw: string): string {
     .trim()
     .replace(/^\$+|\$+$/g, "")
     .replace(/\*\*/g, "^")
+    .replace(/\^\{([^{}]+)\}/g, "^$1")
     .replace(/\\d?frac\{([^{}]+)\}\{([^{}]+)\}/g, "$1/$2")
+    .replace(/\\leq|≤|\\le(?![a-zA-Z])/g, "<=")
+    .replace(/\\geq|≥|\\ge(?![a-zA-Z])/g, ">=")
+    .replace(/\\sqrt/g, "sqrt")
     .replace(/(\d)\s*[xX×]\s*(?=10\s*\^)/g, "$1")
     .replace(/\\cdot|\\times|×|\*/g, "")
     .replace(/\\,/g, "")
@@ -1210,11 +1306,13 @@ function normalizeChoiceLabel(raw: string): string {
     .trim()
     .replace(/^\$+|\$+$/g, "")
     .replace(/\\dfrac/g, "\\frac")
+    .replace(/\\leq|≤|\\le(?![a-zA-Z])/g, "<=")
+    .replace(/\\geq|≥|\\ge(?![a-zA-Z])/g, ">=")
     .replace(/\{,\}/g, ",")
     .replace(/(\d)\.(\d)/g, "$1,$2")
     .replace(/\s+/g, " ")
     .replace(/-\s+(\d)/g, "-$1")
-    .replace(/\s*([<>])\s*/g, " $1 ")
+    .replace(/\s*(<=|>=|[<>])\s*/g, " $1 ")
     .trim()
     .toLowerCase();
 }
@@ -1274,11 +1372,11 @@ export function isFadedStepAnswerCorrect(
     }
   }
 
-  // Strip optional leading "x = " / "n = " / "T_n = " / "T_5 = " when canonical faded answer is a bare value/expression
+  // Strip optional leading "x = " / "n = " / "T_n = " / "T_5 = " / "= " when canonical faded answer is a bare value/expression
   const effectiveStudent =
     !cTrim.includes("=") &&
-    /^(?:T_\{?[a-zA-Z0-9]+\}?|[a-zA-Z])\s*=\s*(.+)$/i.test(sTrim)
-      ? sTrim.replace(/^(?:T_\{?[a-zA-Z0-9]+\}?|[a-zA-Z])\s*=\s*/i, "").trim()
+    /^(?:T_\{?[a-zA-Z0-9]+\}?|[a-zA-Z])?\s*=\s*(.+)$/i.test(sTrim)
+      ? sTrim.replace(/^(?:T_\{?[a-zA-Z0-9]+\}?|[a-zA-Z])?\s*=\s*/i, "").trim()
       : sTrim;
 
   // 4. Currency / numeric rounded (strips R, spaces, trailing ,00 / .00, accepts , or .)
@@ -1480,6 +1578,93 @@ function deriveMultiLineStepGuide(
         "Line 3: Divide / multiply to get x = ...",
       ],
       placeholder: "e.g.\n3x - 5 = 16\n3x = 21\nx = 7",
+    };
+  }
+
+  // Wave 3C: Algebraic Expressions multi-step expansion, simplification & polynomial division
+  if (bundle.node_id === "gr9_alg_002") {
+    const steps = Math.max(2, bundle.expected_arity || 2);
+    return {
+      expectedSteps: steps,
+      mode: "algebraic_steps",
+      targetVar: "",
+      instructionLabel:
+        "one simplification step per line (at most one = per line)",
+      hints:
+        steps === 2
+          ? [
+              "Line 1: Expand all brackets / products",
+              "Line 2: Collect like terms (final expression)",
+            ]
+          : [
+              "Line 1: Apply distributive law / expand products",
+              "Line 2: Simplify signs and group like terms",
+              "Final line: Simplified algebraic expression",
+            ],
+      placeholder: "e.g.\n2a^2b + 3ab - a^2b + ab\na^2b + 4ab",
+    };
+  }
+
+  if (bundle.node_id === "gr9_alg_003") {
+    const steps = Math.max(2, bundle.expected_arity || 2);
+    return {
+      expectedSteps: steps,
+      mode: "algebraic_steps",
+      targetVar: "",
+      instructionLabel:
+        "one simplification step per line (at most one = per line)",
+      hints:
+        steps === 2
+          ? [
+              "Line 1: Expand each product carefully (watch negative signs)",
+              "Line 2: Collect like terms (final expression)",
+            ]
+          : [
+              "Line 1: Expand each bracket / binomial product",
+              "Line 2: Distribute any negative signs and group like terms",
+              "Final line: Simplified algebraic expression",
+            ],
+      placeholder: "e.g.\nx^2 - 4x + 3x - 12\nx^2 - x - 12",
+    };
+  }
+
+  if (bundle.node_id === "gr9_alg_005") {
+    const steps = Math.max(2, bundle.expected_arity || 2);
+    return {
+      expectedSteps: steps,
+      mode: "algebraic_steps",
+      targetVar: "",
+      instructionLabel:
+        "one simplification step per line (at most one = per line)",
+      hints:
+        steps === 2
+          ? [
+              "Line 1: Split each numerator term over the denominator",
+              "Line 2: Simplify each term (positive exponents)",
+            ]
+          : [
+              "Line 1: Split each numerator term over the denominator",
+              "Line 2: Divide coefficients and subtract exponents",
+              "Final line: Simplified expression (positive exponents)",
+            ],
+      placeholder: "e.g.\n4x^3/x^2 - 6x^2/x^2 - 2/x^2\n4x - 6 - 2/x^2",
+    };
+  }
+
+  if (bundle.node_id.startsWith("gr9_alg_")) {
+    const steps = Math.max(2, bundle.expected_arity || 2);
+    return {
+      expectedSteps: steps,
+      mode: "algebraic_steps",
+      targetVar: "",
+      instructionLabel:
+        "one simplification step per line (at most one = per line)",
+      hints: [
+        `Write ${steps} simplification steps (one per line)`,
+        "At most one '=' sign per line",
+        "End with the simplified expression",
+      ],
+      placeholder: "e.g.\n3a^2b - 2ab + a^2b\n4a^2b - 2ab",
     };
   }
 
@@ -3085,7 +3270,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           .map((s) => formatSaDecimalInput(s))
           .filter(Boolean)
           .slice(0, expectedCount);
-        if (lines.length > 0 && multiLineGuide?.mode !== "pattern_rule") {
+        if (
+          lines.length > 0 &&
+          multiLineGuide?.mode !== "pattern_rule" &&
+          multiLineGuide?.mode !== "algebraic_steps"
+        ) {
           const last = lines[lines.length - 1];
           const isBareConstant = /^-?\d+(?:,\d+)?(?:\/-?\d+)?$/.test(last);
           if (!last.includes("=") && isBareConstant) {
@@ -4954,7 +5143,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         )}
 
                         {/* =======================================================
-                            WIDGET 5: multi_line_steps (gr9_exp_004, gr9_pat_002, gr9_fnc_001)
+                            WIDGET 5: multi_line_steps (gr9_exp_004, gr9_pat_002, gr9_fnc_001, gr9_alg_002/003/005)
                            ======================================================= */}
                         {uiInputType === "multi_line_steps" && multiLineGuide && (
                           <div

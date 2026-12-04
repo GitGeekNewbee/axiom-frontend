@@ -69,6 +69,7 @@ export const BLUEPRINT_TOPIC_ORDER = [
   "gr9_exp_",
   "gr9_pat_",
   "gr9_fnc_",
+  "gr9_alg_",
 ] as const;
 
 const BLUEPRINT_TOPIC_FALLBACKS: Record<string, string> = {
@@ -79,6 +80,7 @@ const BLUEPRINT_TOPIC_FALLBACKS: Record<string, string> = {
   gr9_exp_: "Exponents",
   gr9_pat_: "Numeric and Geometric Patterns",
   gr9_fnc_: "Functions and Relationships",
+  gr9_alg_: "Algebraic Expressions",
 };
 
 const BLUEPRINT_STRAND_FALLBACKS: Record<string, string> = {
@@ -89,6 +91,7 @@ const BLUEPRINT_STRAND_FALLBACKS: Record<string, string> = {
   gr9_exp_: "Numbers, Operations and Relationships",
   gr9_pat_: "Patterns, Functions and Algebra",
   gr9_fnc_: "Patterns, Functions and Algebra",
+  gr9_alg_: "Patterns, Functions and Algebra",
 };
 
 export function resolveBlueprintTopic(bp: CompiledBlueprintSummary): string {
