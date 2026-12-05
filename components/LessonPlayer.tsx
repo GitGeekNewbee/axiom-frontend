@@ -533,7 +533,8 @@ type MultiLineStepMode =
   | "equation_n"
   | "pattern_rule"
   | "inverse_ops"
-  | "algebraic_steps";
+  | "algebraic_steps"
+  | "factorisation_steps";
 
 interface MathToolbarProps {
   disabled?: boolean;
@@ -590,7 +591,8 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
             offset: 6,
           },
         ]
-      : equationMode === "algebraic_steps"
+      : equationMode === "algebraic_steps" ||
+        equationMode === "factorisation_steps"
       ? [
           {
             labelLatex: "$=$",
@@ -853,6 +855,10 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
       let note: { text: string; tone: "warn" | "ok" } | null = null;
       if (eqCount > 1) {
         note = { text: "Keep strictly one = per line", tone: "warn" };
+      } else if (mode === "factorisation_steps") {
+        if (isFinalPosition) {
+          note = { text: "Final factorised product", tone: "ok" };
+        }
       } else if (mode === "algebraic_steps") {
         if (isFinalPosition) {
           note = { text: "Final expression", tone: "ok" };
@@ -1317,6 +1323,192 @@ function normalizeChoiceLabel(raw: string): string {
     .toLowerCase();
 }
 
+function cleanFactorInput(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/\\left|\\right/g, "")
+    .replace(/\[/g, "(")
+    .replace(/\]/g, ")")
+    .replace(/\*\*/g, "^")
+    .replace(/\^\{([^{}]+)\}/g, "^$1")
+    .replace(/\\cdot|\\times|×/g, "*")
+    .replace(/\\,/g, "")
+    .replace(/\{,\}/g, ",")
+    .replace(/\s+/g, "")
+    .toLowerCase();
+}
+
+function canonicalizeMonomialBody(rawBody: string): string {
+  const s = rawBody.replace(/\*/g, "");
+  if (!s) return "";
+  const numMatch = s.match(/^(\d+(?:[.,]\d+)?)/);
+  const coeffRaw = numMatch ? numMatch[1].replace(".", ",") : "";
+  const rest = numMatch ? s.slice(numMatch[0].length) : s;
+  if (!rest) return coeffRaw;
+
+  const varPowers: Record<string, number> = {};
+  let idx = 0;
+  while (idx < rest.length) {
+    const ch = rest[idx];
+    if (ch >= "a" && ch <= "z") {
+      idx++;
+      let exp = 1;
+      if (rest[idx] === "^") {
+        const expMatch = rest.slice(idx + 1).match(/^(\d+)/);
+        if (!expMatch) return s;
+        exp = Number(expMatch[1]);
+        idx += 1 + expMatch[1].length;
+      }
+      varPowers[ch] = (varPowers[ch] || 0) + exp;
+    } else {
+      return s;
+    }
+  }
+
+  const varStr = Object.keys(varPowers)
+    .sort()
+    .map((v) => (varPowers[v] === 1 ? v : `${v}^${varPowers[v]}`))
+    .join("");
+  const effectiveCoeff = coeffRaw === "1" && varStr ? "" : coeffRaw;
+  return `${effectiveCoeff}${varStr}`;
+}
+
+function canonicalizeBracketFactor(
+  inner: string
+): { key: string; flipSign: boolean } | null {
+  if (!inner || inner.includes("(") || inner.includes(")")) return null;
+  const terms: { sign: 1 | -1; body: string }[] = [];
+  let i = 0;
+  while (i < inner.length) {
+    let sign: 1 | -1 = 1;
+    if (inner[i] === "+") {
+      i++;
+    } else if (inner[i] === "-") {
+      sign = -1;
+      i++;
+    }
+    const start = i;
+    while (i < inner.length && inner[i] !== "+" && inner[i] !== "-") {
+      i++;
+    }
+    const rawTerm = inner.slice(start, i);
+    if (!rawTerm) return null;
+    const body = canonicalizeMonomialBody(rawTerm);
+    if (!body) return null;
+    terms.push({ sign, body });
+  }
+  if (terms.length === 0) return null;
+
+  const posKey = terms
+    .map((t) => `${t.sign > 0 ? "+" : "-"}${t.body}`)
+    .sort()
+    .join("|");
+  const negKey = terms
+    .map((t) => `${t.sign > 0 ? "-" : "+"}${t.body}`)
+    .sort()
+    .join("|");
+  if (negKey < posKey) {
+    return { key: negKey, flipSign: true };
+  }
+  return { key: posKey, flipSign: false };
+}
+
+function parseFactoredProductCanonical(raw: string): string | null {
+  const s = cleanFactorInput(raw);
+  if (!s || !s.includes("(") || !s.includes(")")) return null;
+
+  let sign: 1 | -1 = 1;
+  let i = 0;
+  if (s[i] === "+") {
+    i++;
+  } else if (s[i] === "-") {
+    sign = -1;
+    i++;
+  }
+
+  let coeff = 1;
+  const varPowers: Record<string, number> = {};
+  const bracketFactors: string[] = [];
+
+  while (i < s.length) {
+    if (s[i] === "*") {
+      i++;
+      if (i >= s.length) return null;
+      continue;
+    }
+    if (s[i] === "(") {
+      const closeIdx = s.indexOf(")", i + 1);
+      if (closeIdx === -1) return null;
+      const inner = s.slice(i + 1, closeIdx);
+      const parsedBracket = canonicalizeBracketFactor(inner);
+      if (!parsedBracket) return null;
+      i = closeIdx + 1;
+      let exp = 1;
+      if (s[i] === "^") {
+        const expMatch = s.slice(i + 1).match(/^(\d+)/);
+        if (!expMatch) return null;
+        exp = Number(expMatch[1]);
+        if (!Number.isInteger(exp) || exp < 1 || exp > 10) return null;
+        i += 1 + expMatch[1].length;
+      }
+      if (parsedBracket.flipSign && exp % 2 === 1) {
+        sign = sign === 1 ? -1 : 1;
+      }
+      for (let k = 0; k < exp; k++) {
+        bracketFactors.push(parsedBracket.key);
+      }
+      continue;
+    }
+
+    const start = i;
+    while (i < s.length && s[i] !== "(" && s[i] !== "*") {
+      if (s[i] === "+" || s[i] === "-" || s[i] === ")") {
+        return null;
+      }
+      i++;
+    }
+    const chunk = s.slice(start, i);
+    if (!chunk) return null;
+
+    const numMatch = chunk.match(/^(\d+(?:[.,]\d+)?)/);
+    let rest = chunk;
+    if (numMatch) {
+      const numVal = Number(numMatch[1].replace(",", "."));
+      if (!Number.isFinite(numVal)) return null;
+      coeff *= numVal;
+      rest = chunk.slice(numMatch[0].length);
+    }
+
+    let j = 0;
+    while (j < rest.length) {
+      const ch = rest[j];
+      if (ch >= "a" && ch <= "z") {
+        j++;
+        let exp = 1;
+        if (rest[j] === "^") {
+          const expMatch = rest.slice(j + 1).match(/^(\d+)/);
+          if (!expMatch) return null;
+          exp = Number(expMatch[1]);
+          j += 1 + expMatch[1].length;
+        }
+        varPowers[ch] = (varPowers[ch] || 0) + exp;
+      } else {
+        return null;
+      }
+    }
+  }
+
+  if (bracketFactors.length === 0) return null;
+  bracketFactors.sort();
+  const varStr = Object.keys(varPowers)
+    .sort()
+    .map((v) => (varPowers[v] === 1 ? v : `${v}^${varPowers[v]}`))
+    .join("");
+  const coeffStr = coeff === 1 ? "" : String(coeff);
+  return `${sign < 0 ? "-" : "+"}${coeffStr}${varStr}::${bracketFactors.join("*")}`;
+}
+
 export function isFadedStepAnswerCorrect(
   studentInput: string,
   canonicalAnswer: string,
@@ -1402,6 +1594,18 @@ export function isFadedStepAnswerCorrect(
     }
     if (normalizeChoiceLabel(effectiveStudent) === normalizeChoiceLabel(cTrim)) {
       return true;
+    }
+  }
+
+  // 6. Commutative factored-product equivalence (Wave 3D: HCF, grouping, DOTS, trinomials)
+  const canonicalFactored = parseFactoredProductCanonical(cTrim);
+  if (canonicalFactored !== null) {
+    const studentFactored = parseFactoredProductCanonical(effectiveStudent);
+    if (studentFactored !== null && studentFactored === canonicalFactored) {
+      return true;
+    }
+    if (/[a-zA-Z]/.test(cTrim) && /\([^()]*[+-][^()]*\)/.test(cTrim)) {
+      return false;
     }
   }
 
@@ -1648,6 +1852,156 @@ function deriveMultiLineStepGuide(
               "Final line: Simplified expression (positive exponents)",
             ],
       placeholder: "e.g.\n4x^3/x^2 - 6x^2/x^2 - 2/x^2\n4x - 6 - 2/x^2",
+    };
+  }
+
+  // Wave 3D: Grade 9 Factorisation multi-step working (grouping, DOTS, trinomials)
+  if (bundle.node_id === "gr9_alg_007") {
+    const steps = Math.max(2, bundle.expected_arity || 2);
+    const taskId = bundle.task_id || "";
+    if (taskId === "grp_sign_change_bracket") {
+      return {
+        expectedSteps: steps,
+        mode: "factorisation_steps",
+        targetVar: "",
+        instructionLabel:
+          "one factorisation step per line (at most one = per line)",
+        hints: [
+          "Line 1: Apply the sign-change rule to match the brackets",
+          "Line 2: Extract the common bracket (final completely factorised product)",
+        ],
+        placeholder: "e.g.\n3a(x - 4) - 5b(x - 4)\n(x - 4)(3a - 5b)",
+      };
+    }
+    if (taskId === "grp_four_terms_in_pairs") {
+      return {
+        expectedSteps: steps,
+        mode: "factorisation_steps",
+        targetVar: "",
+        instructionLabel:
+          "one factorisation step per line (at most one = per line)",
+        hints: [
+          "Line 1: Mini-factorise each pair to expose the common bracket",
+          "Line 2: Extract the common bracket (final completely factorised product)",
+        ],
+        placeholder: "e.g.\n2x(x + 3) - 3(x + 3)\n(x + 3)(2x - 3)",
+      };
+    }
+    if (taskId === "grp_commutative_addition_trap") {
+      return {
+        expectedSteps: steps,
+        mode: "factorisation_steps",
+        targetVar: "",
+        instructionLabel:
+          "one factorisation step per line (at most one = per line)",
+        hints: [
+          "Line 1: Rewrite (b + a) as (a + b) — no outside sign change",
+          "Line 2: Extract the common bracket (final completely factorised product)",
+        ],
+        placeholder: "e.g.\n5m(a + b) - 3(a + b)\n(a + b)(5m - 3)",
+      };
+    }
+    return {
+      expectedSteps: steps,
+      mode: "factorisation_steps",
+      targetVar: "",
+      instructionLabel:
+        "one factorisation step per line (at most one = per line)",
+      hints: [
+        "Line 1: Intermediate grouping or sign-change step",
+        "Line 2: Final completely factorised product",
+      ],
+      placeholder: "e.g.\n2x(x + 3) - 3(x + 3)\n(x + 3)(2x - 3)",
+    };
+  }
+
+  if (bundle.node_id === "gr9_alg_008") {
+    const steps = Math.max(2, bundle.expected_arity || 2);
+    const taskId = bundle.task_id || "";
+    if (taskId === "dots_hcf_first_steps") {
+      return {
+        expectedSteps: steps,
+        mode: "factorisation_steps",
+        targetVar: "",
+        instructionLabel:
+          "one factorisation step per line (at most one = per line)",
+        hints: [
+          "Line 1: Extract the HCF first",
+          "Line 2: Apply Difference of Two Squares (final completely factorised product)",
+        ],
+        placeholder: "e.g.\n3(x^2 - 9)\n3(x + 3)(x - 3)",
+      };
+    }
+    if (taskId === "dots_repeated_fourth_power") {
+      return {
+        expectedSteps: steps,
+        mode: "factorisation_steps",
+        targetVar: "",
+        instructionLabel:
+          "one factorisation step per line (at most one = per line)",
+        hints: [
+          "Line 1: Apply Difference of Two Squares once",
+          "Line 2: Keep sum of squares & factorise difference again (final product)",
+        ],
+        placeholder: "e.g.\n(x^2 + 4)(x^2 - 4)\n(x^2 + 4)(x + 2)(x - 2)",
+      };
+    }
+    return {
+      expectedSteps: steps,
+      mode: "factorisation_steps",
+      targetVar: "",
+      instructionLabel:
+        "one factorisation step per line (at most one = per line)",
+      hints: [
+        "Line 1: Extract HCF or first Difference of Two Squares step",
+        "Line 2: Final completely factorised product",
+      ],
+      placeholder: "e.g.\n3(x^2 - 9)\n3(x + 3)(x - 3)",
+    };
+  }
+
+  if (bundle.node_id === "gr9_alg_009") {
+    const steps = Math.max(2, bundle.expected_arity || 2);
+    const taskId = bundle.task_id || "";
+    if (taskId === "tri_hcf_first_monic") {
+      return {
+        expectedSteps: steps,
+        mode: "factorisation_steps",
+        targetVar: "",
+        instructionLabel:
+          "one factorisation step per line (at most one = per line)",
+        hints: [
+          "Line 1: Extract the numerical HCF first",
+          "Line 2: Factorise the monic trinomial & keep HCF outside (final product)",
+        ],
+        placeholder: "e.g.\n2(x^2 + 5x + 6)\n2(x + 3)(x + 2)",
+      };
+    }
+    if (taskId === "tri_neg_leading_reordered") {
+      return {
+        expectedSteps: steps,
+        mode: "factorisation_steps",
+        targetVar: "",
+        instructionLabel:
+          "one factorisation step per line (at most one = per line)",
+        hints: [
+          "Line 1: Reorder in descending powers & extract -1",
+          "Line 2: Factorise the monic trinomial & keep the minus sign outside",
+        ],
+        placeholder: "e.g.\n-(x^2 - 2x - 15)\n-(x - 5)(x + 3)",
+      };
+    }
+    return {
+      expectedSteps: steps,
+      mode: "factorisation_steps",
+      targetVar: "",
+      instructionLabel:
+        "one factorisation step per line (at most one = per line)",
+      hints: [
+        "Line 1: Extract HCF (or -1) to reveal a monic trinomial",
+        "Line 2: Final completely factorised product",
+      ],
+      placeholder: "e.g.\n2(x^2 + 5x + 6)\n2(x + 3)(x + 2)",
     };
   }
 
@@ -2118,7 +2472,7 @@ function computeNodeProgressStats(params: {
   let completedMicroSteps = 0;
   for (const kp of [1, 2, 3, 4]) {
     const storedPasses = kpPassesByKp?.[kp];
-    if (kp < effectiveHighest && (storedPasses ?? 0) === 0 && inspector) {
+    if (kp < effectiveHighest && inspector) {
       completedMicroSteps += stepsPerKp;
     } else if (kp === activeKp) {
       const base = storedPasses ?? kpQuestionsCompleted;
@@ -2301,8 +2655,7 @@ const NodeProgressHeader: React.FC<NodeProgressHeaderProps> = ({
         {[1, 2, 3, 4].map((kpNum) => {
           const isCurrentKp = kpNum === activeKp;
           const storedPasses = kpPassesByKp?.[kpNum];
-          const isPastImplicit =
-            kpNum < effectiveHighest && (storedPasses ?? 0) === 0 && inspector;
+          const isPastImplicit = kpNum < effectiveHighest && inspector;
           const kpPassesDone = isCurrentKp
             ? Math.min(
                 kpQuestionsTarget,
@@ -3273,7 +3626,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         if (
           lines.length > 0 &&
           multiLineGuide?.mode !== "pattern_rule" &&
-          multiLineGuide?.mode !== "algebraic_steps"
+          multiLineGuide?.mode !== "algebraic_steps" &&
+          multiLineGuide?.mode !== "factorisation_steps"
         ) {
           const last = lines[lines.length - 1];
           const isBareConstant = /^-?\d+(?:,\d+)?(?:\/-?\d+)?$/.test(last);
@@ -3614,7 +3968,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       <TeachersNotebook
         nodeId={bundle.node_id}
         activeKp={bundle.cognitive_level}
-        highestUnlockedKp={highestUnlockedKp}
+        highestUnlockedKp={inspector ? 4 : highestUnlockedKp}
         selectedKp={activeExampleKp}
         onSelectKp={(k) => {
           void handleSelectExampleTab(k);
@@ -4221,7 +4575,14 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               setFadedStatus("IDLE");
                             }
                           }}
-                          placeholder="Type expression for the box above (e.g. 5^7)..."
+                          placeholder={
+                            bundle.required_ast_form === "FACTORED_PRODUCT" ||
+                            ["gr9_alg_006", "gr9_alg_007", "gr9_alg_008", "gr9_alg_009"].includes(
+                              bundle.node_id
+                            )
+                              ? "Type completely factorised product (e.g. 3x(x + 2))..."
+                              : "Type expression for the box above (e.g. 5^7)..."
+                          }
                           autoComplete="off"
                           spellCheck={false}
                           className={`w-full rounded-xl border px-3.5 py-2.5 font-mono text-sm placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
@@ -5143,7 +5504,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         )}
 
                         {/* =======================================================
-                            WIDGET 5: multi_line_steps (gr9_exp_004, gr9_pat_002, gr9_fnc_001, gr9_alg_002/003/005)
+                            WIDGET 5: multi_line_steps (gr9_exp_004, gr9_pat_002, gr9_fnc_001, gr9_alg_002/003/005/007/008/009)
                            ======================================================= */}
                         {uiInputType === "multi_line_steps" && multiLineGuide && (
                           <div
@@ -5306,6 +5667,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                 placeholder={
                                   submitResult?.sub_step_verified
                                     ? "Now type the final simplified expression..."
+                                    : bundle.required_ast_form ===
+                                      "FACTORED_PRODUCT"
+                                    ? "Type completely factorised product (e.g. 3x(2x + 1))..."
                                     : bundle.required_ast_form ===
                                       "SCIENTIFIC_NOTATION"
                                     ? "Type scientific notation (e.g. 4,5 * 10^5)..."

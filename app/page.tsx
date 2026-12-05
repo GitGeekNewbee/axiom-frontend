@@ -14,6 +14,7 @@ import LessonPlayer, {
   PracticeSubmitResponse,
 } from "../components/LessonPlayer";
 import LearnerDashboard, {
+  BLUEPRINT_NODE_METADATA,
   CompiledBlueprintSummary,
   groupBlueprintsByTopic,
   LearnerDashboardData,
@@ -297,6 +298,10 @@ function AxiomPracticeContent() {
   const initialLoadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dashboardAbortRef = useRef<AbortController | null>(null);
   const dashboardReqSeqRef = useRef<number>(0);
+  // Tracks a counted CORRECT submission whose +1 is already displayed by
+  // LessonPlayer (via currentRoundCorrect) until the learner advances or
+  // completes the lesson, preventing fetchDashboard() from double-counting it.
+  const pendingCorrectKeyRef = useRef<string | null>(null);
 
   const cancelPendingPracticeFetch = useCallback(() => {
     if (initialLoadTimerRef.current !== null) {
@@ -316,6 +321,7 @@ function AxiomPracticeContent() {
       if (!dData) return;
       setDashboardData(dData);
       if (dData.kp_passes_by_node) {
+        const pendingKey = pendingCorrectKeyRef.current;
         setKpMasteryProgress((prev) => {
           const merged = { ...prev };
           for (const [nid, kpMap] of Object.entries(
@@ -323,6 +329,9 @@ function AxiomPracticeContent() {
           )) {
             for (const [kpStr, cnt] of Object.entries(kpMap)) {
               const key = `${forLearner}__${nid}__kp_${kpStr}`;
+              if (pendingKey && key === pendingKey) {
+                continue;
+              }
               merged[key] = Math.max(merged[key] || 0, Number(cnt));
             }
           }
@@ -613,6 +622,7 @@ function AxiomPracticeContent() {
       setError(null);
       setLastRawInput("");
       setLastSubmitResponse(null);
+      pendingCorrectKeyRef.current = null;
 
       const res = await requestProblemBundle({
         learnerId: useLearner,
@@ -647,10 +657,20 @@ function AxiomPracticeContent() {
   ) => {
     setLastRawInput(rawInput);
     setLastSubmitResponse(response);
-    if (response.evaluation_status === "INCORRECT" && reviewReturnKp === null) {
-      const activeNode = bundle?.node_id || selectedNodeId;
-      const activeKp = bundle?.cognitive_level || selectedKp;
-      const key = `${learnerId}__${activeNode}__kp_${activeKp}`;
+    const activeNode = bundle?.node_id || selectedNodeId;
+    const activeKp = bundle?.cognitive_level || selectedKp;
+    const key = `${learnerId}__${activeNode}__kp_${activeKp}`;
+    if (
+      response.evaluation_status === "CORRECT" &&
+      response.counted_for_mastery &&
+      reviewReturnKp === null
+    ) {
+      pendingCorrectKeyRef.current = key;
+    } else if (
+      response.evaluation_status === "INCORRECT" &&
+      reviewReturnKp === null
+    ) {
+      pendingCorrectKeyRef.current = null;
       const resetPolicy =
         bundle?.streak_reset_policy ??
         blueprintById[activeNode]?.streak_reset_policy ??
@@ -669,6 +689,7 @@ function AxiomPracticeContent() {
   };
 
   const handleProblemCompleted = (response: PracticeSubmitResponse) => {
+    pendingCorrectKeyRef.current = null;
     setLastSubmitResponse(response);
     fetchDashboard();
     const activeNode = bundle?.node_id || selectedNodeId;
@@ -707,6 +728,20 @@ function AxiomPracticeContent() {
         setSeedInput(nextSeed);
         fetchProblem(activeNode, nextKp, nextSeed, learnerId, true);
         return;
+      }
+
+      if (updatedPasses >= targetForNode && activeKp === 4 && !inspectorMode) {
+        const incompleteEarlierKp = [1, 2, 3].find(
+          (kp) =>
+            (kpMasteryProgress[`${learnerId}__${activeNode}__kp_${kp}`] || 0) <
+            targetForNode
+        );
+        if (incompleteEarlierKp !== undefined) {
+          setSelectedKp(incompleteEarlierKp);
+          setSeedInput(nextSeed);
+          fetchProblem(activeNode, incompleteEarlierKp, nextSeed, learnerId, true);
+          return;
+        }
       }
 
       if (inspectorMode) {
@@ -760,6 +795,7 @@ function AxiomPracticeContent() {
   };
 
   const handleCompleteLesson = (response: PracticeSubmitResponse) => {
+    pendingCorrectKeyRef.current = null;
     const activeNode = bundle?.node_id || selectedNodeId;
     const activeKp = bundle?.cognitive_level || selectedKp;
     const targetForNode =
@@ -812,6 +848,7 @@ function AxiomPracticeContent() {
   };
 
   const handleInspectorInstantMasterNode = async () => {
+    pendingCorrectKeyRef.current = null;
     const activeNode = bundle?.node_id || selectedNodeId;
     const targetForNode =
       bundle?.mastery_streak_required && bundle.mastery_streak_required > 0
@@ -941,6 +978,7 @@ function AxiomPracticeContent() {
               <button
                 type="button"
                 onClick={() => {
+                  pendingCorrectKeyRef.current = null;
                   setActiveView("DASHBOARD");
                   fetchDashboard();
                 }}
@@ -1034,9 +1072,9 @@ function AxiomPracticeContent() {
 
             {!inspectorMode && blueprints.length > 0 && (
               <label className="flex items-center gap-1">
-                <span className="text-slate-400">Gr 9 Term 1:</span>
+                <span className="text-slate-400">Grade 9:</span>
                 <select
-                  aria-label="Grade 9 Term 1 topic selector"
+                  aria-label="Grade 9 topic selector"
                   value={blueprintById[activeNodeId] ? activeNodeId : ""}
                   onChange={(e) => {
                     const nextNode = e.target.value;
@@ -1045,7 +1083,7 @@ function AxiomPracticeContent() {
                   }}
                   className="max-w-[230px] rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
                 >
-                  <option value="">Jump to Gr 9 Term 1 node...</option>
+                  <option value="">Jump to Grade 9 node...</option>
                   {groupedBlueprints.map((group) => (
                     <optgroup
                       key={group.topic}
@@ -1210,6 +1248,7 @@ function AxiomPracticeContent() {
           onCompleteLesson={handleCompleteLesson}
           onKeepPracticing={handleKeepPracticing}
           onReturnToDashboard={() => {
+            pendingCorrectKeyRef.current = null;
             setReviewReturnKp(null);
             setActiveView("DASHBOARD");
             fetchDashboard();
@@ -1240,6 +1279,7 @@ function AxiomPracticeContent() {
           )}
           topicTitle={
             activeBlueprint?.title ||
+            BLUEPRINT_NODE_METADATA[bundle.node_id]?.title ||
             dashboardData?.lessons.find((l) => l.node_id === bundle.node_id)
               ?.topic_title ||
             INSPECTOR_NODES.find((n) => n.id === bundle.node_id)

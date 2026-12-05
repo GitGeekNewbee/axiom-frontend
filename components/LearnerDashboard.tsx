@@ -83,6 +83,32 @@ const BLUEPRINT_TOPIC_FALLBACKS: Record<string, string> = {
   gr9_alg_: "Algebraic Expressions",
 };
 
+export const BLUEPRINT_NODE_METADATA: Record<
+  string,
+  { title: string; topic: string; term: number }
+> = {
+  gr9_alg_006: {
+    title: "Factorising by Highest Common Factor (Monomial HCF)",
+    topic: "Factorisation",
+    term: 2,
+  },
+  gr9_alg_007: {
+    title: "Common Bracket, Sign-Change and Grouping in Pairs",
+    topic: "Factorisation",
+    term: 2,
+  },
+  gr9_alg_008: {
+    title: "Difference of Two Squares (DOTS)",
+    topic: "Factorisation",
+    term: 2,
+  },
+  gr9_alg_009: {
+    title: "Factorising Quadratic Trinomials",
+    topic: "Factorisation",
+    term: 2,
+  },
+};
+
 const BLUEPRINT_STRAND_FALLBACKS: Record<string, string> = {
   gr9_num_: "Numbers, Operations and Relationships",
   gr9_int_: "Numbers, Operations and Relationships",
@@ -97,8 +123,10 @@ const BLUEPRINT_STRAND_FALLBACKS: Record<string, string> = {
 export function resolveBlueprintTopic(bp: CompiledBlueprintSummary): string {
   const raw = bp.topic?.trim();
   if (raw) return raw;
+  const nodeMeta = BLUEPRINT_NODE_METADATA[bp.node_id];
+  if (nodeMeta?.topic) return nodeMeta.topic;
   const prefix = BLUEPRINT_TOPIC_ORDER.find((p) => bp.node_id.startsWith(p));
-  return (prefix && BLUEPRINT_TOPIC_FALLBACKS[prefix]) || "Grade 9 Term 1";
+  return (prefix && BLUEPRINT_TOPIC_FALLBACKS[prefix]) || "Grade 9 CAPS";
 }
 
 export function formatStrandLabel(raw?: string | null, nodeId?: string): string {
@@ -237,6 +265,15 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
 
   const sortedBlueprints = sortBlueprintsCanonical(blueprints);
   const allTopicGroups = groupBlueprintsByTopic(sortedBlueprints);
+  const blueprintTerms = Array.from(
+    new Set(sortedBlueprints.map((bp) => bp.term).filter((t) => t > 0))
+  ).sort((a, b) => a - b);
+  const blueprintTermRangeLabel =
+    blueprintTerms.length > 1
+      ? `Terms ${blueprintTerms[0]}–${blueprintTerms[blueprintTerms.length - 1]}`
+      : blueprintTerms.length === 1
+      ? `Term ${blueprintTerms[0]}`
+      : "CAPS";
   const blueprintTitleById: Record<string, string> = {};
   for (const bp of sortedBlueprints) {
     blueprintTitleById[bp.node_id] = bp.title;
@@ -591,7 +628,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                 }`}
               >
                 {blueprints.length > 0
-                  ? "Grade 9 Term 1 — Compiled CAPS Spine"
+                  ? `Grade 9 ${blueprintTermRangeLabel} — Compiled CAPS Spine`
                   : data.module_title}
               </h2>
               <p className="text-xs text-slate-400">
@@ -884,10 +921,10 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
             RIGHT COLUMN (8 COLS): COMPILED GRADE 9 TERM 1 MAP + ACTIVE LESSONS
            ================================================================= */}
         <div className="lg:col-span-8 space-y-5">
-          {/* Grade 9 Term 1 Compiled Blueprint Nodes (from /v1/curriculum/blueprints) */}
+          {/* Grade 9 Compiled Blueprint Nodes (from /v1/curriculum/blueprints) */}
           {blueprints.length > 0 && (
             <section
-              aria-label="Grade 9 Term 1 Compiled Curriculum Map"
+              aria-label={`Grade 9 ${blueprintTermRangeLabel} Compiled Curriculum Map`}
               data-testid="blueprint-curriculum-map"
               className="space-y-3"
             >
@@ -898,11 +935,11 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                       isSlate ? "text-indigo-300" : "text-indigo-700"
                     }`}
                   >
-                    Grade 9 Term 1 Curriculum Map ({blueprints.length} Compiled
+                    Grade 9 {blueprintTermRangeLabel} Curriculum Map ({blueprints.length} Compiled
                     Nodes)
                   </h3>
                   <p className="text-[11px] text-slate-400">
-                    Launch any Grade 9 Term 1 topic directly for full lesson
+                    Launch any Grade 9 topic directly for full lesson
                     notes, interactive practice, and trap diagnostics.
                   </p>
                 </div>
@@ -1062,6 +1099,12 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                                 </h4>
 
                                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                                  {bp.term > 0 && (
+                                    <>
+                                      <span>Term {bp.term}</span>
+                                      <span>·</span>
+                                    </>
+                                  )}
                                   <span>{resolveBlueprintTopic(bp)}</span>
                                   <span>·</span>
                                   <span className="font-semibold">
@@ -1112,7 +1155,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                                   </span>
                                 ) : (
                                   <span className="text-[11px] font-semibold text-emerald-500">
-                                    Term 1 Entry Node
+                                    Term {bp.term || 1} Entry Node
                                   </span>
                                 )}
                                 <button
