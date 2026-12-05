@@ -1787,6 +1787,27 @@ function deriveMultiLineStepGuide(
 
   // Wave 3C: Algebraic Expressions multi-step expansion, simplification & polynomial division
   if (bundle.node_id === "gr9_alg_002") {
+    const taskId = bundle.task_id || "";
+    const lowPrompt = (bundle.prompt_sa_latex || "").toLowerCase();
+    const isNestedBracket =
+      taskId === "alg_nested_bracket_minus_trap" ||
+      lowPrompt.includes("nested brackets");
+    if (isNestedBracket) {
+      const steps = Math.max(3, bundle.expected_arity || 3);
+      return {
+        expectedSteps: steps,
+        mode: "algebraic_steps",
+        targetVar: "",
+        instructionLabel:
+          "one simplification step per line (at most one = per line)",
+        hints: [
+          "Line 1: Expand the inner bracket",
+          "Line 2: Collect like terms inside the bracket",
+          "Line 3: Multiply by the outside monomial (final expression)",
+        ],
+        placeholder: "e.g.\n2x[3x - x - 5]\n2x(2x - 5)\n4x^2 - 10x",
+      };
+    }
     const steps = Math.max(2, bundle.expected_arity || 2);
     return {
       expectedSteps: steps,
@@ -3603,10 +3624,6 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         setMultiPartValues(formattedParts);
         filledDisplay = formattedParts.join("; ");
       } else if (uiInputType === "multi_line_steps") {
-        const expectedCount =
-          multiLineGuide?.expectedSteps ||
-          bundle.expected_arity ||
-          data.canonical_answers.length;
         let rawSourceLines =
           data.canonical_answers && data.canonical_answers.length > 1
             ? data.canonical_answers
@@ -3619,10 +3636,15 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         ) {
           rawSourceLines = rawSourceLines[0].split(";");
         }
+        const expectedCount = Math.max(
+          multiLineGuide?.expectedSteps || 0,
+          bundle.expected_arity || 0,
+          data.canonical_answers?.length || 0
+        );
         const lines = rawSourceLines
           .map((s) => formatSaDecimalInput(s))
           .filter(Boolean)
-          .slice(0, expectedCount);
+          .slice(0, expectedCount > 0 ? expectedCount : undefined);
         if (
           lines.length > 0 &&
           multiLineGuide?.mode !== "pattern_rule" &&

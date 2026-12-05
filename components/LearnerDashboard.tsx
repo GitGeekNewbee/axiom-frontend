@@ -931,7 +931,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 px-1">
                 <div>
                   <h3
-                    className={`text-xs font-extrabold tracking-wider uppercase ${
+                    className={`text-xs font-extrabold tracking-wider ${
                       isSlate ? "text-indigo-300" : "text-indigo-700"
                     }`}
                   >
