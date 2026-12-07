@@ -194,17 +194,61 @@ const KP_TITLES: Record<number, string> = {
 // Student Keyboard Input -> Textbook KaTeX Live Preview Converter
 // ---------------------------------------------------------------------------
 
-function hasMatchingOuterParens(str: string): boolean {
-  if (!str.startsWith("(") || !str.endsWith(")")) return false;
+function findMatchingCloseParen(str: string, openIdx: number): number {
+  if (str[openIdx] !== "(") return -1;
   let depth = 0;
-  for (let i = 0; i < str.length; i++) {
+  for (let i = openIdx; i < str.length; i++) {
     if (str[i] === "(") depth++;
-    else if (str[i] === ")") depth--;
-    if (depth === 0 && i < str.length - 1) {
-      return false;
+    else if (str[i] === ")") {
+      depth--;
+      if (depth === 0) return i;
     }
   }
-  return depth === 0;
+  return -1;
+}
+
+function findMatchingOpenParen(str: string, closeIdx: number): number {
+  if (str[closeIdx] !== ")") return -1;
+  let depth = 0;
+  for (let i = closeIdx; i >= 0; i--) {
+    if (str[i] === ")") depth++;
+    else if (str[i] === "(") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function findMatchingCloseBrace(str: string, openIdx: number): number {
+  if (str[openIdx] !== "{") return -1;
+  let depth = 0;
+  for (let i = openIdx; i < str.length; i++) {
+    if (str[i] === "{") depth++;
+    else if (str[i] === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function findMatchingOpenBrace(str: string, closeIdx: number): number {
+  if (str[closeIdx] !== "}") return -1;
+  let depth = 0;
+  for (let i = closeIdx; i >= 0; i--) {
+    if (str[i] === "}") depth++;
+    else if (str[i] === "{") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function hasMatchingOuterParens(str: string): boolean {
+  if (!str.startsWith("(") || !str.endsWith(")")) return false;
+  return findMatchingCloseParen(str, 0) === str.length - 1;
 }
 
 function hasTopLevelAddSubBeforeSlash(str: string, slashIdx: number): boolean {
@@ -220,23 +264,202 @@ function hasTopLevelAddSubBeforeSlash(str: string, slashIdx: number): boolean {
   return false;
 }
 
-function hasTopLevelAddSubAfterSlash(str: string, slashIdx: number): boolean {
+function hasTopLevelBinaryOpAfterSlash(str: string, slashIdx: number): boolean {
   let depth = 0;
+  const after = str.slice(slashIdx + 1).trim();
+  // Detect adjacent top-level bracket groups not wrapped in outer parens,
+  // e.g. "(5x + 1)/(x + 2)(x - 1)" so Live Math Preview shows only (x + 2)
+  // in the denominator unless the learner wraps ((x + 2)(x - 1)).
+  if (after.startsWith("(")) {
+    const closeIdx = findMatchingCloseParen(after, 0);
+    if (closeIdx !== -1 && closeIdx < after.length - 1) {
+      let rest = after.slice(closeIdx + 1).trim();
+      if (rest.startsWith("^{")) {
+        const expClose = findMatchingCloseBrace(rest, 1);
+        if (expClose !== -1) {
+          rest = rest.slice(expClose + 1).trim();
+        }
+      }
+      if (rest.length > 0) {
+        return true;
+      }
+    }
+  }
+
   for (let i = slashIdx + 1; i < str.length; i++) {
     const ch = str[i];
     if (ch === "(" || ch === "{") depth++;
     else if (ch === ")" || ch === "}") depth = Math.max(0, depth - 1);
-    else if (
-      depth === 0 &&
-      (ch === "+" ||
+    else if (depth === 0) {
+      if (
+        ch === "+" ||
+        ch === "*" ||
         (ch === "-" &&
           i > slashIdx + 1 &&
-          !/^\s*$/.test(str.slice(slashIdx + 1, i))))
-    ) {
-      return true;
+          !/^\s*$/.test(str.slice(slashIdx + 1, i)))
+      ) {
+        return true;
+      }
+      if (
+        ch === "\\" &&
+        /^\\(?:times|div|cdot)\b/.test(str.slice(i))
+      ) {
+        return true;
+      }
     }
   }
   return false;
+}
+
+function convertBalancedInlineFractions(expr: string, depth: number = 0): string {
+  if (depth > 8 || !expr.includes("/")) return expr;
+  let cur = expr;
+  let searchFrom = 0;
+  let iter = 0;
+
+  while (iter < 24) {
+    iter++;
+    const slashIdx = cur.indexOf("/", searchFrom);
+    if (slashIdx === -1) break;
+
+    // 1. Parse denominator operand to the right of '/'
+    let denStart = slashIdx + 1;
+    while (denStart < cur.length && /\s/.test(cur[denStart])) denStart++;
+    if (denStart >= cur.length) {
+      searchFrom = slashIdx + 1;
+      continue;
+    }
+
+    let denEnd = -1;
+    let denContent = "";
+
+    if (cur[denStart] === "(") {
+      const closeIdx = findMatchingCloseParen(cur, denStart);
+      if (closeIdx === -1) {
+        searchFrom = slashIdx + 1;
+        continue;
+      }
+      if (cur.startsWith("^{", closeIdx + 1)) {
+        const expClose = findMatchingCloseBrace(cur, closeIdx + 2);
+        if (expClose !== -1) {
+          denEnd = expClose + 1;
+          denContent = cur.slice(denStart, denEnd).trim();
+        }
+      }
+      if (denEnd === -1) {
+        denEnd = closeIdx + 1;
+        denContent = cur.slice(denStart + 1, closeIdx).trim();
+      }
+    } else if (cur.startsWith("\\sqrt", denStart)) {
+      const m = cur
+        .slice(denStart)
+        .match(/^\\sqrt(?:\[\d+\])?\{[^{}]+\}(?:\^\{[^}]+\})?/);
+      if (!m) {
+        searchFrom = slashIdx + 1;
+        continue;
+      }
+      denEnd = denStart + m[0].length;
+      denContent = m[0];
+    } else {
+      const m = cur
+        .slice(denStart)
+        .match(/^(\d+(?:,\d+)?(?:\^\{[^}]+\})?|(?:[a-zA-Z](?:\^\{[^}]+\})?)+)/);
+      if (!m) {
+        searchFrom = slashIdx + 1;
+        continue;
+      }
+      denEnd = denStart + m[0].length;
+      denContent = m[0];
+    }
+
+    // 2. Parse numerator operand to the left of '/'
+    let numEnd = slashIdx;
+    while (numEnd > 0 && /\s/.test(cur[numEnd - 1])) numEnd--;
+    let pos = numEnd - 1;
+
+    while (pos >= 0) {
+      const ch = cur[pos];
+      if (ch === ")") {
+        const openIdx = findMatchingOpenParen(cur, pos);
+        if (openIdx === -1) break;
+        pos = openIdx - 1;
+        continue;
+      }
+      if (ch === "}") {
+        const openBrace = findMatchingOpenBrace(cur, pos);
+        if (openBrace === -1) break;
+        if (
+          openBrace > 0 &&
+          (cur[openBrace - 1] === "^" || cur[openBrace - 1] === "_")
+        ) {
+          pos = openBrace - 2;
+          continue;
+        }
+        // Check for \sqrt{...} or \sqrt[n]{...}
+        const beforeBrace = cur.slice(0, openBrace);
+        const sqrtMatch = beforeBrace.match(/\\sqrt(?:\[\d+\])?$/);
+        if (sqrtMatch) {
+          pos = openBrace - sqrtMatch[0].length - 1;
+          continue;
+        }
+        // Check for \dfrac{...}{...}
+        const dfracPrevClose = openBrace - 1;
+        if (dfracPrevClose >= 0 && cur[dfracPrevClose] === "}") {
+          const prevOpen = findMatchingOpenBrace(cur, dfracPrevClose);
+          if (
+            prevOpen !== -1 &&
+            /\\d?frac$/.test(cur.slice(0, prevOpen))
+          ) {
+            const fracMatch = cur.slice(0, prevOpen).match(/\\d?frac$/)!;
+            pos = prevOpen - fracMatch[0].length - 1;
+            continue;
+          }
+        }
+        break;
+      }
+      if (/[a-zA-Z0-9,]/.test(ch)) {
+        // Check if this letter sequence is a LaTeX operator command (e.g. \times, \div, \cdot)
+        let wordStart = pos;
+        while (wordStart > 0 && /[a-zA-Z]/.test(cur[wordStart - 1])) {
+          wordStart--;
+        }
+        if (wordStart > 0 && cur[wordStart - 1] === "\\") {
+          const cmd = cur.slice(wordStart - 1, pos + 1);
+          if (cmd === "\\pi") {
+            pos = wordStart - 2;
+            continue;
+          }
+          break;
+        }
+        pos--;
+        continue;
+      }
+      break;
+    }
+
+    const numStart = pos + 1;
+    let numContent = cur.slice(numStart, numEnd).trim();
+    if (!numContent) {
+      searchFrom = slashIdx + 1;
+      continue;
+    }
+    if (hasMatchingOuterParens(numContent)) {
+      numContent = numContent.slice(1, -1).trim();
+    }
+
+    const convNum = numContent.includes("/")
+      ? convertBalancedInlineFractions(numContent, depth + 1)
+      : numContent;
+    const convDen = denContent.includes("/")
+      ? convertBalancedInlineFractions(denContent, depth + 1)
+      : denContent;
+
+    const replacement = `\\dfrac{${convNum}}{${convDen || "\\square"}}`;
+    cur = cur.slice(0, numStart) + replacement + cur.slice(denEnd);
+    searchFrom = numStart + replacement.length;
+  }
+
+  return cur;
 }
 
 function formatSaDecimalInput(raw: string): string {
@@ -253,6 +476,9 @@ function convertExpressionToLatex(seg: string): string {
   if (!s) return "";
 
   s = s.replace(/\*\*/g, "^");
+  // Support ± / +- shorthand for domain restrictions (e.g. x != +-3, x != ±2)
+  s = s.replace(/±/g, "\\pm ");
+  s = s.replace(/(^|\s)\+\-(?=\s*[a-zA-Z0-9])/g, "$1\\pm ");
   // Normalize numeric decimals (e.g. 6.9 -> 6,9) so Live Math Preview always renders SA decimal commas.
   s = s.replace(/(\d)\.(?=\d)/g, "$1,");
   s = s.replace(/(\d)\s+(?=\d{3}(?:\b|\D))/g, "$1\\,");
@@ -290,10 +516,18 @@ function convertExpressionToLatex(seg: string): string {
     slashIdx > 0 &&
     s.indexOf("/", slashIdx + 1) === -1 &&
     !hasTopLevelAddSubBeforeSlash(s, slashIdx) &&
-    !hasTopLevelAddSubAfterSlash(s, slashIdx)
+    !hasTopLevelBinaryOpAfterSlash(s, slashIdx)
   ) {
     let num = s.slice(0, slashIdx).trim();
     let den = s.slice(slashIdx + 1).trim();
+    let leadingMinus = false;
+    if (
+      num.startsWith("-") &&
+      hasMatchingOuterParens(num.slice(1).trim())
+    ) {
+      leadingMinus = true;
+      num = num.slice(1).trim();
+    }
     if (hasMatchingOuterParens(num)) {
       num = num.slice(1, -1).trim();
     }
@@ -301,21 +535,13 @@ function convertExpressionToLatex(seg: string): string {
       den = den.slice(1, -1).trim();
     }
     if (num) {
-      s = `\\dfrac{${num}}{${den || "\\square"}}`;
+      s = `${leadingMinus ? "-" : ""}\\dfrac{${num}}{${den || "\\square"}}`;
     }
   } else if (slashIdx > 0) {
-    // Inline fractions inside multi-term expressions (e.g. x/2 + 3, 1/2x - 4,
-    // 4x - 6 - 2/x^2, 4x^3/x^2 - 6x^2/x^2 - 2/x^2, 6a^2b/ab + 3ab^2/ab).
-    s = s.replace(
-      /\(([^()]+)\)\s*\/\s*(?:\(([^()]+)\)|(\d+(?:,\d+)?|(?:[a-zA-Z](?:\^\{[^}]+\})?)+))/g,
-      (_m, num: string, parenDen: string | undefined, simpleDen: string | undefined) =>
-        `\\dfrac{${num.trim()}}{${(parenDen ?? simpleDen ?? "").trim()}}`
-    );
-    s = s.replace(
-      /(?<![a-zA-Z0-9_\\{])(\\sqrt(?:\[\d+\])?\{[^}]+\}|\d+(?:,\d+)?(?:[a-zA-Z](?:\^\{[^}]+\})?)*|(?:[a-zA-Z](?:\^\{[^}]+\})?)+)\s*\/\s*(?:\(([^()]+)\)|(\d+(?:,\d+)?|(?:[a-zA-Z](?:\^\{[^}]+\})?)+))/g,
-      (_m, num: string, parenDen: string | undefined, simpleDen: string | undefined) =>
-        `\\dfrac{${num.trim()}}{${(parenDen ?? simpleDen ?? "").trim()}}`
-    );
+    // Balanced-parenthesis inline & multi-fraction converter supporting nested
+    // rational expressions such as ((x + 2)(x - 2))/(x + 2) * 3/(x - 2),
+    // (2(x - 2))/((x + 1)(x - 2)) + (3(x + 1))/((x + 1)(x - 2)), and 1/2x - 4.
+    s = convertBalancedInlineFractions(s);
   }
 
   s = s.replace(/\*/g, " \\cdot ");
@@ -326,10 +552,15 @@ function convertExpressionToLatex(seg: string): string {
 }
 
 const RELATION_OPERATOR_SPLIT_RE =
-  /(<=|>=|≤|≥|\\leq|\\geq|\\le(?![a-zA-Z])|\\ge(?![a-zA-Z])|[=<>])/;
+  /(!=|≠|\\neq|\\ne(?![a-zA-Z])|<=|>=|≤|≥|\\leq|\\geq|\\le(?![a-zA-Z])|\\ge(?![a-zA-Z])|[=<>])/;
 
 function formatRelationOperatorLatex(op: string): string {
   switch (op) {
+    case "!=":
+    case "≠":
+    case "\\ne":
+    case "\\neq":
+      return "\\neq";
     case "<=":
     case "≤":
     case "\\le":
@@ -534,7 +765,8 @@ type MultiLineStepMode =
   | "pattern_rule"
   | "inverse_ops"
   | "algebraic_steps"
-  | "factorisation_steps";
+  | "factorisation_steps"
+  | "algebraic_fraction_steps";
 
 interface MathToolbarProps {
   disabled?: boolean;
@@ -589,6 +821,23 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
             title: "Insert General Term Prefix (T_n = )",
             snippet: "T_n = ",
             offset: 6,
+          },
+        ]
+      : equationMode === "algebraic_fraction_steps"
+      ? [
+          {
+            labelLatex: "$=$",
+            ariaLabel: "Insert Equals Sign",
+            title: "Insert Equals Sign (=)",
+            snippet: "= ",
+            offset: 2,
+          },
+          {
+            labelLatex: "$\\dfrac{(\\ )}{(\\ )}$",
+            ariaLabel: "Insert Bracketed Fraction",
+            title: "Insert Bracketed Fraction ( )/ ( )",
+            snippet: "()/()",
+            offset: 1,
           },
         ]
       : equationMode === "algebraic_steps" ||
@@ -855,6 +1104,10 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
       let note: { text: string; tone: "warn" | "ok" } | null = null;
       if (eqCount > 1) {
         note = { text: "Keep strictly one = per line", tone: "warn" };
+      } else if (mode === "algebraic_fraction_steps") {
+        if (isFinalPosition) {
+          note = { text: "Final simplified fraction", tone: "ok" };
+        }
       } else if (mode === "factorisation_steps") {
         if (isFinalPosition) {
           note = { text: "Final factorised product", tone: "ok" };
@@ -1212,9 +1465,12 @@ export function normalizeMathExpression(raw: string): string {
   return raw
     .trim()
     .replace(/^\$+|\$+$/g, "")
+    .replace(/\\left|\\right/g, "")
     .replace(/\*\*/g, "^")
     .replace(/\^\{([^{}]+)\}/g, "^$1")
     .replace(/\\d?frac\{([^{}]+)\}\{([^{}]+)\}/g, "$1/$2")
+    .replace(/\\neq|≠|\\ne(?![a-zA-Z])/g, "!=")
+    .replace(/\\pm|±/g, "+-")
     .replace(/\\leq|≤|\\le(?![a-zA-Z])/g, "<=")
     .replace(/\\geq|≥|\\ge(?![a-zA-Z])/g, ">=")
     .replace(/\\sqrt/g, "sqrt")
@@ -1509,6 +1765,89 @@ function parseFactoredProductCanonical(raw: string): string | null {
   return `${sign < 0 ? "-" : "+"}${coeffStr}${varStr}::${bracketFactors.join("*")}`;
 }
 
+function expandLatexFractionsToSlash(raw: string): string {
+  let out = raw;
+  let guard = 0;
+  while (/\\d?frac\s*\{/.test(out) && guard < 12) {
+    guard++;
+    const match = out.match(/\\d?frac\s*\{/);
+    if (!match || match.index === undefined) break;
+    const numOpen = match.index + match[0].length - 1;
+    const numClose = findMatchingCloseBrace(out, numOpen);
+    if (numClose === -1) break;
+    let denOpen = numClose + 1;
+    while (denOpen < out.length && /\s/.test(out[denOpen])) denOpen++;
+    if (out[denOpen] !== "{") break;
+    const denClose = findMatchingCloseBrace(out, denOpen);
+    if (denClose === -1) break;
+    const num = out.slice(numOpen + 1, numClose).trim();
+    const den = out.slice(denOpen + 1, denClose).trim();
+    out = `${out.slice(0, match.index)}(${num})/(${den})${out.slice(denClose + 1)}`;
+  }
+  return out;
+}
+
+function canonicalizeRationalPart(
+  rawPart: string
+): { sign: 1 | -1; body: string } | null {
+  let s = cleanFactorInput(rawPart);
+  if (!s) return null;
+  while (hasMatchingOuterParens(s)) {
+    s = s.slice(1, -1);
+  }
+  if (!s) return null;
+
+  if (s.includes("(") || s.includes(")")) {
+    const factored = parseFactoredProductCanonical(s);
+    if (!factored) return null;
+    const sign: 1 | -1 = factored.startsWith("-") ? -1 : 1;
+    const rest = factored.slice(1);
+    // Unify single-bracket coeff=1 no-var form (e.g. -(x + 3)) with unbracketed -x - 3
+    if (rest.startsWith("::") && !rest.slice(2).includes("*")) {
+      return { sign, body: rest.slice(2) };
+    }
+    return { sign, body: rest };
+  }
+
+  const poly = canonicalizeBracketFactor(s);
+  if (!poly) return null;
+  return { sign: poly.flipSign ? -1 : 1, body: poly.key };
+}
+
+function parseRationalCanonical(raw: string): string | null {
+  const expanded = expandLatexFractionsToSlash(
+    raw.trim().replace(/^\$+|\$+$/g, "")
+  );
+  const s = cleanFactorInput(expanded);
+  if (!s || !s.includes("/")) return null;
+
+  let topSlashIdx = -1;
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (depth === 0 && ch === "/") {
+      if (topSlashIdx !== -1) return null;
+      topSlashIdx = i;
+    } else if (depth === 0 && (ch === "+" || (ch === "-" && i > 0 && i !== topSlashIdx + 1))) {
+      return null;
+    }
+  }
+  if (depth !== 0 || topSlashIdx <= 0 || topSlashIdx >= s.length - 1) {
+    return null;
+  }
+
+  const numRaw = s.slice(0, topSlashIdx);
+  const denRaw = s.slice(topSlashIdx + 1);
+  const numPart = canonicalizeRationalPart(numRaw);
+  const denPart = canonicalizeRationalPart(denRaw);
+  if (!numPart || !denPart) return null;
+
+  const combinedSign = numPart.sign * denPart.sign;
+  return `${combinedSign < 0 ? "-" : "+"}${numPart.body}///${denPart.body}`;
+}
+
 export function isFadedStepAnswerCorrect(
   studentInput: string,
   canonicalAnswer: string,
@@ -1605,6 +1944,18 @@ export function isFadedStepAnswerCorrect(
       return true;
     }
     if (/[a-zA-Z]/.test(cTrim) && /\([^()]*[+-][^()]*\)/.test(cTrim)) {
+      return false;
+    }
+  }
+
+  // 6b. Commutative & sign-normalized algebraic fraction equivalence (Wave 3E)
+  const canonicalRational = parseRationalCanonical(cTrim);
+  if (canonicalRational !== null) {
+    const studentRational = parseRationalCanonical(effectiveStudent);
+    if (studentRational !== null && studentRational === canonicalRational) {
+      return true;
+    }
+    if (/[a-zA-Z]/.test(cTrim)) {
       return false;
     }
   }
@@ -2023,6 +2374,140 @@ function deriveMultiLineStepGuide(
         "Line 2: Final completely factorised product",
       ],
       placeholder: "e.g.\n2(x^2 + 5x + 6)\n2(x + 3)(x + 2)",
+    };
+  }
+
+  // Wave 3E: Grade 9 Algebraic Fractions multi-step working (simplify, multiply/divide, monomial & binomial LCD)
+  if (bundle.node_id === "gr9_alg_010") {
+    const steps = Math.max(2, bundle.expected_arity || 2);
+    return {
+      expectedSteps: steps,
+      mode: "algebraic_fraction_steps",
+      targetVar: "",
+      instructionLabel:
+        "one simplification step per line (use brackets around numerators and denominators)",
+      hints:
+        steps >= 3
+          ? [
+              "Line 1: Extract HCF or apply the sign-change rule",
+              "Line 2: Factorise numerator and denominator completely",
+              "Line 3: Cancel common factors (final simplified fraction)",
+            ]
+          : [
+              "Line 1: Factorise numerator and denominator completely",
+              "Line 2: Cancel common factors (final simplified fraction)",
+            ],
+      placeholder:
+        steps >= 3
+          ? "e.g.\n2(x^2 - 9)/(2(x - 3))\n(2(x + 3)(x - 3))/(2(x - 3))\nx + 3"
+          : "e.g.\n((x + 3)(x - 2))/((x - 2)(x + 1))\n(x + 3)/(x + 1)",
+    };
+  }
+
+  if (bundle.node_id === "gr9_alg_011") {
+    const steps = Math.max(2, bundle.expected_arity || 2);
+    const taskId = (bundle.task_id || "").toLowerCase();
+    const lowPrompt = (bundle.prompt_sa_latex || "").toLowerCase();
+    const isDivision =
+      taskId.includes("div") ||
+      lowPrompt.includes("\\div") ||
+      lowPrompt.includes("÷") ||
+      lowPrompt.includes("divide");
+    if (isDivision) {
+      return {
+        expectedSteps: steps,
+        mode: "algebraic_fraction_steps",
+        targetVar: "",
+        instructionLabel:
+          "one step per line (invert and multiply, factorise, then cancel)",
+        hints:
+          steps >= 3
+            ? [
+                "Line 1: Invert the second fraction and change ÷ to ×",
+                "Line 2: Factorise all numerators and denominators completely",
+                "Line 3: Cancel common factors (final simplified fraction)",
+              ]
+            : [
+                "Line 1: Invert the second fraction, change ÷ to ×, and factorise",
+                "Line 2: Cancel common factors (final simplified fraction)",
+              ],
+        placeholder:
+          steps >= 3
+            ? "e.g.\n(x^2 - 4)/(3x) * (6x^2)/(x + 2)\n((x + 2)(x - 2))/(3x) * (6x^2)/(x + 2)\n2x(x - 2)"
+            : "e.g.\n((x + 2)(x - 2))/(3x) * (6x^2)/(x + 2)\n2x(x - 2)",
+      };
+    }
+    return {
+      expectedSteps: steps,
+      mode: "algebraic_fraction_steps",
+      targetVar: "",
+      instructionLabel:
+        "one step per line (factorise completely before cancelling common factors)",
+      hints:
+        steps >= 3
+          ? [
+              "Line 1: Factorise all numerators and denominators completely",
+              "Line 2: Cancel common factors across numerators and denominators",
+              "Line 3: Write the final simplified fraction",
+            ]
+          : [
+              "Line 1: Factorise all numerators and denominators completely",
+              "Line 2: Cancel common factors (final simplified fraction)",
+            ],
+      placeholder:
+        "e.g.\n((x + 2)(x - 2))/(2x) * (4x)/(x - 2)\n2(x + 2)",
+    };
+  }
+
+  if (bundle.node_id === "gr9_alg_012") {
+    const steps = Math.max(2, bundle.expected_arity || 2);
+    return {
+      expectedSteps: steps,
+      mode: "algebraic_fraction_steps",
+      targetVar: "",
+      instructionLabel:
+        "one step per line (rewrite over the LCD, combine numerators, simplify)",
+      hints:
+        steps >= 3
+          ? [
+              "Line 1: Rewrite each fraction over the Lowest Common Denominator (LCD)",
+              "Line 2: Combine numerators over the LCD (watch negative signs)",
+              "Line 3: Expand, collect like terms, and simplify (final fraction)",
+            ]
+          : [
+              "Line 1: Combine numerators over the Lowest Common Denominator (LCD)",
+              "Line 2: Collect like terms and simplify (final fraction)",
+            ],
+      placeholder:
+        steps >= 3
+          ? "e.g.\n(3(x + 1))/(6x) - (2(x - 2))/(6x)\n(3x + 3 - 2x + 4)/(6x)\n(x + 7)/(6x)"
+          : "e.g.\n(3(x + 1) - 2(x - 2))/(6x)\n(x + 7)/(6x)",
+    };
+  }
+
+  if (bundle.node_id === "gr9_alg_013") {
+    const steps = Math.max(2, bundle.expected_arity || 2);
+    return {
+      expectedSteps: steps,
+      mode: "algebraic_fraction_steps",
+      targetVar: "",
+      instructionLabel:
+        "one step per line (use outer brackets around factored denominators, e.g. ((x + 2)(x - 1)))",
+      hints:
+        steps >= 3
+          ? [
+              "Line 1: Combine numerators over the binomial LCD",
+              "Line 2: Expand the numerator carefully (watch minus signs)",
+              "Line 3: Collect like terms and keep the denominator factorised",
+            ]
+          : [
+              "Line 1: Combine numerators over the binomial LCD",
+              "Line 2: Expand, collect like terms (keep denominator factorised)",
+            ],
+      placeholder:
+        steps >= 3
+          ? "e.g.\n(2(x - 1) + 3(x + 2))/((x + 2)(x - 1))\n(2x - 2 + 3x + 6)/((x + 2)(x - 1))\n(5x + 4)/((x + 2)(x - 1))"
+          : "e.g.\n(2(x - 1) + 3(x + 2))/((x + 2)(x - 1))\n(5x + 4)/((x + 2)(x - 1))",
     };
   }
 
@@ -3649,7 +4134,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           lines.length > 0 &&
           multiLineGuide?.mode !== "pattern_rule" &&
           multiLineGuide?.mode !== "algebraic_steps" &&
-          multiLineGuide?.mode !== "factorisation_steps"
+          multiLineGuide?.mode !== "factorisation_steps" &&
+          multiLineGuide?.mode !== "algebraic_fraction_steps"
         ) {
           const last = lines[lines.length - 1];
           const isBareConstant = /^-?\d+(?:,\d+)?(?:\/-?\d+)?$/.test(last);
@@ -4603,6 +5089,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               bundle.node_id
                             )
                               ? "Type completely factorised product (e.g. 3x(x + 2))..."
+                              : ["gr9_alg_010", "gr9_alg_011", "gr9_alg_012", "gr9_alg_013"].includes(
+                                  bundle.node_id
+                                )
+                              ? "Type simplified fraction (e.g. (x + 3)/(x - 2))..."
                               : "Type expression for the box above (e.g. 5^7)..."
                           }
                           autoComplete="off"
@@ -5526,7 +6016,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         )}
 
                         {/* =======================================================
-                            WIDGET 5: multi_line_steps (gr9_exp_004, gr9_pat_002, gr9_fnc_001, gr9_alg_002/003/005/007/008/009)
+                            WIDGET 5: multi_line_steps (gr9_exp_004, gr9_pat_002, gr9_fnc_001, gr9_alg_002/003/005/007-013)
                            ======================================================= */}
                         {uiInputType === "multi_line_steps" && multiLineGuide && (
                           <div
@@ -5699,6 +6189,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                     ? "Type simplified ratio (e.g. 3:5)..."
                                     : bundle.grading_mode === "currency_rounded"
                                     ? "Type Rand amount (e.g. 1 250,00)..."
+                                    : ["gr9_alg_010", "gr9_alg_011", "gr9_alg_012", "gr9_alg_013"].includes(
+                                        bundle.node_id
+                                      )
+                                    ? "Type simplified fraction (e.g. (x + 3)/(x - 2))..."
                                     : "Type your mathematical expression..."
                                 }
                                 autoComplete="off"
@@ -5747,7 +6241,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                   <span className="font-bold mr-1">
                                     Hint {i + 1}:
                                   </span>
-                                  <SaLatexMath content={h} />
+                                  <SaLatexMath content={sanitizeLatexForSaMath(h)} />
                                 </li>
                               ))}
                             </ol>

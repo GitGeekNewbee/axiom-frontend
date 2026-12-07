@@ -107,6 +107,27 @@ export const BLUEPRINT_NODE_METADATA: Record<
     topic: "Factorisation",
     term: 2,
   },
+  gr9_alg_010: {
+    title: "Simplifying Algebraic Fractions by Factorisation",
+    topic: "Algebraic Fractions",
+    term: 2,
+  },
+  gr9_alg_011: {
+    title: "Multiplying and Dividing Algebraic Fractions",
+    topic: "Algebraic Fractions",
+    term: 2,
+  },
+  gr9_alg_012: {
+    title: "Adding and Subtracting Algebraic Fractions: Monomial Denominators",
+    topic: "Algebraic Fractions",
+    term: 2,
+  },
+  gr9_alg_013: {
+    title:
+      "Adding and Subtracting Algebraic Fractions: Simple Binomial Denominators",
+    topic: "Algebraic Fractions",
+    term: 2,
+  },
 };
 
 const BLUEPRINT_STRAND_FALLBACKS: Record<string, string> = {
@@ -127,6 +148,17 @@ export function resolveBlueprintTopic(bp: CompiledBlueprintSummary): string {
   if (nodeMeta?.topic) return nodeMeta.topic;
   const prefix = BLUEPRINT_TOPIC_ORDER.find((p) => bp.node_id.startsWith(p));
   return (prefix && BLUEPRINT_TOPIC_FALLBACKS[prefix]) || "Grade 9 CAPS";
+}
+
+export function resolveBlueprintTerm(bp: CompiledBlueprintSummary): number {
+  if (bp.term && bp.term > 0) return bp.term;
+  return BLUEPRINT_NODE_METADATA[bp.node_id]?.term ?? 0;
+}
+
+export function resolveBlueprintTitle(bp: CompiledBlueprintSummary): string {
+  const raw = bp.title?.trim();
+  if (raw) return raw;
+  return BLUEPRINT_NODE_METADATA[bp.node_id]?.title ?? bp.node_id;
 }
 
 export function formatStrandLabel(raw?: string | null, nodeId?: string): string {
@@ -162,7 +194,7 @@ export function sortBlueprintsCanonical(
     const ra = rank(a.node_id);
     const rb = rank(b.node_id);
     if (ra !== rb) return ra - rb;
-    return a.node_id.localeCompare(b.node_id);
+    return a.node_id.localeCompare(b.node_id, undefined, { numeric: true });
   });
 }
 
@@ -266,7 +298,11 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
   const sortedBlueprints = sortBlueprintsCanonical(blueprints);
   const allTopicGroups = groupBlueprintsByTopic(sortedBlueprints);
   const blueprintTerms = Array.from(
-    new Set(sortedBlueprints.map((bp) => bp.term).filter((t) => t > 0))
+    new Set(
+      sortedBlueprints
+        .map((bp) => resolveBlueprintTerm(bp))
+        .filter((t) => t > 0)
+    )
   ).sort((a, b) => a - b);
   const blueprintTermRangeLabel =
     blueprintTerms.length > 1
@@ -276,7 +312,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
       : "CAPS";
   const blueprintTitleById: Record<string, string> = {};
   for (const bp of sortedBlueprints) {
-    blueprintTitleById[bp.node_id] = bp.title;
+    blueprintTitleById[bp.node_id] = resolveBlueprintTitle(bp);
   }
   const visibleTopicGroups =
     blueprintTopicFilter === "ALL"
@@ -1028,6 +1064,8 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                         {group.nodes.map((bp) => {
                           const pct = localProgressByNode[bp.node_id] || 0;
                           const isMastered = pct >= 100;
+                          const effectiveTerm = resolveBlueprintTerm(bp);
+                          const effectiveTitle = resolveBlueprintTitle(bp);
                           const calcAllowed =
                             bp.calculator_policy?.toLowerCase() === "allowed";
                           const isMultiPart =
@@ -1095,13 +1133,13 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                                     isSlate ? "text-slate-100" : "text-slate-900"
                                   }`}
                                 >
-                                  {bp.title}
+                                  {effectiveTitle}
                                 </h4>
 
                                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
-                                  {bp.term > 0 && (
+                                  {effectiveTerm > 0 && (
                                     <>
-                                      <span>Term {bp.term}</span>
+                                      <span>Term {effectiveTerm}</span>
                                       <span>·</span>
                                     </>
                                   )}
@@ -1155,7 +1193,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                                   </span>
                                 ) : (
                                   <span className="text-[11px] font-semibold text-emerald-500">
-                                    Term {bp.term || 1} Entry Node
+                                    Term {effectiveTerm || 1} Entry Node
                                   </span>
                                 )}
                                 <button
