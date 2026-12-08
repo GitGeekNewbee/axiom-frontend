@@ -115,6 +115,7 @@ export interface GeneratedProblemBundle {
   streak_reset_policy?: "hard_reset" | "soft_decrement" | string | null;
   task_id?: string | null;
   part_grading_modes?: string[] | null;
+  part_labels?: string[] | null;
   variable_ledger?: string[] | null;
   solution_steps_sa_latex?: string[] | null;
 }
@@ -246,17 +247,44 @@ function findMatchingOpenBrace(str: string, closeIdx: number): number {
   return -1;
 }
 
+function findMatchingOpenBracket(str: string, closeIdx: number): number {
+  if (str[closeIdx] !== "]") return -1;
+  let depth = 0;
+  for (let i = closeIdx; i >= 0; i--) {
+    if (str[i] === "]") depth++;
+    else if (str[i] === "[") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 function hasMatchingOuterParens(str: string): boolean {
   if (!str.startsWith("(") || !str.endsWith(")")) return false;
   return findMatchingCloseParen(str, 0) === str.length - 1;
+}
+
+function hasTopLevelAddSub(str: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === "(" || ch === "{" || ch === "[") depth++;
+    else if (ch === ")" || ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && i > 0 && (ch === "+" || ch === "-")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function hasTopLevelAddSubBeforeSlash(str: string, slashIdx: number): boolean {
   let depth = 0;
   for (let i = 0; i < slashIdx; i++) {
     const ch = str[i];
-    if (ch === "(" || ch === "{") depth++;
-    else if (ch === ")" || ch === "}") depth = Math.max(0, depth - 1);
+    if (ch === "(" || ch === "{" || ch === "[") depth++;
+    else if (ch === ")" || ch === "}" || ch === "]") depth = Math.max(0, depth - 1);
     else if (depth === 0 && (ch === "+" || (ch === "-" && i > 0))) {
       return true;
     }
@@ -288,8 +316,8 @@ function hasTopLevelBinaryOpAfterSlash(str: string, slashIdx: number): boolean {
 
   for (let i = slashIdx + 1; i < str.length; i++) {
     const ch = str[i];
-    if (ch === "(" || ch === "{") depth++;
-    else if (ch === ")" || ch === "}") depth = Math.max(0, depth - 1);
+    if (ch === "(" || ch === "{" || ch === "[") depth++;
+    else if (ch === ")" || ch === "}" || ch === "]") depth = Math.max(0, depth - 1);
     else if (depth === 0) {
       if (
         ch === "+" ||
@@ -385,6 +413,12 @@ function convertBalancedInlineFractions(expr: string, depth: number = 0): string
         pos = openIdx - 1;
         continue;
       }
+      if (ch === "]") {
+        const openIdx = findMatchingOpenBracket(cur, pos);
+        if (openIdx === -1) break;
+        pos = openIdx - 1;
+        continue;
+      }
       if (ch === "}") {
         const openBrace = findMatchingOpenBrace(cur, pos);
         if (openBrace === -1) break;
@@ -443,8 +477,20 @@ function convertBalancedInlineFractions(expr: string, depth: number = 0): string
       searchFrom = slashIdx + 1;
       continue;
     }
+    let leadingMinus = false;
     if (hasMatchingOuterParens(numContent)) {
       numContent = numContent.slice(1, -1).trim();
+    }
+    if (
+      numContent.startsWith("-") &&
+      (hasMatchingOuterParens(numContent.slice(1).trim()) ||
+        !hasTopLevelAddSub(numContent))
+    ) {
+      leadingMinus = true;
+      numContent = numContent.slice(1).trim();
+      if (hasMatchingOuterParens(numContent)) {
+        numContent = numContent.slice(1, -1).trim();
+      }
     }
 
     const convNum = numContent.includes("/")
@@ -454,7 +500,7 @@ function convertBalancedInlineFractions(expr: string, depth: number = 0): string
       ? convertBalancedInlineFractions(denContent, depth + 1)
       : denContent;
 
-    const replacement = `\\dfrac{${convNum}}{${convDen || "\\square"}}`;
+    const replacement = `${leadingMinus ? "-" : ""}\\dfrac{${convNum}}{${convDen || "\\square"}}`;
     cur = cur.slice(0, numStart) + replacement + cur.slice(denEnd);
     searchFrom = numStart + replacement.length;
   }
@@ -521,9 +567,12 @@ function convertExpressionToLatex(seg: string): string {
     let num = s.slice(0, slashIdx).trim();
     let den = s.slice(slashIdx + 1).trim();
     let leadingMinus = false;
+    if (hasMatchingOuterParens(num)) {
+      num = num.slice(1, -1).trim();
+    }
     if (
       num.startsWith("-") &&
-      hasMatchingOuterParens(num.slice(1).trim())
+      (hasMatchingOuterParens(num.slice(1).trim()) || !hasTopLevelAddSub(num))
     ) {
       leadingMinus = true;
       num = num.slice(1).trim();
@@ -543,6 +592,9 @@ function convertExpressionToLatex(seg: string): string {
     // (2(x - 2))/((x + 1)(x - 2)) + (3(x + 1))/((x + 1)(x - 2)), and 1/2x - 4.
     s = convertBalancedInlineFractions(s);
   }
+
+  // Normalize any explicit LaTeX negative monomial fraction `\frac{-5}{2}` -> `-\dfrac{5}{2}`
+  s = s.replace(/\\d?frac\{\s*-([^{}+-]+)\s*\}\{/g, "-\\dfrac{$1}{");
 
   s = s.replace(/\*/g, " \\cdot ");
   s = s.replace(/\bpi\b/g, "\\pi");
@@ -582,23 +634,55 @@ function formatRelationOperatorLatex(op: string): string {
 }
 
 function convertSingleSegmentToLatex(seg: string): string {
-  const s = seg.trim();
+  let s = seg.trim();
   if (!s) return "";
-  // Split equations and inequalities on relation operators (=, <=, >=, ≤, ≥, <, >)
-  // so each operand converts cleanly (e.g. 3^x = 1/3^2, 9<sqrt(98)<10, x<=5, x>=3/2)
+
+  let prefix = "";
+  const thereforeMatch = s.match(/^(?:∴|\\therefore\b|therefore\b)\s*/i);
+  if (thereforeMatch) {
+    prefix = "\\therefore\\; ";
+    s = s.slice(thereforeMatch[0].length).trim();
+    if (!s) return "\\therefore";
+  }
+
+  // Split same-line SA quadratic or compound restriction clauses joined by "or" / "and"
+  // e.g. "2x + 1 = 0 or x - 3 = 0", "∴ x = -1/2 or x = 3", "x ≠ 2 and x ≠ -3"
+  const logicalSplit = s.split(
+    /(?:\s*\\text\{\s*(or|and)\s*\}\s*|\s+\b(or|and)\b\s+)/i
+  );
+  if (logicalSplit.length > 1) {
+    const renderedParts: string[] = [];
+    for (let i = 0; i < logicalSplit.length; i += 3) {
+      const clause = (logicalSplit[i] || "").trim();
+      if (clause) {
+        renderedParts.push(convertSingleSegmentToLatex(clause));
+      }
+      const conj = (logicalSplit[i + 1] || logicalSplit[i + 2] || "").toLowerCase();
+      if (conj) {
+        renderedParts.push(`\\;\\text{${conj}}\\;`);
+      }
+    }
+    return `${prefix}${renderedParts.join(" ").trim()}`;
+  }
+
+  // Split equations and inequalities on relation operators (=, !=, ≠, <=, >=, ≤, ≥, <, >)
+  // so each operand converts cleanly (e.g. 3^x = 1/3^2, 9<sqrt(98)<10, x<=5, x>=3/2, x≠2)
   // without swallowing relation symbols into fractions.
   const parts = s.split(RELATION_OPERATOR_SPLIT_RE);
   if (parts.length > 1) {
-    return parts
-      .map((part, idx) =>
-        idx % 2 === 1
-          ? formatRelationOperatorLatex(part)
-          : convertExpressionToLatex(part)
-      )
-      .filter((piece) => piece.length > 0)
-      .join(" ");
+    return (
+      prefix +
+      parts
+        .map((part, idx) =>
+          idx % 2 === 1
+            ? formatRelationOperatorLatex(part)
+            : convertExpressionToLatex(part)
+        )
+        .filter((piece) => piece.length > 0)
+        .join(" ")
+    );
   }
-  return convertExpressionToLatex(s);
+  return prefix + convertExpressionToLatex(s);
 }
 
 export function rawInputToPreviewLatex(raw: string): string {
@@ -626,24 +710,93 @@ function buildDynamicFadedPromptLatex(
   fadedStatus: "IDLE" | "CORRECT" | "INCORRECT",
   canonicalAnswer: string
 ): string {
-  const effectiveRaw =
-    fadedStatus === "CORRECT" ? studentInput || canonicalAnswer : studentInput;
-  const previewTex = rawInputToPreviewLatex(effectiveRaw);
+  let effectiveRaw = (
+    fadedStatus === "CORRECT" ? studentInput || canonicalAnswer : studentInput
+  ).trim();
+  if (!effectiveRaw) {
+    return templateLatex;
+  }
+
+  const colorHex = fadedStatus === "CORRECT" ? "#047857" : "#4f46e5";
+  const squareMatches = templateLatex.match(/\\square/g) || [];
+  const stripVarAssign = (raw: string) => {
+    const cleaned = raw
+      .trim()
+      .replace(/^\$+|\$+$/g, "")
+      .replace(/^(?:∴|\\therefore|therefore)\s*/i, "")
+      .trim();
+    const leadMatch = cleaned.match(/^[a-zA-Z]\s*=\s*(.+)$/);
+    if (leadMatch) return leadMatch[1].trim();
+    const trailMatch = cleaned.match(/^(.+?)\s*=\s*[a-zA-Z]$/);
+    if (trailMatch) return trailMatch[1].trim();
+    return cleaned;
+  };
+
+  // Multi-box templates (e.g. `$\therefore x = \square \text{ or } x = \square$`)
+  if (squareMatches.length > 1) {
+    const cleaned = effectiveRaw
+      .replace(/^\$+|\$+$/g, "")
+      .replace(/^(?:∴|\\therefore|therefore)\s*/i, "")
+      .trim();
+    const orParts = cleaned
+      .split(/\s*(?:\\text\{\s*or\s*\}|\bor\b)\s*/i)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const parts =
+      orParts.length >= 2
+        ? orParts
+        : cleaned.includes(";")
+        ? cleaned
+            .split(";")
+            .map((p) => p.trim())
+            .filter(Boolean)
+        : [cleaned];
+    const hasVarEqBeforeSquare = /[a-zA-Z]\s*=\s*\\square/.test(templateLatex);
+    let idx = 0;
+    return templateLatex.replace(/\\square/g, () => {
+      const part = parts[idx] ?? "";
+      idx++;
+      if (!part) return "\\square";
+      const normalized = hasVarEqBeforeSquare ? stripVarAssign(part) : part;
+      const tex = isPlainProseToken(normalized)
+        ? `\\text{${normalized}}`
+        : rawInputToPreviewLatex(normalized);
+      return tex ? `\\textcolor{${colorHex}}{\\mathbf{${tex}}}` : "\\square";
+    });
+  }
+
+  if (/\\therefore|∴/.test(templateLatex)) {
+    effectiveRaw = effectiveRaw
+      .replace(/^(?:∴|\\therefore|therefore)\s*/i, "")
+      .trim();
+  }
+
+  // Avoid duplicate "x = x = 4" preview when template already has "x = \square"
+  if (/[a-zA-Z]\s*=\s*\\square/.test(templateLatex)) {
+    const orParts = effectiveRaw.split(/\s*(?:\\text\{\s*or\s*\}|\bor\b)\s*/i);
+    if (orParts.length >= 2) {
+      const firstRoot = stripVarAssign(orParts[0]);
+      const rest = orParts
+        .slice(1)
+        .map((p) => p.trim())
+        .join(" or ");
+      effectiveRaw = `${firstRoot} or ${rest}`;
+    } else {
+      effectiveRaw = stripVarAssign(effectiveRaw);
+    }
+  }
+
+  const previewTex = isPlainProseToken(effectiveRaw)
+    ? `\\text{${effectiveRaw}}`
+    : rawInputToPreviewLatex(effectiveRaw);
 
   if (!previewTex) {
     return templateLatex;
   }
 
-  if (fadedStatus === "CORRECT") {
-    return templateLatex.replace(
-      /\\square/g,
-      `\\textcolor{#047857}{\\mathbf{${previewTex}}}`
-    );
-  }
-
   return templateLatex.replace(
     /\\square/g,
-    `\\textcolor{#4f46e5}{\\mathbf{${previewTex}}}`
+    `\\textcolor{${colorHex}}{\\mathbf{${previewTex}}}`
   );
 }
 
@@ -672,6 +825,10 @@ interface SaLatexMathProps {
   displayMode?: boolean;
 }
 
+const KATEX_SHARED_MACROS: Record<string, string> = {
+  "\\cancelto": "\\cancel{#2}^{#1}",
+};
+
 export const SaLatexMath: React.FC<SaLatexMathProps> = ({
   content,
   className = "",
@@ -698,6 +855,7 @@ export const SaLatexMath: React.FC<SaLatexMathProps> = ({
             throwOnError: false,
             strict: "ignore",
             trust: true,
+            macros: { ...KATEX_SHARED_MACROS },
           });
           return {
             key: idx,
@@ -762,6 +920,7 @@ export const SaLatexMath: React.FC<SaLatexMathProps> = ({
 type MultiLineStepMode =
   | "equation_x"
   | "equation_n"
+  | "quadratic_steps"
   | "pattern_rule"
   | "inverse_ops"
   | "algebraic_steps"
@@ -838,6 +997,37 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
             title: "Insert Bracketed Fraction ( )/ ( )",
             snippet: "()/()",
             offset: 1,
+          },
+        ]
+      : equationMode === "quadratic_steps"
+      ? [
+          {
+            labelLatex: "$=$",
+            ariaLabel: "Insert Equals Sign",
+            title: "Insert Equals Sign (=)",
+            snippet: " = ",
+            offset: 3,
+          },
+          {
+            labelLatex: `$${targetVar} =$`,
+            ariaLabel: `Insert Root Prefix ${targetVar} equals`,
+            title: `Insert Root Prefix (${targetVar} = )`,
+            snippet: `${targetVar} = `,
+            offset: targetVar.length + 3,
+          },
+          {
+            labelLatex: "$\\text{or}$",
+            ariaLabel: "Insert or",
+            title: "Insert 'or' between quadratic equations/roots",
+            snippet: " or ",
+            offset: 4,
+          },
+          {
+            labelLatex: "$\\therefore$",
+            ariaLabel: "Insert Therefore (∴)",
+            title: "Insert Therefore symbol (∴)",
+            snippet: "∴ ",
+            offset: 2,
           },
         ]
       : equationMode === "algebraic_steps" ||
@@ -949,6 +1139,13 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
       snippet: ">=",
       offset: 2,
     },
+    {
+      labelLatex: "$\\neq$",
+      ariaLabel: "Insert Not Equal To (≠)",
+      title: "Insert Not Equal To (≠)",
+      snippet: "≠",
+      offset: 1,
+    },
   ];
 
   return (
@@ -980,11 +1177,15 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
 interface LiveMathPreviewBadgeProps {
   rawInput: string;
   dark?: boolean;
+  compact?: boolean;
+  testId?: string;
 }
 
 const LiveMathPreviewBadge: React.FC<LiveMathPreviewBadgeProps> = ({
   rawInput,
   dark = false,
+  compact = false,
+  testId,
 }) => {
   const previewLatex = useMemo(
     () => rawInputToPreviewLatex(rawInput),
@@ -1001,6 +1202,7 @@ const LiveMathPreviewBadge: React.FC<LiveMathPreviewBadgeProps> = ({
         throwOnError: true,
         strict: "ignore",
         trust: true,
+        macros: { ...KATEX_SHARED_MACROS },
       });
       return { ok: true as const, html };
     } catch {
@@ -1012,23 +1214,28 @@ const LiveMathPreviewBadge: React.FC<LiveMathPreviewBadgeProps> = ({
 
   return (
     <div
-      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-sm ${
+      data-testid={testId}
+      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border ${
+        compact ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm"
+      } ${
         dark
           ? "border-indigo-700/60 bg-indigo-950/50"
           : "border-indigo-100 bg-indigo-50/40"
       }`}
     >
       <span
-        className={`text-xs font-semibold tracking-wide shrink-0 ${
+        className={`${
+          compact ? "text-[11px]" : "text-xs"
+        } font-semibold tracking-wide shrink-0 ${
           dark ? "text-indigo-300" : "text-indigo-700"
         }`}
       >
-        Live Math Preview:
+        {compact ? "Preview:" : "Live Math Preview:"}
       </span>
       <div
-        className={`min-w-0 max-w-full overflow-x-auto text-base font-medium px-2 ${
-          dark ? "text-slate-100" : "text-slate-900"
-        }`}
+        className={`min-w-0 max-w-full overflow-x-auto overflow-y-hidden py-2 leading-normal whitespace-nowrap font-medium px-1.5 ${
+          compact ? "text-sm" : "text-base"
+        } ${dark ? "text-slate-100" : "text-slate-900"}`}
       >
         {rendered.ok ? (
           <span
@@ -1053,18 +1260,48 @@ const LiveMathPreviewBadge: React.FC<LiveMathPreviewBadgeProps> = ({
 interface LiveMultiLineMathPreviewProps {
   rawInput: string;
   expectedSteps: number;
+  minSteps?: number;
+  maxSteps?: number;
   mode?: MultiLineStepMode;
   targetVar?: string;
+  acceptBareFinal?: boolean;
   dark?: boolean;
+}
+
+function isSolvedVarAssignment(expr: string, targetVar: string): boolean {
+  const cleaned = expr.trim();
+  const eqIdx = cleaned.indexOf("=");
+  if (eqIdx === -1 || cleaned.indexOf("=", eqIdx + 1) !== -1) return false;
+  const lhs = cleaned.slice(0, eqIdx).trim();
+  const rhs = cleaned.slice(eqIdx + 1).trim();
+  if (!lhs || !rhs) return false;
+  const varRe = new RegExp(`^[a-zA-Z]$`);
+  const hasVarIn = (side: string, v: string) =>
+    new RegExp(`(?<![a-zA-Z\\\\])${v}(?![a-zA-Z])`, "i").test(
+      side.replace(/\\(?:sqrt|pi|frac|dfrac|text\{[^}]*\})/gi, "")
+    );
+  if (varRe.test(lhs) && (!targetVar || lhs.toLowerCase() === targetVar.toLowerCase())) {
+    return !hasVarIn(rhs, lhs);
+  }
+  if (varRe.test(rhs) && (!targetVar || rhs.toLowerCase() === targetVar.toLowerCase())) {
+    return !hasVarIn(lhs, rhs);
+  }
+  return false;
 }
 
 const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
   rawInput,
   expectedSteps,
+  minSteps,
+  maxSteps,
   mode = "equation_x",
   targetVar = "x",
+  acceptBareFinal = false,
   dark = false,
 }) => {
+  const resolvedMin = Math.max(2, minSteps ?? expectedSteps);
+  const resolvedMax = Math.max(resolvedMin + 2, maxSteps ?? expectedSteps + 2);
+
   const parsedLines = useMemo(() => {
     const rawLines = rawInput
       .replace(/\r\n/g, "\n")
@@ -1072,13 +1309,59 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
       .map((l) => l.trim())
       .filter(Boolean);
 
+    const finalVar = targetVar || (mode === "equation_n" ? "n" : "x");
+
     return rawLines.map((line, idx) => {
       const cleaned = line.replace(/^\$+|\$+$/g, "").trim();
-      const eqCount = (cleaned.match(/(?<![<>!=])=(?!=)/g) || []).length;
-      const isFinalPosition =
-        rawLines.length >= expectedSteps && idx === rawLines.length - 1;
-      const hasExplicitVarEq =
-        /^[a-zA-Z]\s*=\s*.+$/.test(cleaned) || /^.+\s*=\s*[a-zA-Z]$/.test(cleaned);
+      const cleanedNoTherefore = cleaned
+        .replace(/^(?:∴|\\therefore\b|therefore\b)\s*/i, "")
+        .trim();
+      const isLastLine = idx === rawLines.length - 1;
+      const isRestrictionLine = /(!=|≠|\\neq|\\ne(?![a-zA-Z]))/.test(
+        cleanedNoTherefore
+      );
+      const orBranches = cleanedNoTherefore
+        .split(/(?:\s*\\text\{\s*or\s*\}\s*|\s+\bor\b\s+)/i)
+        .map((b) => b.trim())
+        .filter(Boolean);
+      const isOrLine = orBranches.length >= 2;
+      const eqCount = (cleanedNoTherefore.match(/(?<![<>!=])=(?!=)/g) || [])
+        .length;
+      const maxBranchEqCount = isOrLine
+        ? Math.max(
+            ...orBranches.map(
+              (b) => (b.match(/(?<![<>!=])=(?!=)/g) || []).length
+            )
+          )
+        : eqCount;
+
+      const hasSolvedSingleVarEq =
+        !isOrLine &&
+        !isRestrictionLine &&
+        isSolvedVarAssignment(cleanedNoTherefore, finalVar);
+      const hasSolvedDualRoots =
+        isOrLine &&
+        orBranches.every((b) => isSolvedVarAssignment(b, finalVar));
+      const isBareRationalFinal =
+        /^-?(?:\(\s*-?\d+(?:[.,]\d+)?\s*\)|\d+(?:[.,]\d+)?)(?:\s*\/\s*-?(?:\(\s*-?\d+\s*\)|\d+))?$/.test(
+          cleanedNoTherefore
+        );
+
+      const isEquationLikeMode =
+        mode === "equation_x" ||
+        mode === "equation_n" ||
+        mode === "inverse_ops" ||
+        mode === "quadratic_steps";
+
+      const isFinalPosition = isEquationLikeMode
+        ? isLastLine &&
+          (hasSolvedDualRoots ||
+            hasSolvedSingleVarEq ||
+            (acceptBareFinal &&
+              isBareRationalFinal &&
+              rawLines.length >= resolvedMin))
+        : rawLines.length >= resolvedMin && isLastLine;
+
       const tex = convertSingleSegmentToLatex(cleaned).replace(
         /(\d)[.,](?=\d)/g,
         "$1{,}"
@@ -1094,6 +1377,7 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
             throwOnError: true,
             strict: "ignore",
             trust: true,
+            macros: { ...KATEX_SHARED_MACROS },
           });
           ok = true;
         } catch {
@@ -1102,8 +1386,15 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
       }
 
       let note: { text: string; tone: "warn" | "ok" } | null = null;
-      if (eqCount > 1) {
-        note = { text: "Keep strictly one = per line", tone: "warn" };
+      if (maxBranchEqCount > 1) {
+        note = {
+          text: isOrLine
+            ? "Keep strictly one = in each 'or' branch"
+            : "Keep strictly one = per line",
+          tone: "warn",
+        };
+      } else if (isRestrictionLine && isEquationLikeMode) {
+        note = { text: "Domain restriction", tone: "ok" };
       } else if (mode === "algebraic_fraction_steps") {
         if (isFinalPosition) {
           note = { text: "Final simplified fraction", tone: "ok" };
@@ -1120,13 +1411,13 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
         if (isFinalPosition) {
           note = { text: "Final rule", tone: "ok" };
         } else if (idx === 0) {
-          if (/^d\s*=\s*.+$/i.test(cleaned)) {
+          if (/^d\s*=\s*.+$/i.test(cleanedNoTherefore)) {
             note = { text: "Constant diff (d)", tone: "ok" };
           } else if (eqCount === 0) {
             note = { text: "Write as d = ...", tone: "warn" };
           }
         } else if (idx === 1) {
-          if (/^c\s*=\s*.+$/i.test(cleaned)) {
+          if (/^c\s*=\s*.+$/i.test(cleanedNoTherefore)) {
             note = { text: "Constant term (c)", tone: "ok" };
           } else if (eqCount === 0) {
             note = { text: "Write as c = ...", tone: "warn" };
@@ -1134,23 +1425,33 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
         } else if (eqCount === 0) {
           note = { text: "Write as an equation (LHS = RHS)", tone: "warn" };
         }
-      } else {
-        const finalVar = targetVar || (mode === "equation_n" ? "n" : "x");
-        if (!isFinalPosition && eqCount === 0) {
-          note = { text: "Write as an equation (LHS = RHS)", tone: "warn" };
-        } else if (isFinalPosition && !hasExplicitVarEq) {
+      } else if (isOrLine) {
+        const allBranchesHaveEq = orBranches.every(
+          (b) => (b.match(/(?<![<>!=])=(?!=)/g) || []).length === 1
+        );
+        if (hasSolvedDualRoots) {
+          note = { text: "Final roots", tone: "ok" };
+        } else if (allBranchesHaveEq) {
+          note = { text: "Split equations", tone: "ok" };
+        } else {
           note = {
-            text: `Tip: write final line as ${finalVar} = ...`,
+            text: "Write an equation on each side of 'or'",
             tone: "warn",
           };
-        } else if (isFinalPosition && hasExplicitVarEq) {
+        }
+      } else {
+        if (isFinalPosition && hasSolvedSingleVarEq) {
           note = { text: `Final ${finalVar} = ...`, tone: "ok" };
+        } else if (isFinalPosition && acceptBareFinal && isBareRationalFinal) {
+          note = { text: "Final value accepted", tone: "ok" };
+        } else if (eqCount === 0 && !isBareRationalFinal) {
+          note = { text: "Write as an equation (LHS = RHS)", tone: "warn" };
         }
       }
 
-      return { idx, isFinalPosition, ok, html, note };
+      return { idx, isFinalPosition, isRestrictionLine, ok, html, note };
     });
-  }, [rawInput, expectedSteps, mode, targetVar]);
+  }, [rawInput, resolvedMin, mode, targetVar, acceptBareFinal]);
 
   if (parsedLines.length === 0) return null;
 
@@ -1172,7 +1473,8 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
           Live Multi-Step Preview:
         </span>
         <span className="text-[11px] font-medium text-slate-400 tabular-nums">
-          {parsedLines.length} / {expectedSteps} lines
+          {parsedLines.length} {parsedLines.length === 1 ? "line" : "lines"} ·{" "}
+          {resolvedMin}–{resolvedMax} lines typical
         </span>
       </div>
 
@@ -1186,21 +1488,29 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
                 : "border-slate-200/80 bg-white/90 text-slate-900"
             }`}
           >
-            <div className="flex items-baseline gap-2 min-w-0 flex-1 overflow-x-auto max-w-full">
+            <div className="flex items-center gap-2 min-w-0 flex-1 overflow-x-auto overflow-y-hidden max-w-full py-1.5 leading-normal">
               <span
-                className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${
+                className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
                   row.isFinalPosition
                     ? dark
                       ? "bg-emerald-950 text-emerald-300 border border-emerald-700/70"
                       : "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                    : row.isRestrictionLine
+                    ? dark
+                      ? "bg-sky-950 text-sky-300 border border-sky-700/70"
+                      : "bg-sky-50 text-sky-700 border border-sky-200"
                     : dark
                     ? "bg-slate-800 text-indigo-300"
                     : "bg-indigo-50 text-indigo-700"
                 }`}
               >
-                {row.isFinalPosition ? "Final" : `Step ${row.idx + 1}`}
+                {row.isFinalPosition
+                  ? "Final"
+                  : row.isRestrictionLine
+                  ? "Restriction"
+                  : `Step ${row.idx + 1}`}
               </span>
-              <div className="min-w-0 text-sm sm:text-base font-medium">
+              <div className="min-w-0 text-sm sm:text-base font-medium whitespace-nowrap">
                 {row.ok && row.html ? (
                   <span
                     suppressHydrationWarning
@@ -1567,6 +1877,7 @@ function normalizeChoiceLabel(raw: string): string {
   return raw
     .trim()
     .replace(/^\$+|\$+$/g, "")
+    .replace(/\\(?:text|textrm|mathrm)\{([^{}]*)\}/g, "$1")
     .replace(/\\dfrac/g, "\\frac")
     .replace(/\\leq|≤|\\le(?![a-zA-Z])/g, "<=")
     .replace(/\\geq|≥|\\ge(?![a-zA-Z])/g, ">=")
@@ -1577,6 +1888,58 @@ function normalizeChoiceLabel(raw: string): string {
     .replace(/\s*(<=|>=|[<>])\s*/g, " $1 ")
     .trim()
     .toLowerCase();
+}
+
+function isPlainProseToken(inner: string): boolean {
+  const s = inner.trim();
+  if (!s) return false;
+  if (/[0-9=<>+\-*/^_\\{}()[\]|!]/.test(s)) return false;
+  // Multi-word English prose (e.g. "No Solution") or single English word >= 3 chars (e.g. "Undefined")
+  return /^[A-Za-z]{3,}(?:[\s,.;:–—'-]+[A-Za-z]+)*$/.test(s);
+}
+
+/**
+ * Formats single-select MCQ option labels so plain prose like "No Solution"
+ * (even if wrapped in `$No Solution$` or `$\text{No Solution}$`) renders as
+ * normal upright UI text, while mathematical labels like "$x = 4$" render via KaTeX.
+ */
+export function formatMcqOptionLabel(raw: string): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+
+  if (trimmed.includes("$")) {
+    const cleaned = trimmed.replace(/\$([^$]+)\$/g, (full, inner: string) => {
+      const innerTrim = inner.trim();
+      const pureTextCmd = innerTrim.match(
+        /^\\(?:text|textrm|mathrm)\{([^{}]*)\}$/
+      );
+      if (pureTextCmd) {
+        return pureTextCmd[1].trim();
+      }
+      if (isPlainProseToken(innerTrim)) {
+        return innerTrim;
+      }
+      return full;
+    });
+    return sanitizeLatexForSaMath(cleaned);
+  }
+
+  // No `$` delimiters present: keep plain prose untouched, wrap genuine math expressions.
+  if (isPlainProseToken(trimmed)) {
+    return trimmed;
+  }
+  if (/\\[a-zA-Z]+/.test(trimmed)) {
+    return sanitizeLatexForSaMath(`$${trimmed}$`);
+  }
+  if (
+    /[=<>^_]/.test(trimmed) ||
+    /^-?\d+\s*\/\s*-?\d+$/.test(trimmed) ||
+    /!=|<=|>=|≠|≤|≥/.test(trimmed)
+  ) {
+    const tex = convertSingleSegmentToLatex(trimmed);
+    return tex ? sanitizeLatexForSaMath(`$${tex}$`) : trimmed;
+  }
+  return trimmed;
 }
 
 function cleanFactorInput(raw: string): string {
@@ -1818,7 +2181,28 @@ function parseRationalCanonical(raw: string): string | null {
   const expanded = expandLatexFractionsToSlash(
     raw.trim().replace(/^\$+|\$+$/g, "")
   );
-  const s = cleanFactorInput(expanded);
+  let s = cleanFactorInput(expanded);
+  if (!s || !s.includes("/")) return null;
+
+  let outerSign: 1 | -1 = 1;
+  let unwrapGuard = 0;
+  while (unwrapGuard < 6) {
+    unwrapGuard++;
+    if (hasMatchingOuterParens(s)) {
+      s = s.slice(1, -1);
+      continue;
+    }
+    if (s.startsWith("-") && hasMatchingOuterParens(s.slice(1))) {
+      outerSign = outerSign === 1 ? -1 : 1;
+      s = s.slice(2, -1);
+      continue;
+    }
+    if (s.startsWith("+") && hasMatchingOuterParens(s.slice(1))) {
+      s = s.slice(2, -1);
+      continue;
+    }
+    break;
+  }
   if (!s || !s.includes("/")) return null;
 
   let topSlashIdx = -1;
@@ -1844,8 +2228,32 @@ function parseRationalCanonical(raw: string): string | null {
   const denPart = canonicalizeRationalPart(denRaw);
   if (!numPart || !denPart) return null;
 
-  const combinedSign = numPart.sign * denPart.sign;
+  const combinedSign = outerSign * numPart.sign * denPart.sign;
   return `${combinedSign < 0 ? "-" : "+"}${numPart.body}///${denPart.body}`;
+}
+
+function extractDualRootTokens(raw: string): [string, string] | null {
+  const cleaned = raw
+    .trim()
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/^(?:∴|\\therefore\b|therefore\b)\s*/i, "")
+    .trim();
+  if (!cleaned) return null;
+  const orSplit = cleaned
+    .split(/\s*(?:\\text\{\s*or\s*\}|\bor\b)\s*/i)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (orSplit.length === 2) {
+    return [orSplit[0], orSplit[1]];
+  }
+  const semiSplit = cleaned
+    .split(";")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (semiSplit.length === 2) {
+    return [semiSplit[0], semiSplit[1]];
+  }
+  return null;
 }
 
 export function isFadedStepAnswerCorrect(
@@ -1885,34 +2293,74 @@ export function isFadedStepAnswerCorrect(
     return false;
   }
 
+  // 2b. Dual-root quadratic faded step (order-independent `x = -5/2 or x = 4`, optional `∴`)
+  const cCleanedForOr = cTrim
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/^(?:∴|\\therefore\b|therefore\b)\s*/i, "")
+    .trim();
+  if (/(?:\\text\{\s*or\s*\}|\bor\b)/i.test(cCleanedForOr)) {
+    const cRoots = extractDualRootTokens(cTrim);
+    const sRoots = extractDualRootTokens(sTrim);
+    if (cRoots && sRoots) {
+      const directMatch =
+        isFadedStepAnswerCorrect(sRoots[0], cRoots[0], opts) &&
+        isFadedStepAnswerCorrect(sRoots[1], cRoots[1], opts);
+      const swappedMatch =
+        isFadedStepAnswerCorrect(sRoots[0], cRoots[1], opts) &&
+        isFadedStepAnswerCorrect(sRoots[1], cRoots[0], opts);
+      return directMatch || swappedMatch;
+    }
+    return false;
+  }
+
   // 3. Multi-part semicolon-separated faded answers (per_task / multi_part_inputs)
   if (cTrim.includes(";")) {
     const cParts = cTrim.split(";").map((p) => p.trim()).filter(Boolean);
     const sParts = sTrim.split(";").map((p) => p.trim()).filter(Boolean);
     if (cParts.length > 1 && sParts.length === cParts.length) {
-      const tol = mode === "currency_rounded" ? 0.02 + 1e-9 : 0.01 + 1e-9;
-      return cParts.every((cp, idx) => {
-        const sp = sParts[idx];
-        const sNum = parseSaNumericScalar(sp);
-        const cNum = parseSaNumericScalar(cp);
-        if (sNum !== null && cNum !== null) {
-          return Math.abs(sNum - cNum) <= tol;
-        }
-        return normalizeChoiceLabel(sp) === normalizeChoiceLabel(cp);
-      });
+      return cParts.every((cp, idx) =>
+        isFadedStepAnswerCorrect(sParts[idx], cp, opts)
+      );
     }
   }
 
-  // Strip optional leading "x = " / "n = " / "T_n = " / "T_5 = " / "= " when canonical faded answer is a bare value/expression
-  const effectiveStudent =
-    !cTrim.includes("=") &&
-    /^(?:T_\{?[a-zA-Z0-9]+\}?|[a-zA-Z])?\s*=\s*(.+)$/i.test(sTrim)
-      ? sTrim.replace(/^(?:T_\{?[a-zA-Z0-9]+\}?|[a-zA-Z])?\s*=\s*/i, "").trim()
-      : sTrim;
+  // Strip optional leading ∴ / \therefore and variable wrappers ("x = ", "= x")
+  let effectiveCanonical = cTrim
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/^(?:∴|\\therefore\b|therefore\b)\s*/i, "")
+    .trim();
+  let effectiveStudent = sTrim
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/^(?:∴|\\therefore\b|therefore\b)\s*/i, "")
+    .trim();
+  if (!effectiveCanonical.includes("=")) {
+    if (/^(?:T_\{?[a-zA-Z0-9]+\}?|[a-zA-Z])?\s*=\s*(.+)$/i.test(effectiveStudent)) {
+      effectiveStudent = effectiveStudent
+        .replace(/^(?:T_\{?[a-zA-Z0-9]+\}?|[a-zA-Z])?\s*=\s*/i, "")
+        .trim();
+    } else if (/^(.+?)\s*=\s*[a-zA-Z]$/i.test(effectiveStudent)) {
+      effectiveStudent = effectiveStudent
+        .replace(/\s*=\s*[a-zA-Z]$/i, "")
+        .trim();
+    }
+  } else {
+    // Canonical is "x = k" (e.g. "$x = -3/2$"): strip matching variable wrapper on both sides
+    const canonStripped = effectiveCanonical.replace(/^\$+|\$+$/g, "").trim();
+    const canonVarMatch = canonStripped.match(/^[a-zA-Z]\s*=\s*(.+)$/);
+    if (canonVarMatch) {
+      effectiveCanonical = canonVarMatch[1].trim();
+      const stuStripped = effectiveStudent.replace(/^\$+|\$+$/g, "").trim();
+      if (/^[a-zA-Z]\s*=\s*(.+)$/.test(stuStripped)) {
+        effectiveStudent = stuStripped.replace(/^[a-zA-Z]\s*=\s*/, "").trim();
+      } else if (/^(.+?)\s*=\s*[a-zA-Z]$/.test(stuStripped)) {
+        effectiveStudent = stuStripped.replace(/\s*=\s*[a-zA-Z]$/, "").trim();
+      }
+    }
+  }
 
   // 4. Currency / numeric rounded (strips R, spaces, trailing ,00 / .00, accepts , or .)
   const sNum = parseSaNumericScalar(effectiveStudent);
-  const cNum = parseSaNumericScalar(cTrim);
+  const cNum = parseSaNumericScalar(effectiveCanonical);
   if (sNum !== null && cNum !== null) {
     const tol =
       mode === "currency_rounded"
@@ -1926,43 +2374,49 @@ export function isFadedStepAnswerCorrect(
   // 5. Single-select MCQ / conceptual choice labels (also handles text classifications across tabs)
   if (
     ui === "single_select_mcq" ||
-    normalizeChoiceLabel(effectiveStudent) === normalizeChoiceLabel(cTrim)
+    normalizeChoiceLabel(effectiveStudent) === normalizeChoiceLabel(effectiveCanonical)
   ) {
     if (normalizeChoiceLabel(sTrim) === normalizeChoiceLabel(cTrim)) {
       return true;
     }
-    if (normalizeChoiceLabel(effectiveStudent) === normalizeChoiceLabel(cTrim)) {
+    if (
+      normalizeChoiceLabel(effectiveStudent) ===
+      normalizeChoiceLabel(effectiveCanonical)
+    ) {
       return true;
     }
   }
 
   // 6. Commutative factored-product equivalence (Wave 3D: HCF, grouping, DOTS, trinomials)
-  const canonicalFactored = parseFactoredProductCanonical(cTrim);
+  const canonicalFactored = parseFactoredProductCanonical(effectiveCanonical);
   if (canonicalFactored !== null) {
     const studentFactored = parseFactoredProductCanonical(effectiveStudent);
     if (studentFactored !== null && studentFactored === canonicalFactored) {
       return true;
     }
-    if (/[a-zA-Z]/.test(cTrim) && /\([^()]*[+-][^()]*\)/.test(cTrim)) {
+    if (
+      /[a-zA-Z]/.test(effectiveCanonical) &&
+      /\([^()]*[+-][^()]*\)/.test(effectiveCanonical)
+    ) {
       return false;
     }
   }
 
-  // 6b. Commutative & sign-normalized algebraic fraction equivalence (Wave 3E)
-  const canonicalRational = parseRationalCanonical(cTrim);
+  // 6b. Commutative & sign-normalized rational/fraction equivalence (Wave 3E & Wave 4A)
+  const canonicalRational = parseRationalCanonical(effectiveCanonical);
   if (canonicalRational !== null) {
     const studentRational = parseRationalCanonical(effectiveStudent);
     if (studentRational !== null && studentRational === canonicalRational) {
       return true;
     }
-    if (/[a-zA-Z]/.test(cTrim)) {
+    if (/[a-zA-Z]/.test(effectiveCanonical)) {
       return false;
     }
   }
 
   return (
     normalizeMathExpression(effectiveStudent) ===
-    normalizeMathExpression(canonicalAnswer)
+    normalizeMathExpression(effectiveCanonical)
   );
 }
 
@@ -2043,8 +2497,11 @@ function resolveUiInputType(bundle: GeneratedProblemBundle): UiInputType {
 
 interface MultiLineStepGuide {
   expectedSteps: number;
+  minSteps?: number;
+  maxSteps?: number;
   mode: MultiLineStepMode;
   targetVar: string;
+  acceptBareFinal?: boolean;
   instructionLabel: string;
   hints: string[];
   placeholder: string;
@@ -2528,6 +2985,177 @@ function deriveMultiLineStepGuide(
     };
   }
 
+  // Wave 4A: Grade 9 Algebraic Equations multi-step linear & variable-denominator solving
+  if (bundle.node_id === "gr9_equ_001") {
+    const taskId = (bundle.task_id || "").toLowerCase();
+    const lowPrompt = (bundle.prompt_sa_latex || "").toLowerCase();
+    const isNestedBrackets =
+      taskId === "solve_linear_nested_brackets" ||
+      lowPrompt.includes("nested brackets") ||
+      lowPrompt.includes("[");
+
+    if (isNestedBrackets) {
+      const steps = Math.max(4, bundle.expected_arity || 4);
+      return {
+        expectedSteps: steps,
+        mode: "equation_x",
+        targetVar: "x",
+        acceptBareFinal: true,
+        instructionLabel:
+          "one equation step per line (square [...] and round (...) brackets are interchangeable; final line accepts x = k, k = x, or k)",
+        hints: [
+          "Line 1: Expand the inner bracket inside [...] or (...)",
+          "Line 2: Collect like terms inside the outer bracket",
+          "Line 3: Expand the outer bracket and collect x-terms & constants",
+          "Line 4: Final solution (x = k, k = x, or bare k)",
+        ],
+        placeholder:
+          "e.g.\n2[3x - x - 4] = 12\n2(2x - 4) = 12\n4x = 20\nx = 5",
+      };
+    }
+
+    const steps = Math.max(2, bundle.expected_arity || 3);
+    return {
+      expectedSteps: steps,
+      mode: "equation_x",
+      targetVar: "x",
+      acceptBareFinal: true,
+      instructionLabel:
+        "strictly one = per line (final line accepts x = k, k = x, or k)",
+      hints:
+        steps === 2
+          ? [
+              "Line 1: Collect x-terms on one side and constants on the other",
+              "Line 2: Final solution (x = k, k = x, or bare k)",
+            ]
+          : steps === 3
+          ? [
+              "Line 1: Expand brackets carefully (watch minus signs)",
+              "Line 2: Collect x-terms on one side and constants on the other",
+              "Line 3: Final solution (x = k, k = x, or bare k)",
+            ]
+          : [
+              "Line 1: Expand inner brackets ([...] and (...) interchangeable)",
+              "Line 2: Simplify inside brackets or expand remaining brackets",
+              "Line 3: Collect x-terms on one side and constants on the other",
+              "Line 4: Final solution (x = k, k = x, or bare k)",
+            ],
+      placeholder:
+        steps === 2
+          ? "e.g.\n3x = 12\nx = 4"
+          : steps === 3
+          ? "e.g.\n2x + 6 = 5x - 9\n-3x = -15\nx = 5"
+          : "e.g.\n2[3x - x - 4] = 12\n2(2x - 4) = 12\n4x = 20\nx = 5",
+    };
+  }
+
+  if (bundle.node_id === "gr9_equ_002") {
+    const steps = Math.max(2, bundle.expected_arity || 3);
+    return {
+      expectedSteps: steps,
+      mode: "equation_x",
+      targetVar: "x",
+      acceptBareFinal: true,
+      instructionLabel:
+        "strictly one = per line (multiply every term by the LCD; final line accepts x = k, k = x, or k)",
+      hints:
+        steps === 2
+          ? [
+              "Line 1: Multiply every term by the LCD to clear fractions",
+              "Line 2: Final solution (x = k, k = x, or bare k)",
+            ]
+          : steps === 3
+          ? [
+              "Line 1: Multiply every term by the LCD (bracket numerators)",
+              "Line 2: Expand brackets and collect x-terms & constants",
+              "Line 3: Final solution (x = k, k = x, or bare k)",
+            ]
+          : [
+              "Line 1: Multiply every term by the LCD (including whole numbers)",
+              "Line 2: Expand brackets carefully (watch minus signs)",
+              "Line 3: Collect x-terms on one side and constants on the other",
+              "Line 4: Final solution (x = k, k = x, or bare k)",
+            ],
+      placeholder:
+        steps === 2
+          ? "e.g.\n3x + 4 = 19\nx = 5"
+          : steps === 3
+          ? "e.g.\n3(x + 2) - 2(x - 1) = 12\nx + 8 = 12\nx = 4"
+          : "e.g.\n3(x + 2) - 2(x - 1) = 12\n3x + 6 - 2x + 2 = 12\nx + 8 = 12\nx = 4",
+    };
+  }
+
+  if (bundle.node_id === "gr9_equ_003") {
+    const steps = Math.max(3, bundle.expected_arity || 3);
+    return {
+      expectedSteps: steps,
+      minSteps: Math.max(3, steps),
+      maxSteps: Math.max(5, steps + 2),
+      mode: "equation_x",
+      targetVar: "x",
+      acceptBareFinal: true,
+      instructionLabel:
+        "state the restriction on Line 1 (x ≠ ...), then one equation per line (final line accepts x = k, k = x, or k)",
+      hints:
+        steps <= 3
+          ? [
+              "Line 1: State the domain restriction (e.g. x ≠ 2)",
+              "Line 2: Multiply both sides by the variable LCD to clear denominators",
+              "Final line: Solve for x (x = k, k = x, or bare k; verify against restriction)",
+            ]
+          : [
+              "Line 1: State the domain restriction (e.g. x ≠ 2)",
+              "Line 2: Multiply every term by the variable LCD",
+              "Line 3: Expand and collect x-terms & constants",
+              "Final line: Solve for x (x = k, k = x, or bare k; verify against restriction)",
+            ],
+      placeholder:
+        steps <= 3
+          ? "e.g.\nx ≠ 2\n3(x - 2) = 12\nx = 6"
+          : "e.g.\nx ≠ 1\n2(x + 3) = 5(x - 1) - 1\n2x + 6 = 5x - 6\nx = 4",
+    };
+  }
+
+  if (bundle.node_id === "gr9_equ_004") {
+    const steps = Math.max(3, bundle.expected_arity || 4);
+    return {
+      expectedSteps: steps,
+      minSteps: Math.max(3, steps - 1),
+      maxSteps: Math.max(6, steps + 2),
+      mode: "quadratic_steps",
+      targetVar: "x",
+      acceptBareFinal: false,
+      instructionLabel:
+        "write standard/factored form = 0, then split factors with 'or' on the same line (e.g. 2x + 1 = 0 or x - 3 = 0)",
+      hints: [
+        "Line 1: Standard form = 0 (rearrange if needed)",
+        "Line 2: Factorise completely (e.g. (2x + 1)(x - 3) = 0)",
+        "Line 3: Zero-product rule (e.g. 2x + 1 = 0 or x - 3 = 0)",
+        "Final line: Both roots (e.g. ∴ x = -1/2 or x = 3)",
+      ],
+      placeholder:
+        "e.g.\n(2x + 1)(x - 3) = 0\n2x + 1 = 0 or x - 3 = 0\n∴ 2x = -1 or x = 3\n∴ x = -1/2 or x = 3",
+    };
+  }
+
+  if (bundle.node_id.startsWith("gr9_equ_")) {
+    const steps = Math.max(2, bundle.expected_arity || 3);
+    return {
+      expectedSteps: steps,
+      mode: "equation_x",
+      targetVar: "x",
+      acceptBareFinal: true,
+      instructionLabel:
+        "strictly one = per line (final line accepts x = k, k = x, or k)",
+      hints: [
+        `Write ${steps} equation steps (one per line)`,
+        "Strictly one '=' sign per line",
+        "End with x = k, k = x, or bare k",
+      ],
+      placeholder: "e.g.\n2x + 4 = 10\n2x = 6\nx = 3",
+    };
+  }
+
   switch (bundle.task_id) {
     case "exp_eq_basic_or_linear_exponent":
       if (expectedSteps === 2) {
@@ -2653,31 +3281,213 @@ interface MultiPartFieldMeta {
   letter: string;
   label: string;
   placeholder: string;
+  helperText?: string;
+  multiline?: boolean;
+  rows?: number;
+  expectedSteps?: number;
+  minSteps?: number;
+  maxSteps?: number;
   quickChoices?: string[];
   currencyPrefix?: boolean;
+  unitHint?: string;
+  showMathPreview?: boolean;
+}
+
+function resolveMultiPartArity(bundle: GeneratedProblemBundle): number {
+  if (bundle.expected_arity && bundle.expected_arity >= 2) {
+    return bundle.expected_arity;
+  }
+  if (bundle.part_grading_modes && bundle.part_grading_modes.length >= 2) {
+    return bundle.part_grading_modes.length;
+  }
+  return 2;
+}
+
+/**
+ * Extracts explicit `(a) ... (b) ...` clauses outside `$...$` math spans so
+ * parenthetical notes like `(... = 0)` or `$(x - 2)(x + 3) = 0$` are preserved.
+ */
+function extractPromptSubPartClauses(prompt: string): Record<string, string> {
+  const markers: { letter: string; start: number; contentStart: number }[] = [];
+  let inMath = false;
+  let mathDouble = false;
+
+  for (let i = 0; i < prompt.length; i++) {
+    const ch = prompt[i];
+    if (ch === "$" && prompt[i - 1] !== "\\") {
+      if (!inMath) {
+        inMath = true;
+        mathDouble = prompt[i + 1] === "$";
+        if (mathDouble) i++;
+      } else if (mathDouble && prompt[i + 1] === "$") {
+        inMath = false;
+        mathDouble = false;
+        i++;
+      } else if (!mathDouble) {
+        inMath = false;
+      }
+      continue;
+    }
+    if (inMath) continue;
+
+    if (
+      (ch === "(" || (ch === "*" && prompt.startsWith("**(", i))) &&
+      (i === 0 || /[\s.;:,\n-]/.test(prompt[i - 1]))
+    ) {
+      const slice = prompt.slice(i);
+      const m = slice.match(/^(?:\*\*)?\(([a-f])\)(?:\*\*)?\s+/i);
+      if (m) {
+        const letter = m[1].toLowerCase();
+        if (!markers.some((existing) => existing.letter === letter)) {
+          markers.push({
+            letter,
+            start: i,
+            contentStart: i + m[0].length,
+          });
+        }
+        i += m[0].length - 1;
+      }
+    }
+  }
+
+  const out: Record<string, string> = {};
+  for (let idx = 0; idx < markers.length; idx++) {
+    const cur = markers[idx];
+    const nextStart =
+      idx + 1 < markers.length ? markers[idx + 1].start : prompt.length;
+    const rawSlice = prompt.slice(cur.contentStart, nextStart);
+    const cleaned = rawSlice
+      .replace(/\r?\n+/g, " ")
+      .replace(/^[,\s:;]+|[,\s.:;]+$/g, "")
+      .replace(/\band\s*$/i, "")
+      .replace(/^[,\s:;]+|[,\s.:;]+$/g, "")
+      .trim();
+    if (cleaned) {
+      out[cur.letter] = cleaned;
+    }
+  }
+  return out;
+}
+
+function detectWordProblemUnitHint(
+  label: string,
+  prompt: string,
+  ledger: string[]
+): string | undefined {
+  const lowLabel = label.toLowerCase();
+  const context = `${label} ${prompt} ${ledger.join(" ")}`.toLowerCase();
+
+  // Explicit unit in the part label itself
+  if (/\bcm\b|centimetre|centimeter/.test(lowLabel)) return "cm";
+  if (/\bmm\b|millimetre|millimeter/.test(lowLabel)) return "mm";
+  if (/\bkm\b|kilometre|kilometer/.test(lowLabel)) return "km";
+  if (/\byears?\b|\byrs?\b|\bage\b|\bold\b/.test(lowLabel)) return "years";
+  if (/\bmetres?\b|\bmeters?\b|\(\s*m\s*\)/.test(lowLabel)) return "m";
+
+  // Infer from dimension / age keywords combined with prompt/ledger unit context
+  if (
+    /\b(?:width|length|breadth|height|base|side|perimeter|radius|diameter)\b/.test(
+      lowLabel
+    )
+  ) {
+    if (/\bcm\b|centimetre|centimeter/.test(context)) return "cm";
+    if (/\bmm\b|millimetre|millimeter/.test(context)) return "mm";
+    if (/\bmetres?\b|\bmeters?\b|\d\s*\\text\{\s*m\s*\}/.test(context)) {
+      return "m";
+    }
+  }
+
+  if (/\b(?:age|older|younger|now|years?)\b/.test(lowLabel)) {
+    if (/\byears?\b|\byrs?\b|\bage\b/.test(context)) return "years";
+  }
+
+  return undefined;
+}
+
+function resolveWordProblemFinalLabels(
+  bundle: GeneratedProblemBundle,
+  finalCount: number,
+  ledgerUnknowns: string[]
+): string[] {
+  const taskId = (bundle.task_id || "").toLowerCase();
+  const prompt = bundle.prompt_sa_latex || "";
+  const ledger = bundle.variable_ledger || [];
+  const context = `${taskId} ${prompt} ${ledger.join(" ")}`.toLowerCase();
+
+  const nonEqLedgerUnknowns = ledgerUnknowns.filter(
+    (u) => !/\bequation\b|\bworking\b|\bsteps?\b/i.test(u)
+  );
+
+  // 1. Consecutive integers word problem
+  if (/consecutive|three\s+(?:consecutive\s+)?integers|all\s+three\s+integers/.test(context)) {
+    if (finalCount === 1) {
+      return ["All Three Integers (in full)"];
+    }
+    const defaults = [
+      "First Integer",
+      "Second Integer",
+      "Third Integer",
+    ];
+    return Array.from(
+      { length: finalCount },
+      (_, i) => nonEqLedgerUnknowns[i] || defaults[i] || `Integer ${i + 1}`
+    );
+  }
+
+  // 2. Rectangle / perimeter / dimension word problem
+  if (/rectangle|perimeter|breadth|\bwidth\b|\blength\b/.test(context)) {
+    const unit =
+      /\bmm\b|millimetre|millimeter/.test(context)
+        ? "mm"
+        : /\bmetres?\b|\bmeters?\b|\d\s*\\text\{\s*m\s*\}/.test(context)
+        ? "m"
+        : "cm";
+    if (finalCount === 1) {
+      if (/\blength\b/.test(context) && !/\bwidth\b|\bbreadth\b/.test(context)) {
+        return [`Length (${unit})`];
+      }
+      return [`Width (${unit})`];
+    }
+    return [`Width (${unit})`, `Length (${unit})`];
+  }
+
+  // 3. Age word problem
+  if (/\bage\b|\bages\b|parent|child|mother|father|son|daughter|years?\s+old/.test(context)) {
+    if (finalCount === 1) {
+      return ["Child's Current Age (years)"];
+    }
+    return ["Child's Current Age (years)", "Parent's Current Age (years)"];
+  }
+
+  // 4. Number word problem
+  if (/\bthe\s+number\b|\bunknown\s+number\b|\bnumber\b/.test(context) && finalCount === 1) {
+    return ["The Number"];
+  }
+
+  // 5. Contextual variable ledger unknowns (never generic "First Value" / "Second Value")
+  if (nonEqLedgerUnknowns.length >= finalCount) {
+    return nonEqLedgerUnknowns.slice(nonEqLedgerUnknowns.length - finalCount);
+  }
+
+  return finalCount === 1
+    ? ["The Number"]
+    : Array.from(
+        { length: finalCount },
+        (_, i) => nonEqLedgerUnknowns[i] || `Final Answer ${i + 1}`
+      );
 }
 
 function deriveMultiPartMeta(
   bundle: GeneratedProblemBundle
 ): MultiPartFieldMeta[] {
-  const count = Math.max(2, bundle.expected_arity || 2);
+  const count = resolveMultiPartArity(bundle);
   const prompt = bundle.prompt_sa_latex || "";
   const ledger = bundle.variable_ledger || [];
   const partModes = bundle.part_grading_modes || [];
+  const explicitPartLabels = bundle.part_labels || [];
 
-  // 1. Try extracting explicit "(a) ... (b) ..." clauses from the prompt.
-  const clauseRegex = /\(([a-f])\)\s*([^()]*?(?=(?:,\s*(?:and\s+)?\([a-f]\)|\.\s*\([a-f]\)|$)))/gi;
-  const promptClauses: Record<string, string> = {};
-  for (const m of prompt.matchAll(clauseRegex)) {
-    const letter = m[1].toLowerCase();
-    const text = m[2]
-      .replace(/^[,\s:;]+|[,\s.:;]+$/g, "")
-      .replace(/\band\s*$/i, "")
-      .trim();
-    if (text && !promptClauses[letter]) {
-      promptClauses[letter] = text;
-    }
-  }
+  // 1. Extract explicit "(a) ... (b) ..." clauses outside $...$ math spans.
+  const promptClauses = extractPromptSubPartClauses(prompt);
 
   // 2. Extract unknown ("= ?" or "-> ?") labels from the variable ledger.
   const ledgerUnknowns = ledger
@@ -2692,17 +3502,51 @@ function deriveMultiPartMeta(
     ? ledgerUnknowns.slice(ledgerUnknowns.length - count)
     : [];
 
+  const isWordProblemNode = bundle.node_id === "gr9_equ_005";
+  const isWordProblemThreeStage = isWordProblemNode && count >= 3;
+  const wordFinalLabels = isWordProblemNode
+    ? resolveWordProblemFinalLabels(
+        bundle,
+        isWordProblemThreeStage ? Math.max(1, count - 2) : Math.max(1, count - 1),
+        ledgerUnknowns
+      )
+    : [];
+
   return Array.from({ length: count }, (_, idx) => {
     const letter = String.fromCharCode(97 + idx); // a, b, c, d...
-    const rawLabel =
-      promptClauses[letter] ||
-      ledgerTail[idx] ||
-      (bundle.node_id === "gr9_rat_001"
-        ? `Share ${idx + 1}`
-        : `Part (${letter})`);
-
     const mode = partModes[idx] || bundle.grading_mode || "numeric_rounded";
+    const lowerMode = mode.toLowerCase();
+
+    const fallbackLabel =
+      bundle.node_id === "gr9_rat_001"
+        ? `Share ${idx + 1}`
+        : `Part (${letter})`;
+
+    let rawLabel: string;
+    if (explicitPartLabels[idx]?.trim()) {
+      rawLabel = explicitPartLabels[idx].trim();
+    } else if (isWordProblemNode) {
+      if (idx === 0) {
+        rawLabel = "Set Up the Equation";
+      } else if (isWordProblemThreeStage && idx === 1) {
+        rawLabel = "Solve Step by Step";
+      } else {
+        const finalIdx = isWordProblemThreeStage ? idx - 2 : idx - 1;
+        const hasFullPromptClauses =
+          Object.keys(promptClauses).length >= count &&
+          Boolean(promptClauses[letter]);
+        rawLabel =
+          (hasFullPromptClauses ? promptClauses[letter] : undefined) ||
+          wordFinalLabels[finalIdx] ||
+          ledgerTail[idx] ||
+          fallbackLabel;
+      }
+    } else {
+      rawLabel = promptClauses[letter] || ledgerTail[idx] || fallbackLabel;
+    }
+
     const lowerLabel = rawLabel.toLowerCase();
+
     const isCurrency =
       mode === "currency_rounded" ||
       (!partModes[idx] &&
@@ -2715,19 +3559,67 @@ function deriveMultiPartMeta(
     let placeholder = isCurrency
       ? "e.g. 1 250,00"
       : "Enter value (use , for decimals)";
+    let unitHint: string | undefined;
+    let helperText: string | undefined;
+    let multiline =
+      lowerMode.includes("multi_line") ||
+      lowerMode.includes("equation_steps") ||
+      lowerMode.includes("working_steps");
+    let rows: number | undefined;
+    let expectedSteps: number | undefined;
+    let minSteps: number | undefined;
+    let maxSteps: number | undefined;
+    let showMathPreview = false;
 
-    if (
+    if (isWordProblemNode) {
+      if (idx === 0) {
+        helperText = "Write a single equation in x that models the problem";
+        placeholder = "e.g. 2(x + 4) + 2x = 36";
+        showMathPreview = true;
+      } else if (
+        (isWordProblemThreeStage && idx === 1) ||
+        multiline ||
+        lowerLabel.includes("step by step") ||
+        lowerLabel.includes("show your working")
+      ) {
+        multiline = true;
+        rows = 4;
+        expectedSteps = 3;
+        minSteps = 2;
+        maxSteps = 5;
+        helperText =
+          "Write each balancing step on its own line (end with x = ...)";
+        placeholder =
+          "e.g.\n2x + 8 + 2x = 36\n4x + 8 = 36\n4x = 28\nx = 7";
+        showMathPreview = false;
+      } else if (
+        lowerLabel.includes("all three integers") ||
+        lowerLabel.includes("integers (in full)")
+      ) {
+        placeholder = "e.g. 14, 16, 18";
+        showMathPreview = false;
+      } else {
+        unitHint = detectWordProblemUnitHint(rawLabel, prompt, ledger);
+        placeholder = unitHint
+          ? `Enter numeric value (e.g. 12 — ${unitHint} optional)`
+          : "Enter numeric value (e.g. 12)";
+        showMathPreview = true;
+      }
+    } else if (
       lowerLabel.includes("surplus") ||
       lowerLabel.includes("deficit") ||
-      (bundle.task_id === "fin_budget_income_expenses_surplus" && idx === count - 1)
+      (bundle.task_id === "fin_budget_income_expenses_surplus" &&
+        idx === count - 1)
     ) {
       quickChoices = ["Surplus", "Deficit"];
       placeholder = "Type Surplus or Deficit";
     } else if (
       lowerLabel.includes("graph") ||
       lowerLabel.includes("shape") ||
-      bundle.task_id === "direct_prop_unit_conversion_and_graph" && idx === count - 1 ||
-      bundle.task_id === "indirect_prop_decimal_pressure_and_graph" && idx === count - 1
+      (bundle.task_id === "direct_prop_unit_conversion_and_graph" &&
+        idx === count - 1) ||
+      (bundle.task_id === "indirect_prop_decimal_pressure_and_graph" &&
+        idx === count - 1)
     ) {
       quickChoices = ["Straight line", "Hyperbola"];
       placeholder = "e.g. Straight line or Hyperbola";
@@ -2737,8 +3629,16 @@ function deriveMultiPartMeta(
       letter,
       label: rawLabel,
       placeholder,
+      helperText,
+      multiline,
+      rows,
+      expectedSteps,
+      minSteps,
+      maxSteps,
       quickChoices,
-      currencyPrefix: isCurrency && !quickChoices,
+      currencyPrefix: isCurrency && !quickChoices && !multiline,
+      unitHint,
+      showMathPreview: !quickChoices && !multiline && showMathPreview,
     };
   });
 }
@@ -2804,10 +3704,59 @@ const CalculatorPolicyBadge: React.FC<{
   );
 };
 
+function splitVariableLedgerEntry(
+  line: string
+): { lhs: string; rhs: string } | null {
+  let inMath = false;
+  let mathDouble = false;
+  let colonIdx = -1;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "$" && line[i - 1] !== "\\") {
+      if (!inMath) {
+        inMath = true;
+        mathDouble = line[i + 1] === "$";
+        if (mathDouble) i++;
+      } else if (mathDouble && line[i + 1] === "$") {
+        inMath = false;
+        mathDouble = false;
+        i++;
+      } else if (!mathDouble) {
+        inMath = false;
+      }
+      continue;
+    }
+    if (inMath) continue;
+
+    if (line.startsWith("->", i)) {
+      const lhs = line.slice(0, i).trim();
+      const rhs = line.slice(i + 2).trim();
+      if (lhs && rhs) return { lhs, rhs };
+    }
+    if (ch === "=") {
+      const lhs = line.slice(0, i).trim();
+      const rhs = line.slice(i + 1).trim();
+      if (lhs && rhs) return { lhs, rhs };
+    }
+    if (ch === ":" && colonIdx === -1) {
+      colonIdx = i;
+    }
+  }
+
+  if (colonIdx !== -1) {
+    const lhs = line.slice(0, colonIdx).trim();
+    const rhs = line.slice(colonIdx + 1).trim();
+    if (lhs && rhs) return { lhs, rhs };
+  }
+  return null;
+}
+
 const VariableLedgerCard: React.FC<{
   entries: string[];
   dark?: boolean;
-}> = ({ entries, dark = false }) => {
+  className?: string;
+}> = ({ entries, dark = false, className = "" }) => {
   if (!entries || entries.length === 0) return null;
 
   return (
@@ -2818,11 +3767,11 @@ const VariableLedgerCard: React.FC<{
         dark
           ? "border-indigo-800/70 bg-slate-800/75 text-slate-100"
           : "border-indigo-200/80 bg-indigo-50/40 text-slate-900"
-      }`}
+      } ${className}`}
     >
       <div className="flex items-center justify-between gap-2 border-b border-current/10 pb-1.5">
         <span
-          className={`text-[11px] font-bold tracking-wider uppercase ${
+          className={`text-xs font-bold tracking-wide ${
             dark ? "text-indigo-300" : "text-indigo-700"
           }`}
         >
@@ -2835,35 +3784,40 @@ const VariableLedgerCard: React.FC<{
       <dl className="divide-y divide-current/10 text-xs">
         {entries.map((rawLine, idx) => {
           const line = sanitizeLatexForSaMath(rawLine);
-          const sepMatch = line.match(/^(.*?)\s*(=|->)\s*(.+)$/);
-          if (!sepMatch) {
+          const split = splitVariableLedgerEntry(line);
+          if (!split) {
             return (
               <div key={idx} className="py-1.5">
                 <SaLatexMath content={line} />
               </div>
             );
           }
-          const lhs = sepMatch[1].trim();
-          const rhs = sepMatch[3].trim();
+          const { lhs, rhs } = split;
           const isUnknown = rhs.includes("?");
+          const plainRhs = rhs.replace(/\$+/g, "").replace(/\\text\{[^}]*\}/g, "").trim();
+          const keepRhsNoWrap = plainRhs.length <= 28;
+          const plainLhs = lhs.replace(/\$+/g, "").trim();
+          const keepLhsNoWrap = plainLhs.length <= 10;
           return (
             <div
               key={idx}
               className="flex items-baseline justify-between gap-3 py-1.5"
             >
               <dt
-                className={`font-semibold ${
-                  dark ? "text-slate-300" : "text-slate-600"
-                }`}
+                className={`min-w-0 font-semibold ${
+                  keepLhsNoWrap ? "whitespace-nowrap" : ""
+                } ${dark ? "text-slate-300" : "text-slate-600"}`}
               >
                 <SaLatexMath content={lhs} />
               </dt>
               <dd
-                className={`text-right font-mono font-semibold ${
+                className={`text-right font-semibold ${
+                  keepRhsNoWrap ? "shrink-0 whitespace-nowrap" : "min-w-0"
+                } ${
                   isUnknown
                     ? dark
-                      ? "rounded bg-amber-950/70 px-1.5 py-0.5 text-amber-300 border border-amber-700/60"
-                      : "rounded bg-amber-100/80 px-1.5 py-0.5 text-amber-900 border border-amber-300/70"
+                      ? "rounded bg-amber-950/70 px-1.5 py-0.5 font-mono text-amber-300 border border-amber-700/60"
+                      : "rounded bg-amber-100/80 px-1.5 py-0.5 font-mono text-amber-900 border border-amber-300/70"
                     : dark
                     ? "text-indigo-200"
                     : "text-indigo-950"
@@ -2895,7 +3849,7 @@ const WorkedSolutionStepsCard: React.FC<{
       }`}
     >
       <span
-        className={`block text-[11px] font-bold tracking-wider uppercase ${
+        className={`block text-xs font-bold tracking-wide ${
           dark ? "text-emerald-300" : "text-emerald-700"
         }`}
       >
@@ -3125,16 +4079,27 @@ const NodeProgressHeader: React.FC<NodeProgressHeaderProps> = ({
             data-testid="mastery-streak-indicator"
             title={
               streakResetPolicy === "soft_decrement"
-                ? `Complete ${kpQuestionsTarget} multi-part scenarios in a row (soft decrement on miss).`
+                ? `Complete ${kpQuestionsTarget} multi-part scenarios in a row (soft decrement: −1 on miss instead of resetting to 0).`
                 : `Complete ${kpQuestionsTarget} consecutive unassisted questions to master this stage.`
             }
-            className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-bold tabular-nums ${
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-bold tabular-nums ${
               dark
                 ? "border-slate-700 bg-slate-800 text-indigo-300"
                 : "border-slate-200 bg-slate-50 text-indigo-700"
             }`}
           >
-            Streak: {effectiveStreakNow} / {kpQuestionsTarget}
+            <span>
+              Streak: {effectiveStreakNow} / {kpQuestionsTarget}
+            </span>
+            {streakResetPolicy === "soft_decrement" && (
+              <span
+                className={`font-semibold ${
+                  dark ? "text-emerald-300" : "text-emerald-700"
+                }`}
+              >
+                · Soft (−1)
+              </span>
+            )}
           </span>
           <span
             className={`text-xs font-semibold ${
@@ -3474,8 +4439,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const [selectedMcqOptionId, setSelectedMcqOptionId] = useState("");
   const [selectedMcqLabel, setSelectedMcqLabel] = useState("");
   const [multiPartValues, setMultiPartValues] = useState<string[]>(() =>
-    Array(Math.max(2, bundle.expected_arity || 2)).fill("")
+    Array(resolveMultiPartArity(bundle)).fill("")
   );
+  const [activeMultiPartIdx, setActiveMultiPartIdx] = useState<number>(0);
   const [selectedReasonCode, setSelectedReasonCode] = useState<string>("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitResult, setSubmitResult] =
@@ -3520,13 +4486,21 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const practiceInputRef = useRef<HTMLInputElement | null>(null);
   const practiceTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lowerBoundInputRef = useRef<HTMLInputElement | null>(null);
-  const firstMultiPartRef = useRef<HTMLInputElement | null>(null);
+  const firstMultiPartRef = useRef<
+    HTMLInputElement | HTMLTextAreaElement | null
+  >(null);
+  const multiPartInputRefs = useRef<
+    (HTMLInputElement | HTMLTextAreaElement | null)[]
+  >([]);
   const nextProblemBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const problemKey = [
     learnerId,
     bundle.problem_instance_id ?? "",
     bundle.node_id,
+    bundle.task_id ?? "",
+    uiInputType,
+    bundle.expected_arity ?? "",
     bundle.cognitive_level,
     effectiveSeed,
     bundle.prompt_sa_latex,
@@ -3597,7 +4571,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     setUpperBound("");
     setSelectedMcqOptionId("");
     setSelectedMcqLabel("");
-    setMultiPartValues(Array(Math.max(2, bundle.expected_arity || 2)).fill(""));
+    setMultiPartValues(Array(resolveMultiPartArity(bundle)).fill(""));
+    setActiveMultiPartIdx(0);
     setSelectedReasonCode("");
     setReasonQuery("");
     setSubmitResult(null);
@@ -4099,15 +5074,32 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           filledDisplay = fallbackLabel;
         }
       } else if (uiInputType === "multi_part_inputs") {
-        const expectedLen = Math.max(
-          multiPartFields.length,
-          data.canonical_answers.length
-        );
-        const formattedParts = Array.from({ length: expectedLen }, (_, idx) =>
-          formatSaDecimalInput(data.canonical_answers[idx] ?? "")
-        );
+        let sourceParts = data.canonical_answers || [];
+        if (sourceParts.length === 1 && sourceParts[0].includes(";")) {
+          sourceParts = sourceParts[0].split(";");
+        } else if (
+          sourceParts.length < multiPartFields.length &&
+          (data.raw_input || "").includes(";")
+        ) {
+          sourceParts = (data.raw_input || "").split(";");
+        }
+        const expectedLen = Math.max(multiPartFields.length, sourceParts.length);
+        const formattedParts = Array.from({ length: expectedLen }, (_, idx) => {
+          const rawPart = sourceParts[idx] ?? "";
+          if (multiPartFields[idx]?.multiline) {
+            return rawPart
+              .replace(/\r\n/g, "\n")
+              .split("\n")
+              .map((line) => formatSaDecimalInput(line))
+              .filter(Boolean)
+              .join("\n");
+          }
+          return formatSaDecimalInput(rawPart);
+        });
         setMultiPartValues(formattedParts);
-        filledDisplay = formattedParts.join("; ");
+        filledDisplay = formattedParts
+          .map((p) => p.replace(/\n/g, " / "))
+          .join("; ");
       } else if (uiInputType === "multi_line_steps") {
         let rawSourceLines =
           data.canonical_answers && data.canonical_answers.length > 1
@@ -4289,10 +5281,18 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         return selectedMcqLabel.trim();
       case "multi_part_inputs": {
         const expectedCount = multiPartFields.length;
-        const vals = Array.from(
-          { length: expectedCount },
-          (_, idx) => (multiPartValues[idx] ?? "").trim()
-        );
+        const vals = Array.from({ length: expectedCount }, (_, idx) => {
+          const raw = multiPartValues[idx] ?? "";
+          if (multiPartFields[idx]?.multiline) {
+            return raw
+              .replace(/\r\n/g, "\n")
+              .split("\n")
+              .map((line) => line.trim())
+              .filter(Boolean)
+              .join("\n");
+          }
+          return raw.trim();
+        });
         return vals.every((v) => v.length > 0) ? vals.join("; ") : "";
       }
       case "multi_line_steps": {
@@ -4360,6 +5360,58 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       snippet,
       offset
     );
+  };
+
+  const handleMultiPartToolbarInsert = (
+    snippet: string,
+    offset: number = snippet.length
+  ) => {
+    const targetIdx = Math.min(
+      Math.max(0, activeMultiPartIdx),
+      Math.max(0, multiPartFields.length - 1)
+    );
+    const el = multiPartInputRefs.current[targetIdx] ?? null;
+    const currentVal = multiPartValues[targetIdx] ?? "";
+
+    const start = el?.selectionStart ?? currentVal.length;
+    const end = el?.selectionEnd ?? currentVal.length;
+    const selectedText = currentVal.slice(start, end);
+
+    let nextValue: string;
+    let nextCursorPos: number;
+    if (selectedText && snippet === "()") {
+      nextValue =
+        currentVal.slice(0, start) +
+        `(${selectedText})` +
+        currentVal.slice(end);
+      nextCursorPos = start + selectedText.length + 2;
+    } else if (selectedText && snippet === "sqrt()") {
+      nextValue =
+        currentVal.slice(0, start) +
+        `sqrt(${selectedText})` +
+        currentVal.slice(end);
+      nextCursorPos = start + selectedText.length + 6;
+    } else {
+      nextValue =
+        currentVal.slice(0, start) + snippet + currentVal.slice(end);
+      nextCursorPos = start + offset;
+    }
+
+    setMultiPartValues((prev) => {
+      const copy = Array.from(
+        { length: multiPartFields.length },
+        (_, i) => prev[i] ?? ""
+      );
+      copy[targetIdx] = nextValue;
+      return copy;
+    });
+
+    if (el) {
+      setTimeout(() => {
+        el.focus();
+        el.setSelectionRange(nextCursorPos, nextCursorPos);
+      }, 0);
+    }
   };
 
   const currentRoundCorrect = Boolean(
@@ -4828,7 +5880,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
               ) : (
                 <>
               <div
-                className={`rounded-xl border px-4 py-3 text-base sm:text-lg font-medium mb-3 overflow-x-auto max-w-full ${
+                className={`rounded-xl border px-4 py-3.5 text-base sm:text-lg font-medium mb-3 overflow-x-auto overflow-y-hidden leading-normal max-w-full ${
                   isSlate
                     ? "bg-slate-800/80 border-slate-700 text-slate-100"
                     : "bg-slate-50/80 border-slate-200/70 text-slate-900"
@@ -5068,6 +6120,13 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       <MathInputToolbar
                         disabled={false}
                         dark={isSlate}
+                        showEquationTools={bundle.node_id === "gr9_equ_004"}
+                        equationMode={
+                          bundle.node_id === "gr9_equ_004"
+                            ? "quadratic_steps"
+                            : "equation_x"
+                        }
+                        targetVar="x"
                         onInsertSnippet={handleFadedToolbarInsert}
                       />
 
@@ -5093,6 +6152,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                   bundle.node_id
                                 )
                               ? "Type simplified fraction (e.g. (x + 3)/(x - 2))..."
+                              : bundle.node_id === "gr9_equ_004"
+                              ? "Type both roots (e.g. x = -5/2 or x = 4)..."
+                              : bundle.node_id.startsWith("gr9_equ_")
+                              ? "Type the value of x (e.g. 4 or -3/2)..."
                               : "Type expression for the box above (e.g. 5^7)..."
                           }
                           autoComplete="off"
@@ -5426,31 +6489,24 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   />
                 )}
 
-                <div
-                  className={
-                    bundle.variable_ledger && bundle.variable_ledger.length > 0
-                      ? "grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_16rem] gap-4 items-start"
-                      : "space-y-4"
-                  }
-                >
-                  <div className="space-y-4 min-w-0">
-                    <div
-                      className={`text-lg sm:text-xl font-medium py-0.5 overflow-x-auto max-w-full ${
-                        isSlate ? "text-slate-100" : "text-slate-900"
-                      }`}
-                    >
-                      <EalPrompt
-                        content={sanitizeLatexForSaMath(bundle.prompt_sa_latex)}
-                        tokens={proseTokens}
-                        dark={isSlate}
-                        onSelect={(t) => {
-                          setGlossaryToken(t);
-                          setIsNotebookCollapsed(false);
-                        }}
-                      />
-                    </div>
+                <div className="space-y-4">
+                  <div
+                    className={`text-lg sm:text-xl font-medium py-1 max-w-full ${
+                      isSlate ? "text-slate-100" : "text-slate-900"
+                    }`}
+                  >
+                    <EalPrompt
+                      content={sanitizeLatexForSaMath(bundle.prompt_sa_latex)}
+                      tokens={proseTokens}
+                      dark={isSlate}
+                      onSelect={(t) => {
+                        setGlossaryToken(t);
+                        setIsNotebookCollapsed(false);
+                      }}
+                    />
+                  </div>
 
-                    {bundle.proof_line_prompt && (
+                  {bundle.proof_line_prompt && (
                       <div
                         className={`space-y-2.5 rounded-xl p-3.5 border ${
                           isSlate
@@ -5541,7 +6597,17 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       </div>
                     )}
 
-                    <form onSubmit={handlePracticeSubmit} className="space-y-3">
+                  <div
+                    className={
+                      bundle.variable_ledger && bundle.variable_ledger.length > 0
+                        ? "grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_16rem] gap-4 items-start"
+                        : ""
+                    }
+                  >
+                    <form
+                      onSubmit={handlePracticeSubmit}
+                      className="space-y-3 min-w-0 order-last xl:order-first"
+                    >
                       <div className="space-y-2.5">
                         {/* =======================================================
                             WIDGET 1: multi_select_chips (gr9_num_001)
@@ -5824,9 +6890,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                     >
                                       {opt.option_id}
                                     </span>
-                                    <span className="min-w-0 flex-1 overflow-x-auto text-sm sm:text-base font-medium leading-snug">
+                                    <span className="min-w-0 flex-1 overflow-x-auto overflow-y-hidden py-0.5 text-sm sm:text-base font-medium leading-snug not-italic">
                                       <SaLatexMath
-                                        content={sanitizeLatexForSaMath(
+                                        content={formatMcqOptionLabel(
                                           opt.label_sa_latex
                                         )}
                                       />
@@ -5855,7 +6921,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         )}
 
                         {/* =======================================================
-                            WIDGET 4: multi_part_inputs (rat_001..004, fin_003, fin_006)
+                            WIDGET 4: multi_part_inputs (rat_001..004, fin_003, fin_006, gr9_equ_005)
                            ======================================================= */}
                         {uiInputType === "multi_part_inputs" && (
                           <div
@@ -5867,16 +6933,42 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                 isSlate ? "text-slate-400" : "text-slate-500"
                               }`}
                             >
-                              Complete every part below (use{" "}
-                              <code className="font-mono">,</code> or{" "}
-                              <code className="font-mono">.</code> for decimals):
+                              {bundle.node_id === "gr9_equ_005" ? (
+                                <>
+                                  Complete all {multiPartFields.length} parts in
+                                  order (Part (a): set up the equation in{" "}
+                                  <code className="font-mono">x</code>; Part (b):
+                                  solve step by step, one equation per line;
+                                  final part(s): state the contextual answer):
+                                </>
+                              ) : (
+                                <>
+                                  Complete every part below (use{" "}
+                                  <code className="font-mono">,</code> or{" "}
+                                  <code className="font-mono">.</code> for
+                                  decimals):
+                                </>
+                              )}
                             </p>
+
+                            {bundle.node_id === "gr9_equ_005" && (
+                              <MathInputToolbar
+                                disabled={isPracticeInputDisabled}
+                                dark={isSlate}
+                                showEquationTools
+                                equationMode="equation_x"
+                                targetVar="x"
+                                onInsertSnippet={handleMultiPartToolbarInsert}
+                              />
+                            )}
+
                             <div className="space-y-2.5">
                               {multiPartFields.map((field, idx) => {
                                 const val = multiPartValues[idx] ?? "";
                                 return (
                                   <div
                                     key={field.letter}
+                                    data-testid={`multipart-field-${idx + 1}`}
                                     className={`rounded-xl border p-3 space-y-1.5 ${
                                       isSlate
                                         ? "border-slate-700 bg-slate-800/60"
@@ -5908,49 +7000,163 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                         />
                                       </span>
                                     </label>
-                                    <div className="flex items-center gap-2">
-                                      {field.currencyPrefix && (
-                                        <span
-                                          className={`font-mono text-sm font-bold ${
-                                            isSlate
-                                              ? "text-slate-300"
-                                              : "text-slate-600"
-                                          }`}
-                                        >
-                                          R
-                                        </span>
-                                      )}
-                                      <input
-                                        ref={
-                                          idx === 0
-                                            ? firstMultiPartRef
-                                            : undefined
-                                        }
-                                        id={`multipart-input-${field.letter}`}
-                                        type="text"
-                                        value={val}
-                                        onChange={(e) => {
-                                          const nextVal = e.target.value;
-                                          setMultiPartValues((prev) => {
-                                            const copy = Array.from(
-                                              { length: multiPartFields.length },
-                                              (_, i) => prev[i] ?? ""
-                                            );
-                                            copy[idx] = nextVal;
-                                            return copy;
-                                          });
-                                        }}
-                                        disabled={isPracticeInputDisabled}
-                                        placeholder={field.placeholder}
-                                        autoComplete="off"
-                                        spellCheck={false}
-                                        className={`flex-1 rounded-xl border px-3 py-2 font-mono text-sm sm:text-base placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
+                                    {field.helperText && (
+                                      <p
+                                        className={`text-[11px] font-medium ${
                                           isSlate
-                                            ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-indigo-400 focus:ring-indigo-400/20 disabled:bg-slate-800 disabled:text-slate-400"
-                                            : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600 focus:ring-indigo-600/15 disabled:bg-slate-100 disabled:text-slate-500"
+                                            ? "text-slate-400"
+                                            : "text-slate-500"
                                         }`}
-                                      />
-                                    </div>
+                                      >
+                                        {field.helperText}
+                                      </p>
+                                    )}
+                                    {field.multiline ? (
+                                      <>
+                                        <textarea
+                                          ref={(node) => {
+                                            multiPartInputRefs.current[idx] =
+                                              node;
+                                            if (idx === 0) {
+                                              firstMultiPartRef.current = node;
+                                            }
+                                          }}
+                                          id={`multipart-input-${field.letter}`}
+                                          name={`submitted_part_${idx + 1}`}
+                                          rows={field.rows ?? 4}
+                                          value={val}
+                                          onFocus={() =>
+                                            setActiveMultiPartIdx(idx)
+                                          }
+                                          onChange={(e) => {
+                                            const nextVal = e.target.value;
+                                            setMultiPartValues((prev) => {
+                                              const copy = Array.from(
+                                                {
+                                                  length:
+                                                    multiPartFields.length,
+                                                },
+                                                (_, i) => prev[i] ?? ""
+                                              );
+                                              copy[idx] = nextVal;
+                                              return copy;
+                                            });
+                                          }}
+                                          onKeyDown={(e) => {
+                                            if (
+                                              (e.ctrlKey || e.metaKey) &&
+                                              e.key === "Enter" &&
+                                              canSubmitPractice &&
+                                              !isPracticeInputDisabled
+                                            ) {
+                                              e.preventDefault();
+                                              e.currentTarget.form?.requestSubmit();
+                                            }
+                                          }}
+                                          disabled={isPracticeInputDisabled}
+                                          placeholder={field.placeholder}
+                                          autoComplete="off"
+                                          spellCheck={false}
+                                          className={`w-full rounded-xl border px-3 py-2 font-mono text-sm sm:text-base leading-relaxed placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
+                                            isSlate
+                                              ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-indigo-400 focus:ring-indigo-400/20 disabled:bg-slate-800 disabled:text-slate-400"
+                                              : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600 focus:ring-indigo-600/15 disabled:bg-slate-100 disabled:text-slate-500"
+                                          }`}
+                                        />
+                                        {val.trim() && (
+                                          <LiveMultiLineMathPreview
+                                            rawInput={val}
+                                            expectedSteps={
+                                              field.expectedSteps ?? 3
+                                            }
+                                            minSteps={field.minSteps ?? 2}
+                                            maxSteps={field.maxSteps ?? 5}
+                                            mode="equation_x"
+                                            targetVar="x"
+                                            acceptBareFinal
+                                            dark={isSlate}
+                                          />
+                                        )}
+                                      </>
+                                    ) : (
+                                      <>
+                                        <div className="flex items-center gap-2">
+                                          {field.currencyPrefix && (
+                                            <span
+                                              className={`font-mono text-sm font-bold ${
+                                                isSlate
+                                                  ? "text-slate-300"
+                                                  : "text-slate-600"
+                                              }`}
+                                            >
+                                              R
+                                            </span>
+                                          )}
+                                          <input
+                                            ref={(node) => {
+                                              multiPartInputRefs.current[idx] =
+                                                node;
+                                              if (idx === 0) {
+                                                firstMultiPartRef.current =
+                                                  node;
+                                              }
+                                            }}
+                                            id={`multipart-input-${field.letter}`}
+                                            name={`submitted_part_${idx + 1}`}
+                                            type="text"
+                                            value={val}
+                                            onFocus={() =>
+                                              setActiveMultiPartIdx(idx)
+                                            }
+                                            onChange={(e) => {
+                                              const nextVal = e.target.value;
+                                              setMultiPartValues((prev) => {
+                                                const copy = Array.from(
+                                                  {
+                                                    length:
+                                                      multiPartFields.length,
+                                                  },
+                                                  (_, i) => prev[i] ?? ""
+                                                );
+                                                copy[idx] = nextVal;
+                                                return copy;
+                                              });
+                                            }}
+                                            disabled={isPracticeInputDisabled}
+                                            placeholder={field.placeholder}
+                                            autoComplete="off"
+                                            spellCheck={false}
+                                            className={`flex-1 rounded-xl border px-3 py-2 font-mono text-sm sm:text-base placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
+                                              isSlate
+                                                ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-indigo-400 focus:ring-indigo-400/20 disabled:bg-slate-800 disabled:text-slate-400"
+                                                : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600 focus:ring-indigo-600/15 disabled:bg-slate-100 disabled:text-slate-500"
+                                            }`}
+                                          />
+                                          {field.unitHint && (
+                                            <span
+                                              data-testid={`multipart-unit-hint-${idx + 1}`}
+                                              title={`Optional unit: ${field.unitHint}`}
+                                              className={`shrink-0 rounded-lg border px-2 py-1.5 text-xs font-semibold ${
+                                                isSlate
+                                                  ? "border-slate-700 bg-slate-900 text-slate-300"
+                                                  : "border-slate-200 bg-white text-slate-600"
+                                              }`}
+                                            >
+                                              {field.unitHint}
+                                            </span>
+                                          )}
+                                        </div>
+                                        {field.showMathPreview &&
+                                          val.trim() && (
+                                            <LiveMathPreviewBadge
+                                              rawInput={val}
+                                              dark={isSlate}
+                                              compact
+                                              testId={`multipart-preview-${field.letter}`}
+                                            />
+                                          )}
+                                      </>
+                                    )}
                                     {field.quickChoices && (
                                       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                                         <span className="text-[11px] text-slate-400">
@@ -6016,7 +7222,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         )}
 
                         {/* =======================================================
-                            WIDGET 5: multi_line_steps (gr9_exp_004, gr9_pat_002, gr9_fnc_001, gr9_alg_002/003/005/007-013)
+                            WIDGET 5: multi_line_steps (gr9_exp_004, gr9_pat_002, gr9_fnc_001, gr9_alg_002/003/005/007-013, gr9_equ_001-004)
                            ======================================================= */}
                         {uiInputType === "multi_line_steps" && multiLineGuide && (
                           <div
@@ -6036,7 +7242,19 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                     isSlate ? "text-indigo-300" : "text-indigo-700"
                                   }
                                 >
-                                  {multiLineGuide.expectedSteps} lines
+                                  {Math.max(
+                                    2,
+                                    multiLineGuide.minSteps ??
+                                      multiLineGuide.expectedSteps
+                                  )}
+                                  –
+                                  {Math.max(
+                                    (multiLineGuide.minSteps ??
+                                      multiLineGuide.expectedSteps) + 2,
+                                    multiLineGuide.maxSteps ??
+                                      multiLineGuide.expectedSteps + 2
+                                  )}{" "}
+                                  lines
                                 </strong>
                                 , {multiLineGuide.instructionLabel}):
                               </label>
@@ -6100,8 +7318,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                             <LiveMultiLineMathPreview
                               rawInput={practiceInput}
                               expectedSteps={multiLineGuide.expectedSteps}
+                              minSteps={multiLineGuide.minSteps}
+                              maxSteps={multiLineGuide.maxSteps}
                               mode={multiLineGuide.mode}
                               targetVar={multiLineGuide.targetVar}
+                              acceptBareFinal={multiLineGuide.acceptBareFinal}
                               dark={isSlate}
                             />
 
@@ -6141,23 +7362,41 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                 isSlate ? "text-slate-400" : "text-slate-500"
                               }`}
                             >
-                              South African CAPS notation (use{" "}
-                              <code
-                                className={`font-mono ${
-                                  isSlate ? "text-slate-200" : "text-slate-700"
-                                }`}
-                              >
-                                ,
-                              </code>{" "}
-                              for decimals and{" "}
-                              <code
-                                className={`font-mono ${
-                                  isSlate ? "text-slate-200" : "text-slate-700"
-                                }`}
-                              >
-                                ;
-                              </code>{" "}
-                              to separate multiple values):
+                              {bundle.task_id === "state_restriction_value" ||
+                              (bundle.node_id === "gr9_equ_003" &&
+                                bundle.expect_integer) ? (
+                                <>
+                                  Enter the excluded integer value of{" "}
+                                  <code
+                                    className={`font-mono ${
+                                      isSlate ? "text-slate-200" : "text-slate-700"
+                                    }`}
+                                  >
+                                    x
+                                  </code>{" "}
+                                  where the denominator equals 0:
+                                </>
+                              ) : (
+                                <>
+                                  South African CAPS notation (use{" "}
+                                  <code
+                                    className={`font-mono ${
+                                      isSlate ? "text-slate-200" : "text-slate-700"
+                                    }`}
+                                  >
+                                    ,
+                                  </code>{" "}
+                                  for decimals and{" "}
+                                  <code
+                                    className={`font-mono ${
+                                      isSlate ? "text-slate-200" : "text-slate-700"
+                                    }`}
+                                  >
+                                    ;
+                                  </code>{" "}
+                                  to separate multiple values):
+                                </>
+                              )}
                             </label>
 
                             <MathInputToolbar
@@ -6189,6 +7428,13 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                     ? "Type simplified ratio (e.g. 3:5)..."
                                     : bundle.grading_mode === "currency_rounded"
                                     ? "Type Rand amount (e.g. 1 250,00)..."
+                                    : bundle.task_id ===
+                                        "state_restriction_value" ||
+                                      (bundle.node_id === "gr9_equ_003" &&
+                                        bundle.expect_integer)
+                                    ? "Type the excluded integer value (e.g. -3 or 4)..."
+                                    : bundle.expect_integer
+                                    ? "Type an integer value (e.g. -3 or 4)..."
                                     : ["gr9_alg_010", "gr9_alg_011", "gr9_alg_012", "gr9_alg_013"].includes(
                                         bundle.node_id
                                       )
@@ -6277,15 +7523,16 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         </div>
                       </div>
                     </form>
-                  </div>
 
-                  {bundle.variable_ledger &&
-                    bundle.variable_ledger.length > 0 && (
-                      <VariableLedgerCard
-                        entries={bundle.variable_ledger}
-                        dark={isSlate}
-                      />
-                    )}
+                    {bundle.variable_ledger &&
+                      bundle.variable_ledger.length > 0 && (
+                        <VariableLedgerCard
+                          entries={bundle.variable_ledger}
+                          dark={isSlate}
+                          className="order-first xl:order-last"
+                        />
+                      )}
+                  </div>
                 </div>
 
                 {networkError && (

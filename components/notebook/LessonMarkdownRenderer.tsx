@@ -505,6 +505,66 @@ export const MarkdownTableBlock: React.FC<MarkdownTableBlockProps> = ({
   );
 };
 
+export function splitTrailingPromptEquation(
+  line: string
+): { lead: string; equation: string } | null {
+  if (!line || !line.includes(":") || !line.includes("$")) return null;
+
+  // Locate all $...$ / $$...$$ spans in order.
+  const spans: { start: number; end: number; raw: string; inner: string }[] = [];
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === "$" && line[i - 1] !== "\\") {
+      if (line.startsWith("$$", i)) {
+        const close = line.indexOf("$$", i + 2);
+        if (close !== -1) {
+          spans.push({
+            start: i,
+            end: close + 2,
+            raw: line.slice(i, close + 2),
+            inner: line.slice(i + 2, close),
+          });
+          i = close + 2;
+          continue;
+        }
+      } else {
+        const close = line.indexOf("$", i + 1);
+        if (close !== -1) {
+          spans.push({
+            start: i,
+            end: close + 1,
+            raw: line.slice(i, close + 1),
+            inner: line.slice(i + 1, close),
+          });
+          i = close + 1;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+
+  if (spans.length === 0) return null;
+  const last = spans[spans.length - 1];
+  const trailing = line.slice(last.end).trim();
+  // Allow only empty trailing text or a single sentence-ending period.
+  if (trailing && trailing !== ".") return null;
+
+  const before = line.slice(0, last.start).trimEnd();
+  if (!before.endsWith(":") || before.length <= 1) return null;
+
+  // Split onto its own line when the trailing math is an equation or compound expression.
+  const inner = last.inner.trim();
+  const isCompoundOrEquation =
+    /[=<>]/.test(inner) ||
+    /\\(?:neq|ne|leq|geq|le|ge|dfrac|frac|sqrt|cancel)/.test(inner) ||
+    /(?:^|[^\^_])\S\s*[+-]\s*\S/.test(inner) ||
+    inner.length >= 12;
+  if (!isCompoundOrEquation) return null;
+
+  return { lead: before, equation: last.raw };
+}
+
 export const RichMarkdownPrompt: React.FC<{
   content: string;
   dark?: boolean;
@@ -515,18 +575,41 @@ export const RichMarkdownPrompt: React.FC<{
     [content]
   );
 
+  const renderLines = (text: string, keyPrefix: string) => {
+    const lines = text.split("\n");
+    return lines.map((line, li) => {
+      const split = splitTrailingPromptEquation(line);
+      if (split) {
+        return (
+          <div key={`${keyPrefix}-${li}`} className={li > 0 ? "mt-1.5" : ""}>
+            <div className="leading-relaxed">
+              <RichInline text={split.lead} dark={dark} />
+            </div>
+            <div
+              data-testid="prompt-equation-line"
+              className="mt-2 overflow-x-auto overflow-y-hidden py-1.5 leading-normal"
+            >
+              <span className="inline-block whitespace-nowrap">
+                <SaLatexMath content={split.equation} />
+              </span>
+            </div>
+          </div>
+        );
+      }
+      return (
+        <div key={`${keyPrefix}-${li}`} className="leading-relaxed">
+          <RichInline text={line} dark={dark} />
+        </div>
+      );
+    });
+  };
+
   if (blocks.length === 0) return null;
   if (blocks.length === 1 && blocks[0].kind === "text") {
-    const lines = blocks[0].text.split("\n");
     return (
-      <span className={`leading-relaxed ${className}`}>
-        {lines.map((line, idx) => (
-          <React.Fragment key={idx}>
-            {idx > 0 && <br />}
-            <RichInline text={line} dark={dark} />
-          </React.Fragment>
-        ))}
-      </span>
+      <div className={`leading-relaxed ${className}`}>
+        {renderLines(blocks[0].text, "single")}
+      </div>
     );
   }
 
@@ -543,14 +626,9 @@ export const RichMarkdownPrompt: React.FC<{
             variant="prompt"
           />
         ) : (
-          <p key={idx} className="leading-relaxed">
-            {block.text.split("\n").map((line, li) => (
-              <React.Fragment key={li}>
-                {li > 0 && <br />}
-                <RichInline text={line} dark={dark} />
-              </React.Fragment>
-            ))}
-          </p>
+          <div key={idx} className="leading-relaxed">
+            {renderLines(block.text, `b${idx}`)}
+          </div>
         )
       )}
     </div>
@@ -573,7 +651,8 @@ type MdBlock =
       rows: string[][];
     }
   | { kind: "ul"; items: ListItemBlock[] }
-  | { kind: "ol"; items: ListItemBlock[] }
+  | { kind: "ol"; start: number; items: ListItemBlock[] }
+  | { kind: "blockquote"; blocks: MdBlock[] }
   | { kind: "hr" }
   | { kind: "paragraph"; lines: string[] };
 
@@ -602,15 +681,31 @@ function classifySectionTone(heading: string | null): MdSection["tone"] {
   return "default";
 }
 
-function parseMarkdownToSections(markdown: string): MdSection[] {
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-  const sections: MdSection[] = [
-    { heading: null, tone: "default", blocks: [] },
-  ];
+function consumeDisplayMathBlock(
+  lines: string[],
+  startIdx: number
+): { tex: string; nextIdx: number } {
+  const firstTrimmed = lines[startIdx].trim();
+  if (firstTrimmed.endsWith("$$") && firstTrimmed.length > 4) {
+    return { tex: firstTrimmed, nextIdx: startIdx + 1 };
+  }
+  const mathLines = [firstTrimmed];
+  let idx = startIdx + 1;
+  while (idx < lines.length) {
+    mathLines.push(lines[idx]);
+    if (lines[idx].trim().endsWith("$$")) {
+      idx++;
+      break;
+    }
+    idx++;
+  }
+  return { tex: mathLines.join("\n"), nextIdx: idx };
+}
 
-  const currentSection = () => sections[sections.length - 1];
-
+function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
+  const blocks: MdBlock[] = [];
   let i = 0;
+
   while (i < lines.length) {
     const prevI = i;
     const rawLine = lines[i];
@@ -623,60 +718,40 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
 
     // Horizontal rule
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      currentSection().blocks.push({ kind: "hr" });
+      blocks.push({ kind: "hr" });
       i++;
       continue;
     }
 
-    // Skip top-level H1: TeachersNotebook header already renders the underlined topic title.
-    if (trimmed.startsWith("# ") && !trimmed.startsWith("## ")) {
-      i++;
-      continue;
-    }
-
-    // H2 starts a new visual section
-    if (trimmed.startsWith("## ") && !trimmed.startsWith("### ")) {
-      const headingText = trimmed.slice(3).trim();
-      sections.push({
-        heading: headingText,
-        tone: classifySectionTone(headingText),
-        blocks: [],
-      });
-      i++;
-      continue;
-    }
-
-    // H3–H6 subheadings
-    if (/^#{3,6}\s+/.test(trimmed)) {
-      currentSection().blocks.push({
+    // H3–H6 subheadings (or any heading nested inside a blockquote)
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      blocks.push({
         kind: "h3",
-        text: trimmed.replace(/^#{3,6}\s+/, "").trim(),
+        text: trimmed.replace(/^#{1,6}\s+/, "").trim(),
       });
       i++;
+      continue;
+    }
+
+    // Blockquote (`> ...`, including blank `>` lines and nested `$$...$$` display math)
+    if (trimmed.startsWith(">") && depth < 4) {
+      const innerLines: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith(">")) {
+        innerLines.push(lines[i].trim().replace(/^>\s?/, ""));
+        i++;
+      }
+      const innerBlocks = parseMarkdownBlocks(innerLines, depth + 1);
+      if (innerBlocks.length > 0) {
+        blocks.push({ kind: "blockquote", blocks: innerBlocks });
+      }
       continue;
     }
 
     // Standalone display math block $$...$$
     if (trimmed.startsWith("$$")) {
-      if (trimmed.endsWith("$$") && trimmed.length > 4) {
-        currentSection().blocks.push({ kind: "math", tex: trimmed });
-        i++;
-        continue;
-      }
-      const mathLines = [trimmed];
-      i++;
-      while (i < lines.length) {
-        mathLines.push(lines[i]);
-        if (lines[i].trim().endsWith("$$")) {
-          i++;
-          break;
-        }
-        i++;
-      }
-      currentSection().blocks.push({
-        kind: "math",
-        tex: mathLines.join("\n"),
-      });
+      const consumed = consumeDisplayMathBlock(lines, i);
+      blocks.push({ kind: "math", tex: consumed.tex });
+      i = consumed.nextIdx;
       continue;
     }
 
@@ -698,7 +773,7 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
         rows.push(splitTableRowCells(lines[i]));
         i++;
       }
-      currentSection().blocks.push({ kind: "table", headers, alignments, rows });
+      blocks.push({ kind: "table", headers, alignments, rows });
       continue;
     }
 
@@ -709,7 +784,20 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
       while (i < lines.length) {
         const l = lines[i];
         const lt = l.trim();
-        if (!lt) break;
+        if (!lt) {
+          let look = i;
+          while (look < lines.length && !lines[look].trim()) look++;
+          if (look >= lines.length) break;
+          const nextTrim = lines[look].trim();
+          const nextIndent = lines[look].length - lines[look].trimStart().length;
+          if (nextIndent > baseIndent && items.length > 0 && nextTrim.startsWith("$$")) {
+            const consumed = consumeDisplayMathBlock(lines, look);
+            items[items.length - 1].mathBlocks.push(consumed.tex);
+            i = consumed.nextIdx;
+            continue;
+          }
+          break;
+        }
         const lIndent = l.length - l.trimStart().length;
         if (lIndent > baseIndent && items.length > 0) {
           const subMatch = lt.match(/^[-*]\s+(.+)$/);
@@ -719,8 +807,9 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
             continue;
           }
           if (lt.startsWith("$$")) {
-            items[items.length - 1].mathBlocks.push(lt);
-            i++;
+            const consumed = consumeDisplayMathBlock(lines, i);
+            items[items.length - 1].mathBlocks.push(consumed.tex);
+            i = consumed.nextIdx;
             continue;
           }
           break;
@@ -738,20 +827,94 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
         break;
       }
       if (items.length > 0) {
-        currentSection().blocks.push({ kind: "ul", items });
+        blocks.push({ kind: "ul", items });
         continue;
       }
     }
 
-    // Ordered list (1. 2. ...)
-    if (/^\d+\.\s+\S/.test(trimmed)) {
+    // Ordered list (1. 2. ...) — preserves numbering across blank lines and $$...$$ display math
+    const orderedFirstMatch = trimmed.match(/^(\d+)\.\s+\S/);
+    if (orderedFirstMatch) {
+      const startNum = parseInt(orderedFirstMatch[1], 10) || 1;
       const baseIndent = rawLine.length - rawLine.trimStart().length;
       const items: ListItemBlock[] = [];
       while (i < lines.length) {
         const l = lines[i];
         const lt = l.trim();
-        if (!lt) break;
+        if (!lt) {
+          let look = i;
+          while (look < lines.length && !lines[look].trim()) look++;
+          if (look >= lines.length) break;
+          const nextLine = lines[look];
+          const nextTrim = nextLine.trim();
+          const nextIndent = nextLine.length - nextLine.trimStart().length;
+
+          if (items.length > 0 && nextTrim.startsWith("$$")) {
+            const consumed = consumeDisplayMathBlock(lines, look);
+            let afterMath = consumed.nextIdx;
+            while (afterMath < lines.length && !lines[afterMath].trim()) {
+              afterMath++;
+            }
+            const followedByNextStep =
+              afterMath < lines.length &&
+              /^\d+\.\s+\S/.test(lines[afterMath].trim());
+            const prevEndsWithColon = items[items.length - 1].text
+              .trim()
+              .endsWith(":");
+            if (
+              nextIndent > baseIndent ||
+              followedByNextStep ||
+              prevEndsWithColon
+            ) {
+              items[items.length - 1].mathBlocks.push(consumed.tex);
+              i = consumed.nextIdx;
+              continue;
+            }
+            break;
+          }
+
+          if (nextIndent <= baseIndent && /^\d+\.\s+\S/.test(nextTrim)) {
+            i = look;
+            continue;
+          }
+
+          if (
+            nextIndent > baseIndent &&
+            items.length > 0 &&
+            /^[-*]\s+\S/.test(nextTrim)
+          ) {
+            i = look;
+            continue;
+          }
+
+          break;
+        }
+
         const lIndent = l.length - l.trimStart().length;
+        if (items.length > 0 && lt.startsWith("$$")) {
+          const consumed = consumeDisplayMathBlock(lines, i);
+          let afterMath = consumed.nextIdx;
+          while (afterMath < lines.length && !lines[afterMath].trim()) {
+            afterMath++;
+          }
+          const followedByNextStep =
+            afterMath < lines.length &&
+            /^\d+\.\s+\S/.test(lines[afterMath].trim());
+          const prevEndsWithColon = items[items.length - 1].text
+            .trim()
+            .endsWith(":");
+          if (
+            lIndent > baseIndent ||
+            followedByNextStep ||
+            prevEndsWithColon
+          ) {
+            items[items.length - 1].mathBlocks.push(consumed.tex);
+            i = consumed.nextIdx;
+            continue;
+          }
+          break;
+        }
+
         if (lIndent > baseIndent && items.length > 0) {
           const subMatch = lt.match(/^[-*]\s+(.+)$/);
           if (subMatch) {
@@ -759,13 +922,9 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
             i++;
             continue;
           }
-          if (lt.startsWith("$$")) {
-            items[items.length - 1].mathBlocks.push(lt);
-            i++;
-            continue;
-          }
           break;
         }
+
         const topMatch = lt.match(/^\d+\.\s+(.+)$/);
         if (topMatch) {
           items.push({
@@ -779,7 +938,7 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
         break;
       }
       if (items.length > 0) {
-        currentSection().blocks.push({ kind: "ol", items });
+        blocks.push({ kind: "ol", start: startNum, items });
         continue;
       }
     }
@@ -792,6 +951,7 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
       if (
         !lt ||
         /^#{1,6}\s+/.test(lt) ||
+        lt.startsWith(">") ||
         lt.startsWith("$$") ||
         (i + 1 < lines.length &&
           isTableHeaderCandidate(l) &&
@@ -806,15 +966,51 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
       i++;
     }
     if (paraLines.length > 0) {
-      currentSection().blocks.push({ kind: "paragraph", lines: paraLines });
+      blocks.push({ kind: "paragraph", lines: paraLines });
     } else if (i <= prevI) {
       // Safety progress guard: never hang on an unrecognized line shape
-      currentSection().blocks.push({ kind: "paragraph", lines: [trimmed] });
+      blocks.push({ kind: "paragraph", lines: [trimmed] });
       i = prevI + 1;
     }
   }
 
-  return sections.filter((s) => s.heading !== null || s.blocks.length > 0);
+  return blocks;
+}
+
+function parseMarkdownToSections(markdown: string): MdSection[] {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const rawSections: {
+    heading: string | null;
+    tone: MdSection["tone"];
+    lines: string[];
+  }[] = [{ heading: null, tone: "default", lines: [] }];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    // Skip top-level H1: TeachersNotebook header already renders the underlined topic title.
+    if (trimmed.startsWith("# ") && !trimmed.startsWith("## ")) {
+      continue;
+    }
+    // H2 starts a new visual section
+    if (trimmed.startsWith("## ") && !trimmed.startsWith("### ")) {
+      const headingText = trimmed.slice(3).trim();
+      rawSections.push({
+        heading: headingText,
+        tone: classifySectionTone(headingText),
+        lines: [],
+      });
+      continue;
+    }
+    rawSections[rawSections.length - 1].lines.push(rawLine);
+  }
+
+  return rawSections
+    .map((sec) => ({
+      heading: sec.heading,
+      tone: sec.tone,
+      blocks: parseMarkdownBlocks(sec.lines, 0),
+    }))
+    .filter((s) => s.heading !== null || s.blocks.length > 0);
 }
 
 function buildKeyCardGroups(sections: MdSection[]): KeyCardGroup[] {
@@ -1000,7 +1196,7 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
         return (
           <div
             key={idx}
-            className={`overflow-x-auto rounded-lg border px-3 py-2 text-sm sm:text-base ${
+            className={`overflow-x-auto overflow-y-hidden rounded-lg border px-3 py-2.5 text-sm sm:text-base ${
               dark
                 ? "border-slate-700/80 bg-slate-950/60 text-blue-300"
                 : "border-slate-200/80 bg-white/95 text-blue-900"
@@ -1012,6 +1208,36 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
             />
           </div>
         );
+
+      case "blockquote": {
+        const calloutTone =
+          sectionTone === "watchout"
+            ? dark
+              ? "border-amber-500/80 bg-amber-950/50 text-amber-100"
+              : "border-amber-400 bg-amber-50/90 text-amber-950"
+            : sectionTone === "rules"
+            ? dark
+              ? "border-sky-500/80 bg-sky-950/45 text-sky-100"
+              : "border-sky-400 bg-sky-50/85 text-sky-950"
+            : sectionTone === "example"
+            ? dark
+              ? "border-emerald-500/80 bg-emerald-950/40 text-emerald-100"
+              : "border-emerald-400 bg-emerald-50/80 text-emerald-950"
+            : dark
+            ? "border-indigo-500/80 bg-indigo-950/45 text-indigo-100"
+            : "border-indigo-400 bg-indigo-50/75 text-indigo-950";
+        return (
+          <blockquote
+            key={idx}
+            data-testid="lesson-blockquote"
+            className={`rounded-r-xl border-l-4 px-3.5 py-2.5 space-y-2 text-xs sm:text-sm ${calloutTone}`}
+          >
+            {block.blocks.map((inner, bIdx) =>
+              renderBlock(inner, bIdx, sectionTone)
+            )}
+          </blockquote>
+        );
+      }
 
       case "table":
         return (
@@ -1039,7 +1265,7 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
                 {item.mathBlocks.map((m, mi) => (
                   <div
                     key={mi}
-                    className={`overflow-x-auto rounded-lg border px-2.5 py-1.5 my-1 ${
+                    className={`overflow-x-auto overflow-y-hidden rounded-lg border px-2.5 py-2 my-1 ${
                       dark
                         ? "border-slate-700/80 bg-slate-950/60 text-blue-300"
                         : "border-slate-200/80 bg-white/95 text-blue-900"
@@ -1069,6 +1295,7 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
         return (
           <ol
             key={idx}
+            start={block.start}
             className="list-decimal pl-5 space-y-1.5 text-xs sm:text-sm leading-relaxed"
           >
             {block.items.map((item, li) => (
@@ -1079,7 +1306,7 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
                 {item.mathBlocks.map((m, mi) => (
                   <div
                     key={mi}
-                    className={`overflow-x-auto rounded-lg border px-2.5 py-1.5 my-1 ${
+                    className={`overflow-x-auto overflow-y-hidden rounded-lg border px-2.5 py-2 my-1 ${
                       dark
                         ? "border-slate-700/80 bg-slate-950/60 text-blue-300"
                         : "border-slate-200/80 bg-white/95 text-blue-900"
@@ -1109,7 +1336,7 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
         return (
           <p
             key={idx}
-            className="text-xs sm:text-sm leading-relaxed space-y-1 overflow-x-auto max-w-full"
+            className="text-xs sm:text-sm leading-relaxed space-y-1 max-w-full"
           >
             {block.lines.map((line, li) => (
               <React.Fragment key={li}>

@@ -28,7 +28,7 @@ body {
   box-shadow: none !important;
 }
 
-/* Restore visible KaTeX math lines (recurring decimal overlines, underlines, fractions, roots) */
+/* Restore visible KaTeX math lines (recurring decimal overlines, underlines, fractions, roots, strikeout/cancel) */
 .katex .overline-line,
 .katex .overline .overline-line,
 .katex .katex-overline .overline-line,
@@ -38,10 +38,27 @@ body {
 .katex .frac-line,
 .katex .sqrt > .vlist-t .vlist-r .vlist > span > .sqrt-line,
 .katex .hline,
-.katex .hdashline {
+.katex .hdashline,
+.katex .katex-sout {
   border-bottom-style: solid !important;
   border-bottom-color: currentColor !important;
   min-height: 1px !important;
+}
+
+.katex .fbox,
+.katex .fcolorbox {
+  border-color: currentColor !important;
+}
+
+/* Preserve KaTeX \cancel{} / \bcancel{} / \xcancel{} SVG diagonal strokes across CSS resets */
+.katex svg {
+  stroke: currentColor;
+  fill: currentColor;
+  overflow: visible;
+}
+
+.katex svg line {
+  stroke: currentColor !important;
 }
 
 .katex .overline-line,
@@ -57,8 +74,8 @@ body {
   overflow-x: auto;
   overflow-y: hidden;
   max-width: 100%;
-  padding-top: 2px;
-  padding-bottom: 2px;
+  padding-top: 0.35em;
+  padding-bottom: 0.35em;
 }
 
 .axiom-slate strong.text-slate-900 {

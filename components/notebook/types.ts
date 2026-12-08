@@ -193,6 +193,9 @@ const SLATE_COLOR_MAP: Record<string, string> = {
   "#0284c7": "#38bdf8",
   "#db2777": "#f472b6",
   "#047857": "#34d399",
+  "#dc2626": "#f87171",
+  "#e11d48": "#fb7185",
+  "#b91c1c": "#f87171",
 };
 
 /** Boost KaTeX \\textcolor{#hex} contrast when rendered on dark slate paper. */

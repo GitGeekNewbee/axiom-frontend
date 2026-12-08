@@ -5,6 +5,7 @@ import { SaLatexMath } from "../LessonPlayer";
 import {
   MarkdownTableBlock,
   splitContentWithMarkdownTables,
+  splitTrailingPromptEquation,
 } from "./LessonMarkdownRenderer";
 import type { EalTokenDef } from "./types";
 
@@ -65,47 +66,71 @@ export const EalPrompt: React.FC<EalPromptProps> = ({
     [content]
   );
 
+  const renderInlineLine = (line: string, keyPrefix: string) => {
+    const parts = line.split(/(\$\$[\s\S]+?\$\$|\$[^$]+?\$)/g);
+    return parts.map((part, i) => {
+      if (!part) return null;
+      if (part.startsWith("$")) {
+        return <SaLatexMath key={`${keyPrefix}-${i}`} content={part} />;
+      }
+      if (!wordRe) {
+        return <SaLatexMath key={`${keyPrefix}-${i}`} content={part} />;
+      }
+      return (
+        <span key={`${keyPrefix}-${i}`}>
+          {part.split(wordRe).map((chunk, j) => {
+            if (!chunk) return null;
+            const def = defMap.get(chunk.toLowerCase());
+            if (!def) return <SaLatexMath key={j} content={chunk} />;
+            return (
+              <button
+                key={j}
+                type="button"
+                onClick={() => onSelect(def)}
+                title="Tap to see what this means"
+                className={`underline decoration-dotted decoration-2 underline-offset-4 rounded-sm cursor-pointer ${
+                  dark
+                    ? "decoration-indigo-400 text-indigo-300 hover:bg-indigo-950/70"
+                    : "decoration-indigo-500 text-indigo-900 hover:bg-indigo-50"
+                }`}
+              >
+                {chunk}
+              </button>
+            );
+          })}
+        </span>
+      );
+    });
+  };
+
   const renderInlineSegment = (segmentText: string, keyPrefix: string) => {
     const lines = segmentText.split("\n");
     return lines.map((line, lineIdx) => {
-      const parts = line.split(/(\$\$[\s\S]+?\$\$|\$[^$]+?\$)/g);
-      return (
-        <React.Fragment key={`${keyPrefix}-l${lineIdx}`}>
-          {lineIdx > 0 && <br />}
-          {parts.map((part, i) => {
-            if (!part) return null;
-            if (part.startsWith("$")) {
-              return <SaLatexMath key={i} content={part} />;
-            }
-            if (!wordRe) {
-              return <SaLatexMath key={i} content={part} />;
-            }
-            return (
-              <span key={i}>
-                {part.split(wordRe).map((chunk, j) => {
-                  if (!chunk) return null;
-                  const def = defMap.get(chunk.toLowerCase());
-                  if (!def) return <SaLatexMath key={j} content={chunk} />;
-                  return (
-                    <button
-                      key={j}
-                      type="button"
-                      onClick={() => onSelect(def)}
-                      title="Tap to see what this means"
-                      className={`underline decoration-dotted decoration-2 underline-offset-4 rounded-sm cursor-pointer ${
-                        dark
-                          ? "decoration-indigo-400 text-indigo-300 hover:bg-indigo-950/70"
-                          : "decoration-indigo-500 text-indigo-900 hover:bg-indigo-50"
-                      }`}
-                    >
-                      {chunk}
-                    </button>
-                  );
-                })}
+      const split = splitTrailingPromptEquation(line);
+      if (split) {
+        return (
+          <div
+            key={`${keyPrefix}-l${lineIdx}`}
+            className={lineIdx > 0 ? "mt-1.5" : ""}
+          >
+            <div className="leading-relaxed">
+              {renderInlineLine(split.lead, `${keyPrefix}-l${lineIdx}-lead`)}
+            </div>
+            <div
+              data-testid="prompt-equation-line"
+              className="mt-2 overflow-x-auto overflow-y-hidden py-1.5 leading-normal"
+            >
+              <span className="inline-block whitespace-nowrap">
+                <SaLatexMath content={split.equation} />
               </span>
-            );
-          })}
-        </React.Fragment>
+            </div>
+          </div>
+        );
+      }
+      return (
+        <div key={`${keyPrefix}-l${lineIdx}`} className="leading-relaxed">
+          {renderInlineLine(line, `${keyPrefix}-l${lineIdx}`)}
+        </div>
       );
     });
   };
@@ -114,9 +139,9 @@ export const EalPrompt: React.FC<EalPromptProps> = ({
 
   if (blocks.length === 1 && blocks[0].kind === "text") {
     return (
-      <span className="leading-relaxed">
+      <div className="leading-relaxed">
         {renderInlineSegment(blocks[0].text, "single")}
-      </span>
+      </div>
     );
   }
 
@@ -133,9 +158,9 @@ export const EalPrompt: React.FC<EalPromptProps> = ({
             variant="prompt"
           />
         ) : (
-          <p key={idx} className="leading-relaxed">
+          <div key={idx} className="leading-relaxed">
             {renderInlineSegment(block.text, `b${idx}`)}
-          </p>
+          </div>
         )
       )}
     </div>

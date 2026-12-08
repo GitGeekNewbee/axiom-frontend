@@ -128,17 +128,96 @@ function formatNotebookStepLabel(
   return `Step ${idx + 1}`;
 }
 
+function formatCompletedFadedToken(rawToken: string): string {
+  const trimmed = rawToken.trim().replace(/^\$+|\$+$/g, "").trim();
+  if (!trimmed) return "";
+  const isPlainProse =
+    !/[0-9=<>+\-*/^_\\{}()[\]|!]/.test(trimmed) &&
+    /^[A-Za-z]{3,}(?:[\s,.;:–—'-]+[A-Za-z]+)*$/.test(trimmed);
+  if (/^-?\d{4,}$/.test(trimmed)) {
+    return trimmed.replace(/\B(?=(\d{3})+(?!\d))/g, "\\,");
+  }
+  if (isPlainProse) {
+    return `\\text{${trimmed}}`;
+  }
+  return rawInputToPreviewLatex(trimmed);
+}
+
+function splitDualOrMultiFadedTokens(raw: string): string[] {
+  const cleaned = raw
+    .trim()
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/^(?:∴|\\therefore|therefore)\s*/i, "")
+    .trim();
+  if (!cleaned) return [];
+  const orSplit = cleaned.split(/\s*(?:\\text\{\s*or\s*\}|\bor\b)\s*/i).map((s) => s.trim()).filter(Boolean);
+  if (orSplit.length >= 2) return orSplit;
+  const semiSplit = cleaned.split(";").map((s) => s.trim()).filter(Boolean);
+  if (semiSplit.length >= 2) return semiSplit;
+  return [cleaned];
+}
+
+function stripVarAssignmentForSquare(token: string): string {
+  const cleaned = token
+    .trim()
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/^(?:∴|\\therefore|therefore)\s*/i, "")
+    .trim();
+  const lead = cleaned.match(/^[a-zA-Z]\s*=\s*(.+)$/);
+  if (lead) return lead[1].trim();
+  const trail = cleaned.match(/^(.+?)\s*=\s*[a-zA-Z]$/);
+  if (trail) return trail[1].trim();
+  return cleaned;
+}
+
 function buildCompletedFinalStepLatex(
   fadedPrompt: string,
   rawAnswer: string,
   dark: boolean
 ): string {
-  const trimmed = rawAnswer.trim();
-  const ansTex = /^-?\d{4,}$/.test(trimmed)
-    ? trimmed.replace(/\B(?=(\d{3})+(?!\d))/g, "\\,")
-    : rawInputToPreviewLatex(trimmed);
-  if (!ansTex) return fadedPrompt;
+  let trimmed = rawAnswer.trim().replace(/^\$+|\$+$/g, "").trim();
+  if (!trimmed) return fadedPrompt;
   const color = dark ? "#34d399" : "#047857";
+  const squareMatches = fadedPrompt.match(/\\square/g) || [];
+
+  // Multi-box templates (e.g. `$\therefore x = \square \text{ or } x = \square$`)
+  if (squareMatches.length > 1) {
+    const tokens = splitDualOrMultiFadedTokens(trimmed);
+    const hasVarBeforeSquare = /[a-zA-Z]\s*=\s*\\square/.test(fadedPrompt);
+    let idx = 0;
+    return fadedPrompt.replace(/\\square/g, () => {
+      const part = tokens[idx] ?? "";
+      idx++;
+      if (!part) return "\\square";
+      const effective = hasVarBeforeSquare
+        ? stripVarAssignmentForSquare(part)
+        : part;
+      const ansTex = formatCompletedFadedToken(effective);
+      return ansTex
+        ? `\\underline{\\textcolor{${color}}{\\mathbf{${ansTex}}}}`
+        : "\\square";
+    });
+  }
+
+  // Strip duplicate leading ∴ / \therefore if prompt already includes it
+  if (/\\therefore|∴/.test(fadedPrompt)) {
+    trimmed = trimmed.replace(/^(?:∴|\\therefore|therefore)\s*/i, "").trim();
+  }
+
+  // Avoid duplicate `x = x = ...` when prompt already ends in `x = \square`
+  if (/[a-zA-Z]\s*=\s*\\square/.test(fadedPrompt)) {
+    const orParts = trimmed.split(/\s*(?:\\text\{\s*or\s*\}|\bor\b)\s*/i);
+    if (orParts.length >= 2) {
+      const firstRoot = stripVarAssignmentForSquare(orParts[0]);
+      const rest = orParts.slice(1).map((p) => p.trim()).join(" or ");
+      trimmed = `${firstRoot} or ${rest}`;
+    } else {
+      trimmed = stripVarAssignmentForSquare(trimmed);
+    }
+  }
+
+  const ansTex = formatCompletedFadedToken(trimmed);
+  if (!ansTex) return fadedPrompt;
   return fadedPrompt.replace(
     /\\square/g,
     `\\underline{\\textcolor{${color}}{\\mathbf{${ansTex}}}}`
@@ -787,7 +866,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
           <>
             {/* Concise Key Rule Bullets */}
             <div
-              className={`rounded-lg border px-3 py-2 text-xs sm:text-sm space-y-1 overflow-x-auto max-w-full ${
+              className={`rounded-lg border px-3 py-2 text-xs sm:text-sm space-y-1 overflow-x-auto overflow-y-hidden max-w-full ${
                 dark
                   ? "border-amber-700/60 bg-amber-950/50 text-amber-100"
                   : "border-amber-300/70 bg-amber-50/80 text-amber-950"
@@ -812,7 +891,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
               </ul>
             </div>
 
-            <div className="text-base font-semibold overflow-x-auto max-w-full">
+            <div className="text-base font-semibold max-w-full py-1">
               <RichMarkdownPrompt content={example.prompt_latex} dark={dark} />
             </div>
 
@@ -906,14 +985,14 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
 
                         {/* Right Column (~62%): Blue Pen Student Working */}
                         <div
-                          className={`min-w-0 overflow-x-auto space-y-2 ${
+                          className={`min-w-0 overflow-x-auto overflow-y-hidden space-y-2 ${
                             isLesson ? "md:pl-5" : "md:pl-3"
                           } ${dark ? "text-[#60A5FA]" : "text-[#1D4ED8]"}`}
                         >
                           <div
-                            className={`px-1.5 break-words ${
+                            className={`px-1.5 break-words leading-normal ${
                               isLesson ? "text-base sm:text-lg" : "text-sm"
-                            } ${step.isFinalAnswer ? "font-semibold py-1" : "font-medium py-0.5"}`}
+                            } ${step.isFinalAnswer ? "font-semibold py-1.5" : "font-medium py-1"}`}
                           >
                             {isActive ? (
                               <span

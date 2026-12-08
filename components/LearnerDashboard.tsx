@@ -70,6 +70,7 @@ export const BLUEPRINT_TOPIC_ORDER = [
   "gr9_pat_",
   "gr9_fnc_",
   "gr9_alg_",
+  "gr9_equ_",
 ] as const;
 
 const BLUEPRINT_TOPIC_FALLBACKS: Record<string, string> = {
@@ -81,6 +82,7 @@ const BLUEPRINT_TOPIC_FALLBACKS: Record<string, string> = {
   gr9_pat_: "Numeric and Geometric Patterns",
   gr9_fnc_: "Functions and Relationships",
   gr9_alg_: "Algebraic Expressions",
+  gr9_equ_: "Algebraic Equations",
 };
 
 export const BLUEPRINT_NODE_METADATA: Record<
@@ -128,6 +130,31 @@ export const BLUEPRINT_NODE_METADATA: Record<
     topic: "Algebraic Fractions",
     term: 2,
   },
+  gr9_equ_001: {
+    title: "Linear Equations with Brackets and Variables on Both Sides",
+    topic: "Algebraic Equations",
+    term: 2,
+  },
+  gr9_equ_002: {
+    title: "Linear Equations with Numerical Fractions (LCD Method)",
+    topic: "Algebraic Equations",
+    term: 2,
+  },
+  gr9_equ_003: {
+    title: "Equations with Variables in the Denominator and Domain Restrictions",
+    topic: "Algebraic Equations",
+    term: 2,
+  },
+  gr9_equ_004: {
+    title: "Solving Quadratic Equations by Factorisation",
+    topic: "Algebraic Equations",
+    term: 2,
+  },
+  gr9_equ_005: {
+    title: "Modelling and Solving Word Problems Using Algebraic Equations",
+    topic: "Algebraic Equations",
+    term: 2,
+  },
 };
 
 const BLUEPRINT_STRAND_FALLBACKS: Record<string, string> = {
@@ -139,6 +166,7 @@ const BLUEPRINT_STRAND_FALLBACKS: Record<string, string> = {
   gr9_pat_: "Patterns, Functions and Algebra",
   gr9_fnc_: "Patterns, Functions and Algebra",
   gr9_alg_: "Patterns, Functions and Algebra",
+  gr9_equ_: "Patterns, Functions and Algebra",
 };
 
 export function resolveBlueprintTopic(bp: CompiledBlueprintSummary): string {
@@ -1073,6 +1101,13 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                           const isGuidedSteps =
                             bp.working_mode === "guided_steps" ||
                             bp.working_mode === "multi_line_steps";
+                          const isSoftDecrement =
+                            bp.streak_reset_policy === "soft_decrement";
+                          const prereqsMastered =
+                            bp.prerequisite_ids.length > 0 &&
+                            bp.prerequisite_ids.every(
+                              (pid) => (localProgressByNode[pid] || 0) >= 100
+                            );
                           return (
                             <div
                               key={bp.node_id}
@@ -1089,7 +1124,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                             >
                               <div className="space-y-2">
                                 <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                  <div className="flex items-center gap-1.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
                                     <span
                                       className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold ${
                                         isSlate
@@ -1099,6 +1134,19 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                                     >
                                       {bp.node_id}
                                     </span>
+                                    {bp.is_diagnostic_anchor && (
+                                      <span
+                                        data-testid="diagnostic-anchor-badge"
+                                        title="Diagnostic anchor node used to calibrate prerequisite readiness"
+                                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                                          isSlate
+                                            ? "border-amber-700/80 bg-amber-950/60 text-amber-300"
+                                            : "border-amber-300 bg-amber-50 text-amber-800"
+                                        }`}
+                                      >
+                                        Diagnostic Anchor
+                                      </span>
+                                    )}
                                     {isMastered && (
                                       <span
                                         className={`inline-flex items-center gap-0.5 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
@@ -1145,13 +1193,21 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                                   )}
                                   <span>{resolveBlueprintTopic(bp)}</span>
                                   <span>·</span>
-                                  <span className="font-semibold">
+                                  <span
+                                    className="font-semibold"
+                                    title={
+                                      isSoftDecrement
+                                        ? "Soft decrement: a missed scenario steps the streak back by 1 instead of resetting to 0."
+                                        : undefined
+                                    }
+                                  >
                                     {bp.mastery_streak_required}-streak
                                     {isMultiPart
                                       ? " · Multi-Part"
                                       : isGuidedSteps
                                       ? " · Guided Steps"
                                       : ""}
+                                    {isSoftDecrement ? " · Soft Decrement" : ""}
                                   </span>
                                 </div>
 
@@ -1181,14 +1237,32 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                               <div className="mt-3 pt-2.5 border-t border-current/10 flex items-center justify-between gap-2">
                                 {bp.prerequisite_ids.length > 0 ? (
                                   <span
-                                    className="text-[11px] text-slate-400 truncate"
-                                    title={`Prerequisites: ${bp.prerequisite_ids
-                                      .map((pid) => blueprintTitleById[pid] || pid)
+                                    className={`text-[11px] truncate ${
+                                      prereqsMastered
+                                        ? isSlate
+                                          ? "text-emerald-400"
+                                          : "text-emerald-700"
+                                        : "text-slate-400"
+                                    }`}
+                                    title={`Prerequisites${
+                                      prereqsMastered ? " (Met)" : ""
+                                    }: ${bp.prerequisite_ids
+                                      .map(
+                                        (pid) =>
+                                          blueprintTitleById[pid] ||
+                                          BLUEPRINT_NODE_METADATA[pid]?.title ||
+                                          pid
+                                      )
                                       .join(", ")}`}
                                   >
-                                    Prereq:{" "}
+                                    {prereqsMastered ? "✓ " : ""}Prereq:{" "}
                                     {bp.prerequisite_ids
-                                      .map((pid) => blueprintTitleById[pid] || pid)
+                                      .map(
+                                        (pid) =>
+                                          blueprintTitleById[pid] ||
+                                          BLUEPRINT_NODE_METADATA[pid]?.title ||
+                                          pid
+                                      )
                                       .join(", ")}
                                   </span>
                                 ) : (

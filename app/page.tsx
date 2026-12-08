@@ -18,6 +18,7 @@ import LearnerDashboard, {
   CompiledBlueprintSummary,
   groupBlueprintsByTopic,
   LearnerDashboardData,
+  resolveBlueprintTitle,
   sortBlueprintsCanonical,
 } from "../components/LearnerDashboard";
 import { useWorkspaceTheme } from "../components/notebook/theme";
@@ -41,10 +42,27 @@ function computeNextUnlockedLesson(params: {
   const currentBp = blueprintById[activeNodeId];
   if (currentBp && blueprints.length > 0) {
     const isBpDone = (nid: string) => (localProgressByNode[nid] || 0) >= 100;
+    const readyUnlock = (currentBp.unlocks || [])
+      .map((uid) => blueprintById[uid])
+      .find(
+        (ubp): ubp is CompiledBlueprintSummary =>
+          Boolean(ubp) &&
+          !isBpDone(ubp.node_id) &&
+          ubp.prerequisite_ids.every((pid) => pid === activeNodeId || isBpDone(pid))
+      );
+    if (readyUnlock) {
+      return {
+        node_id: readyUnlock.node_id,
+        topic_title: resolveBlueprintTitle(readyUnlock),
+      };
+    }
     for (const unlockId of currentBp.unlocks || []) {
       const unlockedBp = blueprintById[unlockId];
       if (unlockedBp && !isBpDone(unlockedBp.node_id)) {
-        return { node_id: unlockedBp.node_id, topic_title: unlockedBp.title };
+        return {
+          node_id: unlockedBp.node_id,
+          topic_title: resolveBlueprintTitle(unlockedBp),
+        };
       }
     }
     const bpIdx = blueprints.findIndex((b) => b.node_id === activeNodeId);
@@ -60,7 +78,10 @@ function computeNextUnlockedLesson(params: {
     const fallbackBp = orderedBps.find((b) => !isBpDone(b.node_id));
     const chosenBp = eligibleBp || fallbackBp;
     if (chosenBp) {
-      return { node_id: chosenBp.node_id, topic_title: chosenBp.title };
+      return {
+        node_id: chosenBp.node_id,
+        topic_title: resolveBlueprintTitle(chosenBp),
+      };
     }
   }
 
@@ -302,6 +323,9 @@ function AxiomPracticeContent() {
   // LessonPlayer (via currentRoundCorrect) until the learner advances or
   // completes the lesson, preventing fetchDashboard() from double-counting it.
   const pendingCorrectKeyRef = useRef<string | null>(null);
+  // Tracks a recent INCORRECT soft-decrement / hard-reset streak update so an
+  // immediately following fetchDashboard() cannot snap the displayed streak back up.
+  const pendingResetKeyRef = useRef<string | null>(null);
 
   const cancelPendingPracticeFetch = useCallback(() => {
     if (initialLoadTimerRef.current !== null) {
@@ -322,6 +346,7 @@ function AxiomPracticeContent() {
       setDashboardData(dData);
       if (dData.kp_passes_by_node) {
         const pendingKey = pendingCorrectKeyRef.current;
+        const resetKey = pendingResetKeyRef.current;
         setKpMasteryProgress((prev) => {
           const merged = { ...prev };
           for (const [nid, kpMap] of Object.entries(
@@ -329,7 +354,10 @@ function AxiomPracticeContent() {
           )) {
             for (const [kpStr, cnt] of Object.entries(kpMap)) {
               const key = `${forLearner}__${nid}__kp_${kpStr}`;
-              if (pendingKey && key === pendingKey) {
+              if (
+                (pendingKey && key === pendingKey) ||
+                (resetKey && key === resetKey)
+              ) {
                 continue;
               }
               merged[key] = Math.max(merged[key] || 0, Number(cnt));
@@ -623,6 +651,7 @@ function AxiomPracticeContent() {
       setLastRawInput("");
       setLastSubmitResponse(null);
       pendingCorrectKeyRef.current = null;
+      pendingResetKeyRef.current = null;
 
       const res = await requestProblemBundle({
         learnerId: useLearner,
@@ -666,11 +695,13 @@ function AxiomPracticeContent() {
       reviewReturnKp === null
     ) {
       pendingCorrectKeyRef.current = key;
+      pendingResetKeyRef.current = null;
     } else if (
       response.evaluation_status === "INCORRECT" &&
       reviewReturnKp === null
     ) {
       pendingCorrectKeyRef.current = null;
+      pendingResetKeyRef.current = key;
       const resetPolicy =
         bundle?.streak_reset_policy ??
         blueprintById[activeNode]?.streak_reset_policy ??
@@ -690,6 +721,7 @@ function AxiomPracticeContent() {
 
   const handleProblemCompleted = (response: PracticeSubmitResponse) => {
     pendingCorrectKeyRef.current = null;
+    pendingResetKeyRef.current = null;
     setLastSubmitResponse(response);
     fetchDashboard();
     const activeNode = bundle?.node_id || selectedNodeId;
@@ -796,6 +828,7 @@ function AxiomPracticeContent() {
 
   const handleCompleteLesson = (response: PracticeSubmitResponse) => {
     pendingCorrectKeyRef.current = null;
+    pendingResetKeyRef.current = null;
     const activeNode = bundle?.node_id || selectedNodeId;
     const activeKp = bundle?.cognitive_level || selectedKp;
     const targetForNode =
@@ -849,6 +882,7 @@ function AxiomPracticeContent() {
 
   const handleInspectorInstantMasterNode = async () => {
     pendingCorrectKeyRef.current = null;
+    pendingResetKeyRef.current = null;
     const activeNode = bundle?.node_id || selectedNodeId;
     const targetForNode =
       bundle?.mastery_streak_required && bundle.mastery_streak_required > 0
@@ -979,6 +1013,7 @@ function AxiomPracticeContent() {
                 type="button"
                 onClick={() => {
                   pendingCorrectKeyRef.current = null;
+                  pendingResetKeyRef.current = null;
                   setActiveView("DASHBOARD");
                   fetchDashboard();
                 }}
@@ -1091,7 +1126,7 @@ function AxiomPracticeContent() {
                     >
                       {group.nodes.map((bp) => (
                         <option key={bp.node_id} value={bp.node_id}>
-                          {bp.node_id} — {bp.title}
+                          {bp.node_id} — {resolveBlueprintTitle(bp)}
                         </option>
                       ))}
                     </optgroup>
@@ -1132,7 +1167,7 @@ function AxiomPracticeContent() {
                     >
                       {group.nodes.map((bp) => (
                         <option key={bp.node_id} value={bp.node_id}>
-                          {bp.node_id} ({bp.title})
+                          {bp.node_id} ({resolveBlueprintTitle(bp)})
                         </option>
                       ))}
                     </optgroup>
@@ -1249,6 +1284,7 @@ function AxiomPracticeContent() {
           onKeepPracticing={handleKeepPracticing}
           onReturnToDashboard={() => {
             pendingCorrectKeyRef.current = null;
+            pendingResetKeyRef.current = null;
             setReviewReturnKp(null);
             setActiveView("DASHBOARD");
             fetchDashboard();
