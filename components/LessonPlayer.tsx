@@ -1174,6 +1174,41 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
   );
 };
 
+export function getLineBracketIssue(line: string): string | null {
+  const stripped = line.replace(/\\(?:left|right)\b/g, "");
+  let parenDepth = 0;
+  let squareDepth = 0;
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i];
+    if (ch === "(") {
+      parenDepth++;
+    } else if (ch === ")") {
+      parenDepth--;
+      if (parenDepth < 0) {
+        return "extra ')' — missing '('";
+      }
+    } else if (ch === "[") {
+      squareDepth++;
+    } else if (ch === "]") {
+      squareDepth--;
+      if (squareDepth < 0) {
+        return "extra ']' — missing '['";
+      }
+    }
+  }
+  if (parenDepth > 0) {
+    return parenDepth === 1
+      ? "missing ')'"
+      : `missing ${parenDepth} ')' brackets`;
+  }
+  if (squareDepth > 0) {
+    return squareDepth === 1
+      ? "missing ']'"
+      : `missing ${squareDepth} ']' brackets`;
+  }
+  return null;
+}
+
 interface LiveMathPreviewBadgeProps {
   rawInput: string;
   dark?: boolean;
@@ -1187,6 +1222,11 @@ const LiveMathPreviewBadge: React.FC<LiveMathPreviewBadgeProps> = ({
   compact = false,
   testId,
 }) => {
+  const bracketIssue = useMemo(
+    () => (rawInput.trim() ? getLineBracketIssue(rawInput) : null),
+    [rawInput]
+  );
+
   const previewLatex = useMemo(
     () => rawInputToPreviewLatex(rawInput),
     [rawInput]
@@ -1210,7 +1250,7 @@ const LiveMathPreviewBadge: React.FC<LiveMathPreviewBadgeProps> = ({
     }
   }, [previewLatex]);
 
-  if (!rendered) return null;
+  if (!rendered && !bracketIssue) return null;
 
   return (
     <div
@@ -1218,7 +1258,11 @@ const LiveMathPreviewBadge: React.FC<LiveMathPreviewBadgeProps> = ({
       className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border ${
         compact ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm"
       } ${
-        dark
+        bracketIssue
+          ? dark
+            ? "border-rose-600/80 bg-rose-950/45"
+            : "border-rose-300 bg-rose-50/70"
+          : dark
           ? "border-indigo-700/60 bg-indigo-950/50"
           : "border-indigo-100 bg-indigo-50/40"
       }`}
@@ -1227,7 +1271,13 @@ const LiveMathPreviewBadge: React.FC<LiveMathPreviewBadgeProps> = ({
         className={`${
           compact ? "text-[11px]" : "text-xs"
         } font-semibold tracking-wide shrink-0 ${
-          dark ? "text-indigo-300" : "text-indigo-700"
+          bracketIssue
+            ? dark
+              ? "text-rose-300"
+              : "text-rose-700"
+            : dark
+            ? "text-indigo-300"
+            : "text-indigo-700"
         }`}
       >
         {compact ? "Preview:" : "Live Math Preview:"}
@@ -1237,7 +1287,7 @@ const LiveMathPreviewBadge: React.FC<LiveMathPreviewBadgeProps> = ({
           compact ? "text-sm" : "text-base"
         } ${dark ? "text-slate-100" : "text-slate-900"}`}
       >
-        {rendered.ok ? (
+        {rendered?.ok ? (
           <span
             suppressHydrationWarning
             className="inline align-baseline"
@@ -1253,6 +1303,19 @@ const LiveMathPreviewBadge: React.FC<LiveMathPreviewBadgeProps> = ({
           </span>
         )}
       </div>
+      {bracketIssue && (
+        <span
+          role="alert"
+          data-testid="singleline-bracket-warning"
+          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+            dark
+              ? "border-rose-600/80 bg-rose-950/80 text-rose-200"
+              : "border-rose-300 bg-white text-rose-700"
+          }`}
+        >
+          <span aria-hidden>⚠</span> Unmatched bracket ({bracketIssue})
+        </span>
+      )}
     </div>
   );
 };
@@ -1385,8 +1448,15 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
         }
       }
 
-      let note: { text: string; tone: "warn" | "ok" } | null = null;
-      if (maxBranchEqCount > 1) {
+      const bracketIssue = getLineBracketIssue(cleaned);
+
+      let note: { text: string; tone: "warn" | "ok" | "error" } | null = null;
+      if (bracketIssue) {
+        note = {
+          text: `Unmatched bracket on Line ${idx + 1} (${bracketIssue})`,
+          tone: "error",
+        };
+      } else if (maxBranchEqCount > 1) {
         note = {
           text: isOrLine
             ? "Keep strictly one = in each 'or' branch"
@@ -1449,7 +1519,15 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
         }
       }
 
-      return { idx, isFinalPosition, isRestrictionLine, ok, html, note };
+      return {
+        idx,
+        isFinalPosition,
+        isRestrictionLine,
+        bracketIssue,
+        ok,
+        html,
+        note,
+      };
     });
   }, [rawInput, resolvedMin, mode, targetVar, acceptBareFinal]);
 
@@ -1483,7 +1561,11 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
           <li
             key={row.idx}
             className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
-              dark
+              row.bracketIssue
+                ? dark
+                  ? "border-rose-500/80 bg-rose-950/40 text-slate-100"
+                  : "border-rose-300 bg-rose-50/75 text-slate-900"
+                : dark
                 ? "border-slate-700/80 bg-slate-900/80 text-slate-100"
                 : "border-slate-200/80 bg-white/90 text-slate-900"
             }`}
@@ -1491,7 +1573,11 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
             <div className="flex items-center gap-2 min-w-0 flex-1 overflow-x-auto overflow-y-hidden max-w-full py-1.5 leading-normal">
               <span
                 className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
-                  row.isFinalPosition
+                  row.bracketIssue
+                    ? dark
+                      ? "bg-rose-950 text-rose-200 border border-rose-600/80"
+                      : "bg-rose-100 text-rose-800 border border-rose-300"
+                    : row.isFinalPosition
                     ? dark
                       ? "bg-emerald-950 text-emerald-300 border border-emerald-700/70"
                       : "bg-emerald-50 text-emerald-700 border border-emerald-200"
@@ -1531,8 +1617,18 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
 
             {row.note && (
               <span
+                role={row.note.tone === "error" ? "alert" : undefined}
+                data-testid={
+                  row.note.tone === "error"
+                    ? `multiline-bracket-warning-${row.idx + 1}`
+                    : undefined
+                }
                 className={`shrink-0 text-[10px] font-semibold ${
-                  row.note.tone === "ok"
+                  row.note.tone === "error"
+                    ? dark
+                      ? "inline-flex items-center gap-1 rounded-md border border-rose-600/80 bg-rose-950/80 px-2 py-0.5 text-rose-200"
+                      : "inline-flex items-center gap-1 rounded-md border border-rose-300 bg-white px-2 py-0.5 text-rose-700"
+                    : row.note.tone === "ok"
                     ? dark
                       ? "text-emerald-300"
                       : "text-emerald-700"
@@ -1541,6 +1637,7 @@ const LiveMultiLineMathPreview: React.FC<LiveMultiLineMathPreviewProps> = ({
                     : "text-amber-700"
                 }`}
               >
+                {row.note.tone === "error" && <span aria-hidden>⚠</span>}
                 {row.note.text}
               </span>
             )}
@@ -2836,9 +2933,46 @@ function deriveMultiLineStepGuide(
 
   // Wave 3E: Grade 9 Algebraic Fractions multi-step working (simplify, multiply/divide, monomial & binomial LCD)
   if (bundle.node_id === "gr9_alg_010") {
+    const taskId = bundle.task_id || "";
+    if (taskId === "simp_hcf_over_monomial") {
+      return {
+        expectedSteps: 2,
+        minSteps: 2,
+        maxSteps: 3,
+        mode: "algebraic_fraction_steps",
+        targetVar: "",
+        instructionLabel:
+          "one simplification step per line (factor out the monomial HCF first, then cancel)",
+        hints: [
+          "Line 1: Factor out the monomial HCF from the numerator (e.g. (3x(x - 2))/(3x))",
+          "Line 2: Cancel the common monomial factor (final simplified expression)",
+        ],
+        placeholder: "e.g.\n(3x(x - 2))/(3x)\nx - 2",
+      };
+    }
+    if (taskId === "simp_hcf_trinomial_over_hcf_dots") {
+      return {
+        expectedSteps: 2,
+        minSteps: 2,
+        maxSteps: 4,
+        mode: "algebraic_fraction_steps",
+        targetVar: "",
+        instructionLabel:
+          "one simplification step per line (intermediate HCF & DOTS factorisation lines are accepted)",
+        hints: [
+          "Line 1: Extract the HCF from numerator and denominator (or factorise fully)",
+          "Line 2: Factorise the remaining trinomial and Difference of Two Squares",
+          "Final line: Cancel common factors (final simplified fraction)",
+        ],
+        placeholder:
+          "e.g.\n(4(x + 3)(x - 5))/(8(x^2 - 25))\n(4(x + 3)(x - 5))/(8(x + 5)(x - 5))\n(x + 3)/(2(x + 5))",
+      };
+    }
     const steps = Math.max(2, bundle.expected_arity || 2);
     return {
       expectedSteps: steps,
+      minSteps: 2,
+      maxSteps: Math.max(4, steps + 2),
       mode: "algebraic_fraction_steps",
       targetVar: "",
       instructionLabel:
@@ -4335,6 +4469,21 @@ export interface LessonPlayerProps {
   onInstantMasterNode?: () => Promise<void> | void;
 }
 
+// Persist seen lesson intros & completed KP worked examples across transient
+// LessonPlayer remounts (e.g. when a parent loading spinner briefly unmounts
+// the player after a retry or streak reset).
+const SEEN_LESSON_NODE_KEYS = new Set<string>();
+const COMPLETED_KP_KEYS = new Set<string>();
+
+function isRetryOrTwinFsmState(fsmState?: string | null): boolean {
+  return (
+    fsmState === "S1_SOCRATIC_RETRY" ||
+    fsmState === "S2_SOCRATIC_GUIDED" ||
+    fsmState === "S3_TRANSFER_PROBLEM" ||
+    fsmState === "S4_DOWNGRADE_L1"
+  );
+}
+
 export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   bundle,
   learnerId,
@@ -4389,23 +4538,46 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const hasLessonContent = Boolean(bundle.lesson_markdown) || hasBlueprintLesson;
   const kpKey = `${learnerId}__${bundle.node_id}__kp_${bundle.cognitive_level}`;
   const nodeLessonKey = `${learnerId}__${bundle.node_id}`;
-  const shouldAutoShowStage1Lesson =
-    bundle.cognitive_level === 1 &&
-    kpQuestionsCompleted === 0 &&
-    (hasLessonContent || hasWorkedExample);
+  const isRetryOrTwinBundle = isRetryOrTwinFsmState(bundle.fsm_state);
 
-  const [completedKpKeys, setCompletedKpKeys] = useState<string[]>([]);
-  const [seenLessonNodeKeys, setSeenLessonNodeKeys] = useState<string[]>(() =>
-    shouldAutoShowStage1Lesson ? [nodeLessonKey] : []
+  const [completedKpKeys, setCompletedKpKeys] = useState<string[]>(() =>
+    COMPLETED_KP_KEYS.has(kpKey) || kpQuestionsCompleted > 0 || isRetryOrTwinBundle
+      ? [kpKey]
+      : []
   );
-  const [stageMode, setStageMode] = useState<StageMode>(() =>
-    shouldAutoShowStage1Lesson ? "lesson" : "practice"
-  );
-  const [stage, setStage] = useState<LessonStage>(
-    hasWorkedExample && kpQuestionsCompleted === 0
+  const [seenLessonNodeKeys, setSeenLessonNodeKeys] = useState<string[]>(() => {
+    const alreadySeen =
+      SEEN_LESSON_NODE_KEYS.has(nodeLessonKey) ||
+      COMPLETED_KP_KEYS.has(kpKey) ||
+      kpQuestionsCompleted > 0 ||
+      isRetryOrTwinBundle;
+    const autoShow =
+      bundle.cognitive_level === 1 &&
+      !alreadySeen &&
+      (hasLessonContent || hasWorkedExample);
+    return alreadySeen || autoShow ? [nodeLessonKey] : [];
+  });
+  const [stageMode, setStageMode] = useState<StageMode>(() => {
+    const alreadySeen =
+      SEEN_LESSON_NODE_KEYS.has(nodeLessonKey) ||
+      COMPLETED_KP_KEYS.has(kpKey) ||
+      kpQuestionsCompleted > 0 ||
+      isRetryOrTwinBundle;
+    const autoShow =
+      bundle.cognitive_level === 1 &&
+      !alreadySeen &&
+      (hasLessonContent || hasWorkedExample);
+    return autoShow ? "lesson" : "practice";
+  });
+  const [stage, setStage] = useState<LessonStage>(() => {
+    const alreadyCompleted =
+      COMPLETED_KP_KEYS.has(kpKey) ||
+      kpQuestionsCompleted > 0 ||
+      isRetryOrTwinBundle;
+    return hasWorkedExample && !alreadyCompleted
       ? "STAGE_2_FADED_STEP"
-      : "STAGE_3_PRACTICE"
-  );
+      : "STAGE_3_PRACTICE";
+  });
   const [isNotebookCollapsed, setIsNotebookCollapsed] =
     useState<boolean>(false);
   const isNarrow = useSyncExternalStore(
@@ -4446,7 +4618,30 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitResult, setSubmitResult] =
     useState<PracticeSubmitResponse | null>(null);
+  const [feedbackSeq, setFeedbackSeq] = useState<number>(0);
+  const [feedbackFlash, setFeedbackFlash] = useState<boolean>(false);
+  const feedbackFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
   const [networkError, setNetworkError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackFlashTimerRef.current !== null) {
+        clearTimeout(feedbackFlashTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (seenLessonNodeKeys.includes(nodeLessonKey) || stageMode === "practice") {
+      SEEN_LESSON_NODE_KEYS.add(nodeLessonKey);
+    }
+    if (completedKpKeys.includes(kpKey) || stage === "STAGE_3_PRACTICE") {
+      COMPLETED_KP_KEYS.add(kpKey);
+      SEEN_LESSON_NODE_KEYS.add(nodeLessonKey);
+    }
+  }, [seenLessonNodeKeys, completedKpKeys, nodeLessonKey, kpKey, stageMode, stage]);
 
   const effectiveSeed = seed ?? 1;
   const exampleContextKey = `${learnerId}__${bundle.node_id}__${bundle.cognitive_level}__${bundle.problem_instance_id ?? ""}__${effectiveSeed}`;
@@ -4522,10 +4717,16 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     const withWe = Boolean(bundle.worked_example);
     const withLesson =
       withWe || Boolean(bundle.lesson_markdown) || hasBlueprintLesson;
+    const isRetryOrTwinNext = isRetryOrTwinFsmState(bundle.fsm_state);
     const alreadyCompletedThisKp =
-      completedKpKeys.includes(kpKey) || kpQuestionsCompleted > 0;
+      completedKpKeys.includes(kpKey) ||
+      COMPLETED_KP_KEYS.has(kpKey) ||
+      kpQuestionsCompleted > 0 ||
+      isRetryOrTwinNext;
     const alreadySeenNodeLesson =
-      seenLessonNodeKeys.includes(nodeLessonKey) || kpQuestionsCompleted > 0;
+      seenLessonNodeKeys.includes(nodeLessonKey) ||
+      SEEN_LESSON_NODE_KEYS.has(nodeLessonKey) ||
+      alreadyCompletedThisKp;
 
     // Always clear faded-step inputs, feedback, and Example tab override on problem/node/KP/seed changes.
     setExampleTabOverride(null);
@@ -4541,6 +4742,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       if (!completedKpKeys.includes(kpKey)) {
         setCompletedKpKeys((prev) => [...prev, kpKey]);
       }
+      if (!seenLessonNodeKeys.includes(nodeLessonKey)) {
+        setSeenLessonNodeKeys((prev) => [...prev, nodeLessonKey]);
+      }
       setStage("STAGE_3_PRACTICE");
       setFadedStatus("CORRECT");
     } else if (withWe) {
@@ -4552,7 +4756,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     }
 
     // Show Study Cards / Full Lesson Notes automatically at the start of Stage 1 ONLY.
-    // Advancing to Stage 2, 3, or 4 stays in Practice / Worked Example mode.
+    // Advancing to Stage 2, 3, or 4, or continuing after a retry/twin problem, stays in Practice mode.
     if (withLesson && bundle.cognitive_level === 1 && !alreadySeenNodeLesson) {
       setSeenLessonNodeKeys((prev) =>
         prev.includes(nodeLessonKey) ? prev : [...prev, nodeLessonKey]
@@ -4560,6 +4764,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       setStageMode("lesson");
       setIsNotebookCollapsed(false);
     } else {
+      if (!seenLessonNodeKeys.includes(nodeLessonKey)) {
+        setSeenLessonNodeKeys((prev) => [...prev, nodeLessonKey]);
+      }
       setStageMode("practice");
     }
 
@@ -4576,6 +4783,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     setSelectedReasonCode("");
     setReasonQuery("");
     setSubmitResult(null);
+    setFeedbackSeq(0);
+    setFeedbackFlash(false);
     setNetworkError(null);
     setGodModeNotice(null);
   }
@@ -4890,7 +5099,12 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   };
 
   const markKpExampleDone = () => {
+    COMPLETED_KP_KEYS.add(kpKey);
+    SEEN_LESSON_NODE_KEYS.add(nodeLessonKey);
     setCompletedKpKeys((prev) => (prev.includes(kpKey) ? prev : [...prev, kpKey]));
+    setSeenLessonNodeKeys((prev) =>
+      prev.includes(nodeLessonKey) ? prev : [...prev, nodeLessonKey]
+    );
   };
 
   const handleProceedToPractice = () => {
@@ -5219,16 +5433,36 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       }
 
       const data: PracticeSubmitResponse = await res.json();
+      markKpExampleDone();
       setSubmitResult(data);
+      setFeedbackSeq((prev) => prev + 1);
+      setFeedbackFlash(true);
+      if (feedbackFlashTimerRef.current !== null) {
+        clearTimeout(feedbackFlashTimerRef.current);
+      }
+      feedbackFlashTimerRef.current = setTimeout(() => {
+        setFeedbackFlash(false);
+      }, 650);
       problemStartTimeRef.current = Date.now();
 
       if (onSubmissionEvaluated) {
         onSubmissionEvaluated(data, rawInputValue.trim());
       }
 
+      const revealedSolutionAndLocked =
+        data.evaluation_status === "INCORRECT" &&
+        (Boolean(data.next_problem) ||
+          Boolean(
+            data.solution_steps_sa_latex &&
+              data.solution_steps_sa_latex.length > 0
+          ));
+
       if (data.evaluation_status === "CORRECT") {
-        markKpExampleDone();
         setFadedStatus("CORRECT");
+        setTimeout(() => {
+          nextProblemBtnRef.current?.focus();
+        }, 60);
+      } else if (revealedSolutionAndLocked) {
         setTimeout(() => {
           nextProblemBtnRef.current?.focus();
         }, 60);
@@ -5313,19 +5547,39 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
   const handlePracticeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isPracticeInputDisabled) return;
     const serialized = getSerializedPracticeInput();
     if (!serialized) return;
     await submitPracticePayload(serialized);
   };
 
   const handleSkipDiagnostic = async () => {
+    if (isPracticeInputDisabled) return;
     await submitPracticePayload("SKIPPED_DIAGNOSTIC");
   };
 
   const workedExample = bundle.worked_example;
   const isPracticeStage = stage === "STAGE_3_PRACTICE";
+  const isSolutionRevealedAndLocked = Boolean(
+    submitResult &&
+      submitResult.evaluation_status === "INCORRECT" &&
+      (Boolean(submitResult.next_problem) ||
+        Boolean(
+          submitResult.solution_steps_sa_latex &&
+            submitResult.solution_steps_sa_latex.length > 0
+        ))
+  );
+  const isActiveRetryState = Boolean(
+    submitResult &&
+      !isSolutionRevealedAndLocked &&
+      (submitResult.evaluation_status === "INCORRECT" ||
+        submitResult.fsm_state === "S1_SOCRATIC_RETRY" ||
+        submitResult.fsm_state === "S2_SOCRATIC_GUIDED")
+  );
   const isPracticeInputDisabled =
-    isSubmitting || submitResult?.evaluation_status === "CORRECT";
+    isSubmitting ||
+    submitResult?.evaluation_status === "CORRECT" ||
+    isSolutionRevealedAndLocked;
 
   const fadedEquationLatex =
     !isLoadingActiveExample && activeDisplayedWorkedExample
@@ -5475,7 +5729,25 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const notebookCols = "42fr 58fr";
 
   // 4-tier elastic scaffolding. Hint 1 is action-oriented (never repeats Key Rule).
-  const pinnedSource = twinExample ?? workedExample ?? null;
+  // Prefer the practice prompt's own non-spoiler worked_example so the left notebook
+  // and scaffolding hints stay aligned with the active task/concept.
+  const isWorkedExampleSafeForPractice = Boolean(
+    activeTabWorkedExample &&
+      normalizeMathExpression(
+        activeTabWorkedExample.example_prompt_sa_latex
+      ) !== normalizeMathExpression(bundle.prompt_sa_latex)
+  );
+  const alignedPracticeNotebookExample: InteractiveWorkedExample | null =
+    isViewingBundleKp && isWorkedExampleSafeForPractice
+      ? activeTabWorkedExample
+      : activeTabTwinExample ?? activeTabWorkedExample;
+  const pinnedSource =
+    (isViewingBundleKp && isWorkedExampleSafeForPractice
+      ? activeTabWorkedExample
+      : null) ??
+    workedExample ??
+    twinExample ??
+    null;
   const pinnedNotebookEx = pinnedSource
     ? toNotebookExample(pinnedSource, bundle.cognitive_level, topicTitle)
     : null;
@@ -5543,7 +5815,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         seed={effectiveSeed}
         theme={theme}
         workedExample={activeTabWorkedExample}
-        twinExample={activeTabTwinExample}
+        twinExample={alignedPracticeNotebookExample}
         lessonMarkdown={effectiveLessonMarkdown}
         hasBlueprintLesson={hasBlueprintLesson || Boolean(effectiveLessonMarkdown)}
         visualPayload={bundle.visual_payload}
@@ -5552,7 +5824,17 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         compactTabs={isNarrow}
         forceRevealAll={hintTier >= 4 || (!isLessonMode && !isPracticeStage)}
         stageMode={isLessonMode ? "lesson" : "practice"}
-        onExitLesson={isLessonMode ? () => setStageMode("practice") : undefined}
+        onExitLesson={
+          isLessonMode
+            ? () => {
+                SEEN_LESSON_NODE_KEYS.add(nodeLessonKey);
+                setSeenLessonNodeKeys((prev) =>
+                  prev.includes(nodeLessonKey) ? prev : [...prev, nodeLessonKey]
+                );
+                setStageMode("practice");
+              }
+            : undefined
+        }
         exitLessonLabel={
           !isPracticeStage ? "Try Final Step →" : "Start Practice →"
         }
@@ -5658,7 +5940,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
               <button
                 type="button"
-                disabled={isAutoFilling || isSubmitting}
+                disabled={
+                  isAutoFilling ||
+                  isSubmitting ||
+                  (isPracticeStage && isPracticeInputDisabled)
+                }
                 onClick={handleInspectorAutoFill}
                 className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 ${
                   isSlate
@@ -6702,8 +6988,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               >
                                 {isSubmitting
                                   ? "Grading..."
-                                  : submitResult?.evaluation_status ===
-                                    "INCORRECT"
+                                  : isSolutionRevealedAndLocked
+                                  ? "Answer Locked"
+                                  : isActiveRetryState
                                   ? "Check Retry"
                                   : "Submit Selection"}
                               </button>
@@ -6826,8 +7113,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               >
                                 {isSubmitting
                                   ? "Grading..."
-                                  : submitResult?.evaluation_status ===
-                                    "INCORRECT"
+                                  : isSolutionRevealedAndLocked
+                                  ? "Answer Locked"
+                                  : isActiveRetryState
                                   ? "Check Retry"
                                   : "Submit Bounds"}
                               </button>
@@ -6911,8 +7199,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               >
                                 {isSubmitting
                                   ? "Grading..."
-                                  : submitResult?.evaluation_status ===
-                                    "INCORRECT"
+                                  : isSolutionRevealedAndLocked
+                                  ? "Answer Locked"
+                                  : isActiveRetryState
                                   ? "Check Retry"
                                   : "Submit Choice"}
                               </button>
@@ -7212,8 +7501,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               >
                                 {isSubmitting
                                   ? "Grading..."
-                                  : submitResult?.evaluation_status ===
-                                    "INCORRECT"
+                                  : isSolutionRevealedAndLocked
+                                  ? "Answer Locked"
+                                  : isActiveRetryState
                                   ? "Check Retry"
                                   : "Submit All Parts"}
                               </button>
@@ -7342,8 +7632,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               >
                                 {isSubmitting
                                   ? "Grading..."
-                                  : submitResult?.evaluation_status ===
-                                    "INCORRECT"
+                                  : isSolutionRevealedAndLocked
+                                  ? "Answer Locked"
+                                  : isActiveRetryState
                                   ? "Check Retry"
                                   : "Submit Steps"}
                               </button>
@@ -7458,8 +7749,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               >
                                 {isSubmitting
                                   ? "Grading..."
-                                  : submitResult?.evaluation_status ===
-                                    "INCORRECT"
+                                  : isSolutionRevealedAndLocked
+                                  ? "Answer Locked"
+                                  : isActiveRetryState
                                   ? "Check Retry"
                                   : "Submit Answer"}
                               </button>
@@ -7543,20 +7835,37 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
                 {submitResult && (() => {
                   const trapTriggered = isTrapDiagnosticFeedback(submitResult);
-                  const workedSteps =
-                    submitResult.solution_steps_sa_latex ??
-                    (submitResult.evaluation_status === "CORRECT"
-                      ? bundle.solution_steps_sa_latex
-                      : null);
+                  const isBracketFormatIntercept =
+                    submitResult.evaluation_status === "FORMAT_INTERCEPT" &&
+                    /bracket/i.test(submitResult.feedback_sa_latex || "");
+                  // Never reveal full worked solution steps while the learner can still
+                  // submit a retry on the same question. Only display worked steps once
+                  // the question is answered correctly or retries are exhausted and locked.
+                  const canShowWorkedSolution =
+                    submitResult.evaluation_status === "CORRECT" ||
+                    isSolutionRevealedAndLocked;
+                  const workedSteps = canShowWorkedSolution
+                    ? submitResult.solution_steps_sa_latex ??
+                      bundle.solution_steps_sa_latex ??
+                      null
+                    : null;
+                  const flashRingClass = feedbackFlash
+                    ? submitResult.evaluation_status === "CORRECT"
+                      ? "ring-2 ring-emerald-400/80"
+                      : submitResult.evaluation_status === "FORMAT_INTERCEPT"
+                      ? "ring-2 ring-sky-400/80"
+                      : "ring-2 ring-amber-400/90"
+                    : "";
 
                   return (
                     <div
                       role="status"
                       aria-live="polite"
+                      data-attempt-seq={feedbackSeq}
                       data-testid={
                         trapTriggered ? "trap-diagnostic-banner" : "submit-feedback-banner"
                       }
-                      className={`rounded-xl border px-4 py-3.5 space-y-2.5 ${
+                      className={`rounded-xl border px-4 py-3.5 space-y-2.5 transition-all duration-300 ${flashRingClass} ${
                         submitResult.evaluation_status === "CORRECT"
                           ? isSlate
                             ? "bg-emerald-950/50 border-emerald-700 text-emerald-100"
@@ -7594,17 +7903,38 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                 : "Correct (Guided Completion — Now Try Transfer Check)"
                               : submitResult.sub_step_verified
                               ? "Intermediate Step Verified"
+                              : isBracketFormatIntercept
+                              ? "Bracket Check — Fix Unmatched Bracket (No Penalty)"
                               : submitResult.evaluation_status ===
                                 "FORMAT_INTERCEPT"
                               ? "SA Notation Format Reminder (No Penalty)"
+                              : isSolutionRevealedAndLocked
+                              ? trapTriggered
+                                ? "Classroom Trap — Worked Solution Revealed"
+                                : "Worked Solution Revealed — Try a Similar Problem"
                               : trapTriggered
                               ? "Diagnostic Catch"
                               : "Diagnostic Feedback — Correct Your Answer Above"}
                           </span>
                         </div>
-                        <span className="text-[11px] font-medium opacity-80">
-                          {formatFsmState(submitResult.fsm_state)}
-                        </span>
+                        <div className="flex items-center gap-2">
+                          {feedbackSeq > 1 &&
+                            submitResult.evaluation_status !== "CORRECT" && (
+                              <span
+                                data-testid="feedback-attempt-badge"
+                                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold tabular-nums ${
+                                  isSlate
+                                    ? "border-slate-600 bg-slate-800/80 text-slate-200"
+                                    : "border-current/20 bg-white/80 text-slate-700"
+                                }`}
+                              >
+                                Check #{feedbackSeq}
+                              </span>
+                            )}
+                          <span className="text-[11px] font-medium opacity-80">
+                            {formatFsmState(submitResult.fsm_state)}
+                          </span>
+                        </div>
                       </div>
 
                       <div
@@ -7618,34 +7948,35 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         />
                       </div>
 
-                      {trapTriggered && (
+                      {trapTriggered && !isSolutionRevealedAndLocked && (
                         <p className="text-xs opacity-80">
                           Your previous input is still above — review this trap and
                           adjust your answer to retry.
                         </p>
                       )}
 
-                      {submitResult.socratic_prompt && (
-                        <div
-                          className={`mt-1.5 rounded-lg border p-3 text-sm overflow-x-auto max-w-full ${
-                            isSlate
-                              ? "bg-slate-900/90 border-indigo-700 text-slate-100"
-                              : "bg-white/85 border-indigo-200/80 text-slate-800"
-                          }`}
-                        >
-                          <span
-                            className={`block text-xs font-semibold tracking-wide mb-0.5 ${
-                              isSlate ? "text-indigo-300" : "text-indigo-700"
+                      {submitResult.socratic_prompt &&
+                        !isSolutionRevealedAndLocked && (
+                          <div
+                            className={`mt-1.5 rounded-lg border p-3 text-sm overflow-x-auto max-w-full ${
+                              isSlate
+                                ? "bg-slate-900/90 border-indigo-700 text-slate-100"
+                                : "bg-white/85 border-indigo-200/80 text-slate-800"
                             }`}
                           >
-                            Guided Step-by-Step Hint
-                          </span>
-                          <RichMarkdownPrompt
-                            content={submitResult.socratic_prompt}
-                            dark={isSlate}
-                          />
-                        </div>
-                      )}
+                            <span
+                              className={`block text-xs font-semibold tracking-wide mb-0.5 ${
+                                isSlate ? "text-indigo-300" : "text-indigo-700"
+                              }`}
+                            >
+                              Guided Step-by-Step Hint
+                            </span>
+                            <RichMarkdownPrompt
+                              content={submitResult.socratic_prompt}
+                              dark={isSlate}
+                            />
+                          </div>
+                        )}
 
                       {workedSteps && workedSteps.length > 0 && (
                         <WorkedSolutionStepsCard
@@ -7713,23 +8044,29 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                           )
                         ))}
 
-                      {submitResult.evaluation_status === "INCORRECT" &&
-                        submitResult.next_problem &&
-                        onProblemCompleted && (
-                          <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-amber-200/60 mt-2">
-                            <span className="text-xs opacity-80">
-                              Fix your answer above and click{" "}
-                              <strong>Check Retry</strong>, or:
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => onProblemCompleted(submitResult)}
-                              className="inline-flex items-center justify-center rounded-lg border border-amber-300 bg-white px-3 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100/60 transition cursor-pointer"
-                            >
-                              Switch to Simpler Foundation Problem &rarr;
-                            </button>
-                          </div>
-                        )}
+                      {isSolutionRevealedAndLocked && onProblemCompleted && (
+                        <div
+                          data-testid="solution-locked-action-bar"
+                          className={`pt-2 flex flex-wrap items-center justify-between gap-2 border-t mt-2 ${
+                            isSlate
+                              ? "border-amber-700/60"
+                              : "border-amber-200/80"
+                          }`}
+                        >
+                          <span className="text-xs opacity-90">
+                            This question is now locked so you can study the worked
+                            solution, then practise a fresh twin question.
+                          </span>
+                          <button
+                            ref={nextProblemBtnRef}
+                            type="button"
+                            onClick={() => onProblemCompleted(submitResult)}
+                            className="inline-flex items-center justify-center rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-indigo-500 transition cursor-pointer"
+                          >
+                            Try a Similar Problem &rarr;
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })()}
