@@ -2,6 +2,8 @@
 
 import React, { useMemo, useState } from "react";
 import { SaLatexMath } from "../LessonPlayer";
+import { GeometryDiagram } from "../geometry/GeometryDiagram";
+import type { DiagramSpec } from "../../lib/geometryTypes";
 
 interface LessonMarkdownRendererProps {
   markdown: string;
@@ -635,15 +637,118 @@ export const RichMarkdownPrompt: React.FC<{
   );
 };
 
+export type GeometryDiagramParseResult =
+  | { ok: true; spec: DiagramSpec }
+  | { ok: false; error: string };
+
+export function parseGeometryDiagramSpec(
+  rawJson: string
+): GeometryDiagramParseResult {
+  const trimmed = rawJson.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      error: "Unable to display geometry diagram (empty specification).",
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return {
+      ok: false,
+      error: "Unable to display geometry diagram (malformed JSON).",
+    };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      error: "Unable to display geometry diagram (invalid specification).",
+    };
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.version !== "1.0" && obj.version !== "1.1") {
+    return {
+      ok: false,
+      error: "Unable to display geometry diagram (unsupported version).",
+    };
+  }
+  if (obj.kind !== undefined && obj.kind !== "euclidean") {
+    return {
+      ok: false,
+      error: "Unable to display geometry diagram (unsupported diagram kind).",
+    };
+  }
+  const viewBox = obj.viewBox;
+  if (
+    !viewBox ||
+    typeof viewBox !== "object" ||
+    Array.isArray(viewBox) ||
+    typeof (viewBox as Record<string, unknown>).width !== "number" ||
+    typeof (viewBox as Record<string, unknown>).height !== "number" ||
+    !Number.isFinite((viewBox as Record<string, unknown>).width) ||
+    !Number.isFinite((viewBox as Record<string, unknown>).height) ||
+    ((viewBox as Record<string, unknown>).width as number) <= 0 ||
+    ((viewBox as Record<string, unknown>).height as number) <= 0
+  ) {
+    return {
+      ok: false,
+      error: "Unable to display geometry diagram (invalid viewBox).",
+    };
+  }
+  const points = obj.points;
+  if (!points || typeof points !== "object" || Array.isArray(points)) {
+    return {
+      ok: false,
+      error: "Unable to display geometry diagram (missing points).",
+    };
+  }
+  const segments = obj.segments === undefined ? [] : obj.segments;
+  const polygons = obj.polygons === undefined ? [] : obj.polygons;
+  const angles = obj.angles === undefined ? [] : obj.angles;
+  if (
+    !Array.isArray(segments) ||
+    !Array.isArray(polygons) ||
+    !Array.isArray(angles)
+  ) {
+    return {
+      ok: false,
+      error: "Unable to display geometry diagram (invalid geometry arrays).",
+    };
+  }
+  const altText =
+    typeof obj.altText === "string" && obj.altText.trim().length > 0
+      ? obj.altText.trim()
+      : "Geometry diagram";
+  const spec: DiagramSpec = {
+    version: obj.version,
+    kind: "euclidean",
+    viewBox: {
+      width: (viewBox as Record<string, number>).width,
+      height: (viewBox as Record<string, number>).height,
+    },
+    notToScale: Boolean(obj.notToScale),
+    altText,
+    points: points as DiagramSpec["points"],
+    segments: segments as DiagramSpec["segments"],
+    polygons: polygons as DiagramSpec["polygons"],
+    angles: angles as DiagramSpec["angles"],
+  };
+  return { ok: true, spec };
+}
+
 interface ListItemBlock {
   text: string;
   subBullets: string[];
   mathBlocks: string[];
+  diagramBlocks: string[];
 }
 
 type MdBlock =
   | { kind: "h3"; text: string }
   | { kind: "math"; tex: string }
+  | { kind: "geometry-diagram"; rawJson: string }
+  | { kind: "code"; lang: string; code: string }
   | {
       kind: "table";
       headers: string[];
@@ -679,6 +784,39 @@ function classifySectionTone(heading: string | null): MdSection["tone"] {
   if (low.includes("worked example")) return "example";
   if (low.includes("core rules") || low.includes("method")) return "rules";
   return "default";
+}
+
+function matchFenceOpen(
+  trimmedLine: string
+): { fenceLen: number; lang: string } | null {
+  const m = trimmedLine.match(/^(`{3,})\s*([^\s`]*)\s*$/);
+  if (!m) return null;
+  return { fenceLen: m[1].length, lang: m[2].toLowerCase() };
+}
+
+function isFenceClose(trimmedLine: string, fenceLen: number): boolean {
+  const m = trimmedLine.match(/^(`{3,})\s*$/);
+  return Boolean(m && m[1].length >= fenceLen);
+}
+
+function consumeFencedCodeBlock(
+  lines: string[],
+  startIdx: number
+): { lang: string; body: string; nextIdx: number } {
+  const open = matchFenceOpen(lines[startIdx].trim());
+  const fenceLen = open?.fenceLen ?? 3;
+  const lang = open?.lang ?? "";
+  const bodyLines: string[] = [];
+  let idx = startIdx + 1;
+  while (idx < lines.length) {
+    if (isFenceClose(lines[idx].trim(), fenceLen)) {
+      idx++;
+      break;
+    }
+    bodyLines.push(lines[idx]);
+    idx++;
+  }
+  return { lang, body: bodyLines.join("\n"), nextIdx: idx };
 }
 
 function consumeDisplayMathBlock(
@@ -747,6 +885,23 @@ function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
       continue;
     }
 
+    // Fenced code block (including ```geometry-diagram JSON blocks)
+    const fenceOpen = matchFenceOpen(trimmed);
+    if (fenceOpen) {
+      const consumed = consumeFencedCodeBlock(lines, i);
+      if (consumed.lang === "geometry-diagram") {
+        blocks.push({ kind: "geometry-diagram", rawJson: consumed.body });
+      } else {
+        blocks.push({
+          kind: "code",
+          lang: consumed.lang,
+          code: consumed.body,
+        });
+      }
+      i = consumed.nextIdx;
+      continue;
+    }
+
     // Standalone display math block $$...$$
     if (trimmed.startsWith("$$")) {
       const consumed = consumeDisplayMathBlock(lines, i);
@@ -796,6 +951,16 @@ function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
             i = consumed.nextIdx;
             continue;
           }
+          if (
+            nextIndent > baseIndent &&
+            items.length > 0 &&
+            matchFenceOpen(nextTrim)?.lang === "geometry-diagram"
+          ) {
+            const consumed = consumeFencedCodeBlock(lines, look);
+            items[items.length - 1].diagramBlocks.push(consumed.body);
+            i = consumed.nextIdx;
+            continue;
+          }
           break;
         }
         const lIndent = l.length - l.trimStart().length;
@@ -812,6 +977,12 @@ function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
             i = consumed.nextIdx;
             continue;
           }
+          if (matchFenceOpen(lt)?.lang === "geometry-diagram") {
+            const consumed = consumeFencedCodeBlock(lines, i);
+            items[items.length - 1].diagramBlocks.push(consumed.body);
+            i = consumed.nextIdx;
+            continue;
+          }
           break;
         }
         const topMatch = lt.match(/^[-*]\s+(.+)$/);
@@ -820,6 +991,7 @@ function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
             text: topMatch[1].trim(),
             subBullets: [],
             mathBlocks: [],
+            diagramBlocks: [],
           });
           i++;
           continue;
@@ -867,6 +1039,36 @@ function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
               prevEndsWithColon
             ) {
               items[items.length - 1].mathBlocks.push(consumed.tex);
+              i = consumed.nextIdx;
+              continue;
+            }
+            break;
+          }
+
+          if (
+            items.length > 0 &&
+            matchFenceOpen(nextTrim)?.lang === "geometry-diagram"
+          ) {
+            const consumed = consumeFencedCodeBlock(lines, look);
+            let afterDiagram = consumed.nextIdx;
+            while (
+              afterDiagram < lines.length &&
+              !lines[afterDiagram].trim()
+            ) {
+              afterDiagram++;
+            }
+            const followedByNextStep =
+              afterDiagram < lines.length &&
+              /^\d+\.\s+\S/.test(lines[afterDiagram].trim());
+            const prevEndsWithColon = items[items.length - 1].text
+              .trim()
+              .endsWith(":");
+            if (
+              nextIndent > baseIndent ||
+              followedByNextStep ||
+              prevEndsWithColon
+            ) {
+              items[items.length - 1].diagramBlocks.push(consumed.body);
               i = consumed.nextIdx;
               continue;
             }
@@ -922,6 +1124,12 @@ function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
             i++;
             continue;
           }
+          if (matchFenceOpen(lt)?.lang === "geometry-diagram") {
+            const consumed = consumeFencedCodeBlock(lines, i);
+            items[items.length - 1].diagramBlocks.push(consumed.body);
+            i = consumed.nextIdx;
+            continue;
+          }
           break;
         }
 
@@ -931,6 +1139,7 @@ function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
             text: topMatch[1].trim(),
             subBullets: [],
             mathBlocks: [],
+            diagramBlocks: [],
           });
           i++;
           continue;
@@ -953,6 +1162,7 @@ function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
         /^#{1,6}\s+/.test(lt) ||
         lt.startsWith(">") ||
         lt.startsWith("$$") ||
+        matchFenceOpen(lt) !== null ||
         (i + 1 < lines.length &&
           isTableHeaderCandidate(l) &&
           isTableSeparatorRow(lines[i + 1])) ||
@@ -985,8 +1195,23 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
     lines: string[];
   }[] = [{ heading: null, tone: "default", lines: [] }];
 
+  let activeFenceLen: number | null = null;
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
+    const fenceProbe = trimmed.replace(/^>\s?/, "").trim();
+    if (activeFenceLen !== null) {
+      rawSections[rawSections.length - 1].lines.push(rawLine);
+      if (isFenceClose(fenceProbe, activeFenceLen)) {
+        activeFenceLen = null;
+      }
+      continue;
+    }
+    const openedFence = matchFenceOpen(fenceProbe);
+    if (openedFence) {
+      activeFenceLen = openedFence.fenceLen;
+      rawSections[rawSections.length - 1].lines.push(rawLine);
+      continue;
+    }
     // Skip top-level H1: TeachersNotebook header already renders the underlined topic title.
     if (trimmed.startsWith("# ") && !trimmed.startsWith("## ")) {
       continue;
@@ -1160,6 +1385,42 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
     }
   };
 
+  const renderGeometryDiagramBlock = (rawJson: string, key: React.Key) => {
+    const parsed = parseGeometryDiagramSpec(rawJson);
+    if (!parsed.ok) {
+      return (
+        <div
+          key={key}
+          role="status"
+          data-testid="lesson-geometry-diagram-error"
+          className={`my-2 w-full max-w-full rounded-lg border px-3 py-2 text-xs ${
+            dark
+              ? "border-amber-700/70 bg-amber-950/40 text-amber-200"
+              : "border-amber-300/80 bg-amber-50/80 text-amber-900"
+          }`}
+        >
+          {parsed.error}
+        </div>
+      );
+    }
+    return (
+      <div
+        key={key}
+        data-testid="lesson-geometry-diagram"
+        className={`my-2 w-full max-w-full overflow-hidden rounded-xl border p-2.5 sm:p-3 ${
+          dark
+            ? "border-slate-700/80 bg-white/95 text-slate-900"
+            : "border-slate-200/90 bg-white text-slate-900 shadow-2xs"
+        }`}
+      >
+        <GeometryDiagram
+          spec={parsed.spec}
+          className="w-full max-w-full"
+        />
+      </div>
+    );
+  };
+
   const renderBlock = (
     block: MdBlock,
     idx: number,
@@ -1209,6 +1470,23 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
           </div>
         );
 
+      case "geometry-diagram":
+        return renderGeometryDiagramBlock(block.rawJson, idx);
+
+      case "code":
+        return (
+          <pre
+            key={idx}
+            className={`w-full max-w-full overflow-x-auto rounded-lg border px-3 py-2 font-mono text-xs leading-relaxed ${
+              dark
+                ? "border-slate-700/80 bg-slate-950/70 text-slate-200"
+                : "border-slate-200/90 bg-slate-50 text-slate-800"
+            }`}
+          >
+            <code>{block.code}</code>
+          </pre>
+        );
+
       case "blockquote": {
         const calloutTone =
           sectionTone === "watchout"
@@ -1230,7 +1508,7 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
           <blockquote
             key={idx}
             data-testid="lesson-blockquote"
-            className={`rounded-r-xl border-l-4 px-3.5 py-2.5 space-y-2 text-xs sm:text-sm ${calloutTone}`}
+            className={`min-w-0 max-w-full rounded-r-xl border-l-4 px-3.5 py-2.5 space-y-2 text-xs sm:text-sm ${calloutTone}`}
           >
             {block.blocks.map((inner, bIdx) =>
               renderBlock(inner, bIdx, sectionTone)
@@ -1277,6 +1555,9 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
                     />
                   </div>
                 ))}
+                {item.diagramBlocks.map((rawJson, di) =>
+                  renderGeometryDiagramBlock(rawJson, `ul-diag-${li}-${di}`)
+                )}
                 {item.subBullets.length > 0 && (
                   <ul className="list-[circle] pl-4 space-y-1">
                     {item.subBullets.map((sb, si) => (
@@ -1318,6 +1599,9 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
                     />
                   </div>
                 ))}
+                {item.diagramBlocks.map((rawJson, di) =>
+                  renderGeometryDiagramBlock(rawJson, `ol-diag-${li}-${di}`)
+                )}
                 {item.subBullets.length > 0 && (
                   <ul className="list-disc pl-4 space-y-1">
                     {item.subBullets.map((sb, si) => (

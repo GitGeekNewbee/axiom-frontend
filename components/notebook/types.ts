@@ -1,4 +1,5 @@
 // Additive, fully optional notebook contracts (mirror app/generators/base.py).
+import type { DiagramSpec } from "../../lib/geometryTypes";
 
 export type BadgeTone = "green" | "pink" | "amber" | "blue";
 
@@ -25,6 +26,8 @@ export interface NotebookStep {
   reveal_ms?: number | null;
   /** Optional SVG decimal-comma hop visual specification. */
   hop_visual?: DecimalHopSpec | null;
+  /** Optional GeometryDiagram element IDs to spotlight when this step is active. */
+  active_highlight_ids?: string[] | null;
 }
 
 export interface EalTokenDef {
@@ -37,11 +40,16 @@ export interface EalTokenDef {
 export interface NotebookSource {
   rule_summary_sa_latex: string;
   example_prompt_sa_latex: string;
-  modelled_steps: { step_latex: string; explanation_short: string }[];
+  modelled_steps: {
+    step_latex: string;
+    explanation_short: string;
+    active_highlight_ids?: string[] | null;
+  }[];
   notebook_title?: string | null;
   notebook_steps?: NotebookStep[] | null;
   faded_step_prompt_latex?: string;
   faded_step_canonical_answer?: string;
+  diagram_spec?: DiagramSpec | null;
 }
 
 export interface NotebookExample {
@@ -53,6 +61,7 @@ export interface NotebookExample {
   /** Faded final step pieces; the notebook reveals the completed line after I Do. */
   faded_prompt_latex?: string;
   faded_answer_raw?: string;
+  diagram_spec?: DiagramSpec | null;
 }
 
 const KNOWN_BADGES: [RegExp, MarginBadge][] = [
@@ -95,11 +104,15 @@ export function toNotebookExample(
 ): NotebookExample {
   const rich = src.notebook_steps && src.notebook_steps.length > 0;
   const steps: NotebookStep[] = rich
-    ? (src.notebook_steps as NotebookStep[])
+    ? (src.notebook_steps as NotebookStep[]).map((s) => ({
+        ...s,
+        active_highlight_ids: s.active_highlight_ids ?? null,
+      }))
     : src.modelled_steps.map((s) => ({
         step_latex: s.step_latex,
         explanation_short: s.explanation_short,
         margin_badge: deriveConciseBadge(s.explanation_short),
+        active_highlight_ids: s.active_highlight_ids ?? null,
       }));
   return {
     kp,
@@ -109,6 +122,7 @@ export function toNotebookExample(
     steps,
     faded_prompt_latex: src.faded_step_prompt_latex,
     faded_answer_raw: src.faded_step_canonical_answer,
+    diagram_spec: src.diagram_spec ?? null,
   };
 }
 

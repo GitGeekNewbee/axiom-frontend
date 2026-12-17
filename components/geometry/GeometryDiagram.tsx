@@ -74,6 +74,9 @@ function buildArrowheadPoints(tip: Vec2, dir: Vec2): string {
 }
 
 function computeArcRadii(radius: number, arcCount: number): number[] {
+  if (arcCount <= 0) {
+    return [];
+  }
   const count = Math.min(Math.max(Math.round(arcCount), 1), 3);
   if (count === 1) {
     return [radius];
@@ -86,6 +89,22 @@ function computeArcRadii(radius: number, arcCount: number): number[] {
     radii.push(radius - (count - 1 - i) * step);
   }
   return radii;
+}
+
+function estimateSegmentLabelWidth(text: string, fontSize: number): number {
+  let width = 0;
+  for (const ch of text) {
+    if (/[\s.,:;!'|il1]/.test(ch)) {
+      width += fontSize * 0.36;
+    } else if (/[MWmw%@]/.test(ch)) {
+      width += fontSize * 0.74;
+    } else if (/[A-Z]/.test(ch)) {
+      width += fontSize * 0.66;
+    } else {
+      width += fontSize * 0.58;
+    }
+  }
+  return Math.max(fontSize * 0.7, width);
 }
 
 function getTickOffsets(count: number): number[] {
@@ -134,6 +153,7 @@ interface TextLabelItem {
   fontSize: number;
   fontWeight: number;
   opacity?: number;
+  halo?: boolean;
 }
 
 interface LeaderLineItem {
@@ -216,6 +236,8 @@ export function GeometryDiagram({
         ? ANGLE_HIGHLIGHT_FILL
         : null;
 
+    const isLabelOnlyArc = angle.kind === "arc" && angle.arcCount === 0;
+
     const labelText = angle.label?.trim() ?? "";
     if (labelText.length > 0) {
       const labelFill = isSpotlighted
@@ -257,7 +279,9 @@ export function GeometryDiagram({
           opacity: labelOpacity,
         });
       } else {
-        const labelR = angle.labelRadius ?? angle.radius + 16;
+        const labelR = isLabelOnlyArc
+          ? (angle.labelRadius ?? Math.max(20, angle.radius))
+          : (angle.labelRadius ?? angle.radius + 16);
         angleLabels.push({
           key: `angle-label-${index}`,
           x: vertex.x + bisector.x * labelR,
@@ -269,6 +293,10 @@ export function GeometryDiagram({
           opacity: labelOpacity,
         });
       }
+    }
+
+    if (isLabelOnlyArc) {
+      return null;
     }
 
     const markerKind = angle.marker ?? "none";
@@ -556,6 +584,7 @@ export function GeometryDiagram({
         fontSize: 14,
         fontWeight: isSpotlighted ? 600 : 500,
         opacity: isMuted ? MUTED_OPACITY : undefined,
+        halo: seg.labelHalo === true,
       });
     }
 
@@ -652,12 +681,18 @@ export function GeometryDiagram({
   const pointEntries = Object.entries(pointsMap);
 
   return (
-    <figure className={className ? `m-0 ${className}` : "m-0"}>
+    <figure
+      className={
+        className
+          ? `m-0 min-w-0 max-w-full ${className}`
+          : "m-0 min-w-0 max-w-full"
+      }
+    >
       <svg
         viewBox={`0 0 ${spec.viewBox.width} ${spec.viewBox.height}`}
         role="img"
         aria-label={spec.altText}
-        className="w-full h-auto max-w-[440px] mx-auto block select-none"
+        className="w-full max-w-[420px] h-auto mx-auto block select-none"
       >
         {/* Layer 1: Polygons */}
         <g data-layer="polygons">
@@ -748,26 +783,65 @@ export function GeometryDiagram({
             </text>
           ))}
 
-          {segmentLabels.map((lbl) => (
-            <text
-              key={lbl.key}
-              x={fmt(lbl.x)}
-              y={fmt(lbl.y)}
-              opacity={lbl.opacity}
-              textAnchor="middle"
-              dominantBaseline="central"
-              fontFamily={LABEL_TEXT_FONT}
-              fontSize={lbl.fontSize}
-              fontWeight={lbl.fontWeight}
-              fill={lbl.fill}
-              stroke="#ffffff"
-              strokeWidth={4}
-              strokeLinejoin="round"
-              style={{ paintOrder: "stroke" }}
-            >
-              {lbl.text}
-            </text>
-          ))}
+          {segmentLabels.map((lbl) => {
+            if (lbl.halo) {
+              const padX = 4;
+              const padY = 3;
+              const textWidth = estimateSegmentLabelWidth(
+                lbl.text,
+                lbl.fontSize
+              );
+              const rectWidth = Math.max(18, textWidth + padX * 2);
+              const rectHeight = lbl.fontSize + padY * 2;
+              return (
+                <g key={lbl.key} opacity={lbl.opacity} data-label-halo="true">
+                  <rect
+                    x={fmt(lbl.x - rectWidth / 2)}
+                    y={fmt(lbl.y - rectHeight / 2)}
+                    width={fmt(rectWidth)}
+                    height={fmt(rectHeight)}
+                    rx={4}
+                    ry={4}
+                    fill="#ffffff"
+                    stroke="#e2e8f0"
+                    strokeWidth={0.75}
+                  />
+                  <text
+                    x={fmt(lbl.x)}
+                    y={fmt(lbl.y)}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fontFamily={LABEL_TEXT_FONT}
+                    fontSize={lbl.fontSize}
+                    fontWeight={lbl.fontWeight}
+                    fill={lbl.fill}
+                  >
+                    {lbl.text}
+                  </text>
+                </g>
+              );
+            }
+            return (
+              <text
+                key={lbl.key}
+                x={fmt(lbl.x)}
+                y={fmt(lbl.y)}
+                opacity={lbl.opacity}
+                textAnchor="middle"
+                dominantBaseline="central"
+                fontFamily={LABEL_TEXT_FONT}
+                fontSize={lbl.fontSize}
+                fontWeight={lbl.fontWeight}
+                fill={lbl.fill}
+                stroke="#ffffff"
+                strokeWidth={4}
+                strokeLinejoin="round"
+                style={{ paintOrder: "stroke" }}
+              >
+                {lbl.text}
+              </text>
+            );
+          })}
 
           {pointEntries.map(([pointId, point]) => {
             if (!point.label || point.label.trim().length === 0) {

@@ -13,8 +13,10 @@ import LessonMarkdownRenderer, {
   sanitizeLatexForSaMath,
 } from "./LessonMarkdownRenderer";
 import NotebookDiagram from "./NotebookDiagram";
+import { GeometryDiagram } from "../geometry/GeometryDiagram";
 import type { WorkspaceTheme } from "./theme";
 import { getApiBaseUrl } from "../../lib/api";
+import type { DiagramSpec } from "../../lib/geometryTypes";
 import {
   adaptLatexColorsForTheme,
   type DecimalHopSpec,
@@ -87,6 +89,7 @@ interface DisplayStep {
   badge?: MarginBadge | null;
   diagramAnchor?: string | null;
   hopVisual?: DecimalHopSpec | null;
+  activeHighlightIds?: string[] | null;
   isFinalAnswer: boolean;
   revealMs: number;
 }
@@ -273,6 +276,14 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
   const [loadingTabKey, setLoadingTabKey] = useState<string | null>(null);
   const [tabError, setTabError] = useState<string | null>(null);
   const [shownByKey, setShownByKey] = useState<Record<string, number>>({});
+  const [selectedStepState, setSelectedStepState] = useState<{
+    forKey: string;
+    index: number;
+  } | null>(null);
+  const [hoveredStepState, setHoveredStepState] = useState<{
+    forKey: string;
+    index: number;
+  } | null>(null);
   const [mobileTab, setMobileTab] = useState<"EXAMPLE" | "DIAGRAM">("EXAMPLE");
   const [fetchedLessons, setFetchedLessons] = useState<
     Record<string, string | null>
@@ -365,9 +376,11 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
     workedExample?.example_prompt_sa_latex ?? "",
     workedExample?.faded_step_prompt_latex ?? "",
     workedExample?.faded_step_canonical_answer ?? "",
+    workedExample?.diagram_spec?.altText ?? "",
     twinExample?.example_prompt_sa_latex ?? "",
     twinExample?.faded_step_prompt_latex ?? "",
     twinExample?.faded_step_canonical_answer ?? "",
+    twinExample?.diagram_spec?.altText ?? "",
   ].join("__");
   const [prevSyncKey, setPrevSyncKey] = useState<string>("");
   if (syncKey !== prevSyncKey) {
@@ -443,6 +456,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
           step: s,
           isFinalAnswer: isFinal,
         }),
+        activeHighlightIds: s.active_highlight_ids ?? null,
         isFinalAnswer: isFinal,
         revealMs: s.reveal_ms ?? (isFinal ? 1400 : 1500),
       });
@@ -478,6 +492,38 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
       ? totalSteps
       : Math.min(totalSteps, Math.max(1, shownByKey[playheadKey] ?? 1));
   const activeStep = shown > 0 ? displaySteps[shown - 1] : undefined;
+  const hasDiagramSpec = Boolean(example?.diagram_spec);
+  const hasAnyStepHighlights = useMemo(
+    () =>
+      displaySteps.some(
+        (s) => Boolean(s.activeHighlightIds && s.activeHighlightIds.length > 0)
+      ),
+    [displaySteps]
+  );
+  const hoveredStepIdx =
+    hoveredStepState &&
+    hoveredStepState.forKey === playheadKey &&
+    hoveredStepState.index < shown
+      ? hoveredStepState.index
+      : null;
+  const selectedStepIdx =
+    selectedStepState &&
+    selectedStepState.forKey === playheadKey &&
+    selectedStepState.index < shown
+      ? selectedStepState.index
+      : null;
+  const spotlightStepIdx =
+    hoveredStepIdx !== null
+      ? hoveredStepIdx
+      : selectedStepIdx !== null
+      ? selectedStepIdx
+      : shown > 0
+      ? shown - 1
+      : -1;
+  const activeHighlightIds =
+    spotlightStepIdx >= 0
+      ? displaySteps[spotlightStepIdx]?.activeHighlightIds ?? undefined
+      : undefined;
 
   const parsedRule = useMemo(
     () => (example ? parseRuleBullets(example.rule_latex) : { bullets: [] }),
@@ -485,6 +531,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
   );
 
   const handleNextStep = () => {
+    setSelectedStepState(null);
     setShownByKey((p) => ({
       ...p,
       [playheadKey]: Math.min(totalSteps, shown + 1),
@@ -544,6 +591,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
         topic_title?: string;
         worked_example?: NotebookSource | null;
         twin_example?: NotebookSource | null;
+        diagram_spec?: DiagramSpec | null;
         lesson_markdown?: string | null;
       } = await res.json();
       if (controller.signal.aborted || seq !== tabFetchSeqRef.current) {
@@ -557,14 +605,28 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
           [nodeId]: data.lesson_markdown ?? null,
         }));
       }
+      const mainSource = data.worked_example
+        ? {
+            ...data.worked_example,
+            diagram_spec:
+              data.worked_example.diagram_spec ?? data.diagram_spec ?? null,
+          }
+        : null;
+      const twinSource = data.twin_example
+        ? {
+            ...data.twin_example,
+            diagram_spec:
+              data.twin_example.diagram_spec ?? data.diagram_spec ?? null,
+          }
+        : null;
       setCache((prev) => ({
         ...prev,
         [tabKey]: {
-          main: data.worked_example
-            ? toNotebookExample(data.worked_example, k, titleForTab)
+          main: mainSource
+            ? toNotebookExample(mainSource, k, titleForTab)
             : undefined,
-          twin: data.twin_example
-            ? toNotebookExample(data.twin_example, k, titleForTab)
+          twin: twinSource
+            ? toNotebookExample(twinSource, k, titleForTab)
             : undefined,
         },
       }));
@@ -595,7 +657,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
     ? "bg-slate-900 text-slate-100 border-slate-700"
     : "bg-[#fffef7] text-slate-900 border-slate-300";
   const gridLine = dark ? "rgba(148,163,184,0.12)" : "rgba(59,130,246,0.14)";
-  const showDiagram = Boolean(visualPayload);
+  const showDiagram = Boolean(visualPayload) && !hasDiagramSpec;
   const showTabs =
     Boolean(example) || isLoadingCurrentTab || loadingTabKey !== null || maxReachableKp > 1;
 
@@ -895,12 +957,54 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
               <RichMarkdownPrompt content={example.prompt_latex} dark={dark} />
             </div>
 
-            {!compactTabs && showDiagram && (
-              <NotebookDiagram
-                visualPayload={visualPayload}
-                activeAnchor={activeStep?.diagramAnchor}
-                calloutText={activeStep?.badge?.text}
-              />
+            {example.diagram_spec ? (
+              <div
+                data-testid="notebook-geometry-diagram"
+                className={`w-full max-w-full overflow-hidden rounded-xl border p-2.5 sm:p-3 ${
+                  dark
+                    ? "border-slate-700 bg-white/95 text-slate-900"
+                    : "border-slate-200/90 bg-white text-slate-900"
+                }`}
+              >
+                <GeometryDiagram
+                  spec={example.diagram_spec}
+                  activeHighlightIds={activeHighlightIds}
+                  className="w-full max-w-full"
+                />
+                {hasAnyStepHighlights && (
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-1.5 text-[11px] text-slate-600">
+                    <span>
+                      {spotlightStepIdx >= 0 &&
+                      activeHighlightIds &&
+                      activeHighlightIds.length > 0
+                        ? `Spotlighting Step ${spotlightStepIdx + 1} — tap any step to focus`
+                        : "Tap any step below to spotlight it on the diagram"}
+                    </span>
+                    {activeHighlightIds && activeHighlightIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedStepState({
+                            forKey: playheadKey,
+                            index: -1,
+                          })
+                        }
+                        className="font-semibold text-indigo-700 hover:text-indigo-900 underline underline-offset-2 cursor-pointer"
+                      >
+                        Show Full Diagram
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : (
+              !compactTabs && showDiagram && (
+                <NotebookDiagram
+                  visualPayload={visualPayload}
+                  activeAnchor={activeStep?.diagramAnchor}
+                  calloutText={activeStep?.badge?.text}
+                />
+              )
             )}
 
             {/* Two-Column Workbook Working Lines: Black Pen (Left) + Blue Pen (Right) */}
@@ -930,15 +1034,42 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
                 <ol className="space-y-2.5">
                   {displaySteps.slice(0, shown).map((step, idx) => {
                     const isActive = idx === shown - 1 && !isShowAll;
+                    const stepHasHighlights = Boolean(
+                      step.activeHighlightIds && step.activeHighlightIds.length > 0
+                    );
+                    const isInteractiveSpotlight =
+                      hasDiagramSpec && hasAnyStepHighlights;
+                    const isSpotlightedRow =
+                      isInteractiveSpotlight &&
+                      spotlightStepIdx === idx &&
+                      stepHasHighlights;
                     const rowTone = step.isFinalAnswer
                       ? dark
                         ? "rounded-lg border px-2.5 py-2 bg-emerald-950/50 border-emerald-700/60"
                         : "rounded-lg border px-2.5 py-2 bg-emerald-50/75 border-emerald-200/80"
+                      : isSpotlightedRow
+                      ? dark
+                        ? "rounded-lg border-b border-dashed border-current/15 pb-2 pl-2 pr-1.5 pt-1 border-l-2 border-l-indigo-400 bg-indigo-950/40"
+                        : "rounded-lg border-b border-dashed border-current/15 pb-2 pl-2 pr-1.5 pt-1 border-l-2 border-l-indigo-500 bg-indigo-50/60"
                       : isActive
                       ? dark
                         ? "border-b border-dashed border-current/15 pb-2 pl-2 border-l-2 border-l-indigo-400"
                         : "border-b border-dashed border-current/15 pb-2 pl-2 border-l-2 border-l-indigo-500"
                       : "border-b border-dashed border-current/15 pb-2";
+
+                    const handleToggleStepSpotlight = () => {
+                      if (!isInteractiveSpotlight) return;
+                      setSelectedStepState((prev) => {
+                        if (
+                          prev &&
+                          prev.forKey === playheadKey &&
+                          prev.index === idx
+                        ) {
+                          return { forKey: playheadKey, index: -1 };
+                        }
+                        return { forKey: playheadKey, index: idx };
+                      });
+                    };
 
                     const stepRenderKey = `${playheadKey}-${idx}`;
                     const leftText = formatNotebookStepLabel(
@@ -961,8 +1092,46 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
                     return (
                       <li
                         key={stepRenderKey}
+                        onClick={
+                          isInteractiveSpotlight
+                            ? handleToggleStepSpotlight
+                            : undefined
+                        }
+                        onMouseEnter={
+                          isInteractiveSpotlight
+                            ? () =>
+                                setHoveredStepState({
+                                  forKey: playheadKey,
+                                  index: idx,
+                                })
+                            : undefined
+                        }
+                        onMouseLeave={
+                          isInteractiveSpotlight
+                            ? () => setHoveredStepState(null)
+                            : undefined
+                        }
+                        onKeyDown={
+                          isInteractiveSpotlight
+                            ? (e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  handleToggleStepSpotlight();
+                                }
+                              }
+                            : undefined
+                        }
+                        role={isInteractiveSpotlight ? "button" : undefined}
+                        tabIndex={isInteractiveSpotlight ? 0 : undefined}
+                        aria-pressed={
+                          isInteractiveSpotlight ? isSpotlightedRow : undefined
+                        }
                         className={`grid grid-cols-1 md:grid-cols-[minmax(0,38fr)_minmax(0,62fr)] ${
                           isLesson ? "gap-2 md:gap-0" : "gap-1.5 md:gap-0"
+                        } ${
+                          isInteractiveSpotlight
+                            ? "cursor-pointer focus:outline-hidden focus:ring-2 focus:ring-indigo-400/60"
+                            : ""
                         } transition-colors ${rowTone}`}
                       >
                         {/* Left Column (~38%): Black Pen Steps to Follow */}

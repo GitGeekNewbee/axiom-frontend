@@ -11,6 +11,18 @@ import {
 import { EalPrompt } from "./notebook/EalToken";
 import type { WorkspaceTheme } from "./notebook/theme";
 import { getApiBaseUrl } from "../lib/api";
+import type { DiagramSpec } from "../lib/geometryTypes";
+import { GeometryDiagram } from "./geometry/GeometryDiagram";
+import StatementReasonPicker, {
+  buildFallbackRetryWorkingPrompt,
+  buildInitialRetryWorkingSteps,
+  buildInitialStatementReasonValues,
+  parseCanonicalStatementReasonAnswer,
+  serializeRetryWorkingSteps,
+  serializeStatementReasonValues,
+  type RetryWorkingStepItem,
+  type StatementReasonValueMap,
+} from "./geometry/StatementReasonPicker";
 import {
   STAGE_LABELS,
   type EalTokenDef,
@@ -26,6 +38,7 @@ import {
 export interface WorkedExampleStep {
   step_latex: string;
   explanation_short: string;
+  active_highlight_ids?: string[] | null;
 }
 
 export interface InteractiveWorkedExample {
@@ -37,6 +50,7 @@ export interface InteractiveWorkedExample {
   /** Optional rich notebook metadata (falls back to modelled_steps). */
   notebook_title?: string | null;
   notebook_steps?: NotebookStep[] | null;
+  diagram_spec?: DiagramSpec | null;
 }
 
 export interface MultipleChoiceOption {
@@ -79,13 +93,31 @@ export type VisualPayload =
   | EuclideanSVGPayload
   | StatisticsChartPayload;
 
+export interface StatementReasonRowPrompt {
+  row_id: string;
+  part?: number;
+  statement_prefix_latex?: string;
+  statement_placeholder?: string;
+  statement_input_type?: "math_input" | "fixed_statement" | "select_statement";
+  statement_options?: string[] | null;
+  require_reason?: boolean;
+  unit_suffix?: string | null;
+}
+
+export interface StatementReasonSpec {
+  mode?: "single_step_reason" | "multi_step_reason" | "two_part_proof";
+  reason_bank: string[];
+  rows: StatementReasonRowPrompt[];
+}
+
 export type UiInputType =
   | "math_input"
   | "multi_select_chips"
   | "two_box_bounds"
   | "single_select_mcq"
   | "multi_part_inputs"
-  | "multi_line_steps";
+  | "multi_line_steps"
+  | "statement_reason_picker";
 
 export interface GeneratedProblemBundle {
   problem_instance_id?: string | null;
@@ -99,6 +131,8 @@ export interface GeneratedProblemBundle {
   expected_arity?: number;
   expect_integer?: boolean;
   visual_payload?: VisualPayload | null;
+  diagram_spec?: DiagramSpec | null;
+  statement_reason_spec?: StatementReasonSpec | null;
   proof_line_prompt?: EuclideanProofLinePrompt | null;
   mc_options?: MultipleChoiceOption[] | null;
   worked_example?: InteractiveWorkedExample | null;
@@ -131,6 +165,23 @@ export type FSMState =
   | "S5_PREREQ_REGRESS"
   | "COMPLETED";
 
+export interface RetryWorkingStepPrompt {
+  row_id: string;
+  step_index: number;
+  label: string;
+  statement_prefix_latex?: string;
+  statement_placeholder?: string;
+  require_equation?: boolean;
+  require_reason?: boolean;
+  unit_suffix?: string | null;
+}
+
+export interface RetryWorkingPrompt {
+  mode: "retry_guided_working";
+  steps: RetryWorkingStepPrompt[];
+  reason_bank?: string[] | null;
+}
+
 export interface PracticeSubmitResponse {
   event_id: string;
   evaluation_status: EvaluationStatus;
@@ -145,6 +196,12 @@ export interface PracticeSubmitResponse {
   node_mastered?: boolean;
   trap_diagnostic_triggered?: boolean;
   solution_steps_sa_latex?: string[] | null;
+  retry_working_prompt?: RetryWorkingPrompt | null;
+  diagnostic_code?:
+    | "MISSING_DEGREE_SYMBOL"
+    | "WORKING_STEPS_REQUIRED"
+    | string
+    | null;
 }
 
 export type LessonStage =
@@ -517,6 +574,22 @@ function formatSaDecimalInput(raw: string): string {
     .replace(/(\d)\.(?=\d)/g, "$1,");
 }
 
+function convertDegreeSymbolsToLatex(input: string): string {
+  if (!input) return "";
+  let out = input
+    .replace(/\\degree\b/g, "°")
+    .replace(/\^\s*\{\s*\\circ\s*\}/g, "°")
+    .replace(/\^\s*\\circ\b/g, "°");
+  out = out.replace(/°/g, (_match, offset: number, full: string) => {
+    const prev = offset > 0 ? full[offset - 1] : "";
+    if (!prev || /[\s=<>+\-*/(\[,;°^_{}]/.test(prev)) {
+      return "{}^{\\circ}";
+    }
+    return "^{\\circ}";
+  });
+  return out;
+}
+
 function convertExpressionToLatex(seg: string): string {
   let s = seg.trim();
   if (!s) return "";
@@ -525,6 +598,12 @@ function convertExpressionToLatex(seg: string): string {
   // Support ± / +- shorthand for domain restrictions (e.g. x != +-3, x != ±2)
   s = s.replace(/±/g, "\\pm ");
   s = s.replace(/(^|\s)\+\-(?=\s*[a-zA-Z0-9])/g, "$1\\pm ");
+  // Support Euclidean geometry symbols inside math preview without mutating raw state
+  s = s.replace(/∠/g, "\\angle ");
+  s = s.replace(/△|∆/g, "\\triangle ");
+  s = s.replace(/⊥/g, "\\perp ");
+  s = s.replace(/∥/g, "\\parallel ");
+  s = s.replace(/≡/g, "\\equiv ");
   // Normalize numeric decimals (e.g. 6.9 -> 6,9) so Live Math Preview always renders SA decimal commas.
   s = s.replace(/(\d)\.(?=\d)/g, "$1,");
   s = s.replace(/(\d)\s+(?=\d{3}(?:\b|\D))/g, "$1\\,");
@@ -552,6 +631,11 @@ function convertExpressionToLatex(seg: string): string {
   s = s.replace(/\^\s*\(([^()]+)\)/g, "^{$1}");
   s = s.replace(/\^\s*(-?\d+(?:,\d+)?|[a-zA-Z])/g, "^{$1}");
   s = s.replace(/\^\s*$/g, "^{\\square}");
+
+  // Convert every ° / \degree / ^\circ on any term to KaTeX-safe ^{\circ}
+  // before inline fraction parsing so expressions like 2x + 20° = 60°,
+  // 3(2x + 20°) = 180°, x + 48° + 66° = 180°, and 180°/3 render accurately.
+  s = convertDegreeSymbolsToLatex(s);
 
   // Support multi-character subscripts like T_n, T_10, T_(n+1)
   s = s.replace(/_\s*\(([^()]+)\)/g, "_{$1}");
@@ -845,9 +929,12 @@ export const SaLatexMath: React.FC<SaLatexMathProps> = ({
       const isInline = !isDisplay && part.startsWith("$") && part.endsWith("$");
 
       if (isDisplay || isInline) {
-        const rawTex = (
-          isDisplay ? part.slice(2, -2) : part.slice(1, -1)
-        ).replace(/(\d),(\d)/g, "$1{,}$2");
+        const rawTex = convertDegreeSymbolsToLatex(
+          (isDisplay ? part.slice(2, -2) : part.slice(1, -1)).replace(
+            /(\d),(\d)/g,
+            "$1{,}$2"
+          )
+        );
         try {
           const html = katex.renderToString(rawTex, {
             displayMode: isDisplay || displayMode,
@@ -1066,6 +1153,13 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
     offset?: number;
   }[] = [
     {
+      labelLatex: "°",
+      ariaLabel: "Insert degree symbol",
+      title: "Insert Degree Symbol (°)",
+      snippet: "°",
+      offset: 1,
+    },
+    {
       labelLatex: "$x^{\\square}$",
       ariaLabel: "Insert Exponent",
       title: "Insert Exponent (^)",
@@ -1149,9 +1243,9 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
   ];
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5">
+    <div className="flex flex-wrap items-center gap-1.5 w-full max-w-full min-w-0">
       <span className="text-[11px] font-medium text-slate-400 mr-1">
-        Math Tools:
+        Maths Symbols:
       </span>
       {buttons.map((btn, idx) => (
         <button
@@ -1160,9 +1254,14 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
           disabled={disabled}
           aria-label={btn.ariaLabel}
           title={btn.title}
+          onMouseDown={(e) => e.preventDefault()}
           onClick={() => onInsertSnippet(btn.snippet, btn.offset)}
-          className={`inline-flex h-7 min-w-[2.1rem] items-center justify-center rounded-lg border px-2 text-xs font-medium shadow-2xs transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
-            dark
+          className={`inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border px-2 text-xs font-medium shadow-2xs transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
+            btn.snippet === "°"
+              ? dark
+                ? "border-indigo-500/80 bg-indigo-950/70 text-indigo-100 hover:border-indigo-400 hover:bg-indigo-900/70 text-sm font-bold"
+                : "border-indigo-300 bg-indigo-50/80 text-indigo-900 hover:border-indigo-400 hover:bg-indigo-100/80 text-sm font-bold"
+              : dark
               ? "border-slate-700 bg-slate-800 text-slate-100 hover:border-indigo-400 hover:bg-indigo-950/60 hover:text-indigo-200"
               : "border-slate-200 bg-slate-50/80 text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/60 hover:text-indigo-900"
           }`}
@@ -1941,9 +2040,9 @@ function parseSaNumericScalar(raw: string): number | null {
     /^\s*(?:\\text\{\s*(?:R|USD|EUR|GBP)\s*\}|\\\$|R|\$|€|£|USD|EUR|GBP)\s*/i,
     ""
   );
-  // Strip trailing units (%, km/h, km, kPa, hours, min, litres, etc.)
+  // Strip trailing units (°, %, km/h, km, kPa, hours, min, litres, etc.)
   s = s.replace(
-    /\s*(?:%|km\/h|km|kpa|min|minutes|hours|hrs|hr|h|years|year|yrs|yr|days|day|litres|litre|l|ml|m\\ell|\\ell|rands|rand|usd|eur|gbp)\s*$/i,
+    /\s*(?:\^?\{\\circ\}|\^?\\circ|°|degrees|degree|deg|%|km\/h|km|kpa|min|minutes|hours|hrs|hr|h|years|year|yrs|yr|days|day|litres|litre|l|ml|m\\ell|\\ell|rands|rand|usd|eur|gbp)\s*$/i,
     ""
   );
   // Remove SA thousands spaces & thin spaces
@@ -2579,12 +2678,20 @@ function resolveUiInputType(bundle: GeneratedProblemBundle): UiInputType {
     raw === "single_select_mcq" ||
     raw === "multi_part_inputs" ||
     raw === "multi_line_steps" ||
+    raw === "statement_reason_picker" ||
     raw === "math_input"
   ) {
     return raw;
   }
   if (raw === "mcq" || raw === "multiple_choice") {
     return "single_select_mcq";
+  }
+  if (
+    !raw &&
+    bundle.statement_reason_spec &&
+    bundle.statement_reason_spec.rows.length > 0
+  ) {
+    return "statement_reason_picker";
   }
   if (bundle.mc_options && bundle.mc_options.length > 0) {
     return "single_select_mcq";
@@ -3777,6 +3884,26 @@ function deriveMultiPartMeta(
   });
 }
 
+function isMissingDegreeDiagnostic(
+  result: PracticeSubmitResponse | null
+): boolean {
+  if (!result || result.evaluation_status !== "INCORRECT") return false;
+  if (result.diagnostic_code === "MISSING_DEGREE_SYMBOL") return true;
+  return /include the degree symbol \(°\)/i.test(result.feedback_sa_latex || "");
+}
+
+function isWorkingStepsRequiredDiagnostic(
+  result: PracticeSubmitResponse | null
+): boolean {
+  if (!result || result.evaluation_status !== "INCORRECT") return false;
+  if (result.diagnostic_code === "WORKING_STEPS_REQUIRED") return true;
+  const msg = result.feedback_sa_latex || "";
+  return (
+    /show your working step by step/i.test(msg) ||
+    /write the geometric equation \(with '='\)/i.test(msg)
+  );
+}
+
 function isTrapDiagnosticFeedback(
   result: PracticeSubmitResponse | null
 ): boolean {
@@ -4614,6 +4741,15 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     Array(resolveMultiPartArity(bundle)).fill("")
   );
   const [activeMultiPartIdx, setActiveMultiPartIdx] = useState<number>(0);
+  const [statementReasonValues, setStatementReasonValues] =
+    useState<StatementReasonValueMap>(() =>
+      buildInitialStatementReasonValues(bundle.statement_reason_spec)
+    );
+  const [activeRetryWorkingPrompt, setActiveRetryWorkingPrompt] =
+    useState<RetryWorkingPrompt | null>(null);
+  const [retryWorkingSteps, setRetryWorkingSteps] = useState<
+    RetryWorkingStepItem[]
+  >([]);
   const [selectedReasonCode, setSelectedReasonCode] = useState<string>("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitResult, setSubmitResult] =
@@ -4687,6 +4823,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const multiPartInputRefs = useRef<
     (HTMLInputElement | HTMLTextAreaElement | null)[]
   >([]);
+  const firstStatementReasonInputRef = useRef<HTMLInputElement | null>(null);
   const nextProblemBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const problemKey = [
@@ -4780,6 +4917,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     setSelectedMcqLabel("");
     setMultiPartValues(Array(resolveMultiPartArity(bundle)).fill(""));
     setActiveMultiPartIdx(0);
+    setStatementReasonValues(
+      buildInitialStatementReasonValues(bundle.statement_reason_spec)
+    );
+    setActiveRetryWorkingPrompt(null);
+    setRetryWorkingSteps([]);
     setSelectedReasonCode("");
     setReasonQuery("");
     setSubmitResult(null);
@@ -4923,6 +5065,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           firstMultiPartRef.current?.focus();
         } else if (uiInputType === "multi_line_steps") {
           practiceTextareaRef.current?.focus();
+        } else if (uiInputType === "statement_reason_picker") {
+          firstStatementReasonInputRef.current?.focus();
         } else if (uiInputType === "math_input") {
           practiceInputRef.current?.focus();
         }
@@ -5060,6 +5204,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         topic_title?: string;
         worked_example?: InteractiveWorkedExample | null;
         twin_example?: InteractiveWorkedExample | null;
+        diagram_spec?: DiagramSpec | null;
         lesson_markdown?: string | null;
         ui_input_type?: UiInputType | string | null;
         grading_mode?: string | null;
@@ -5069,11 +5214,26 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         return;
       }
 
+      const workedEx = data.worked_example
+        ? {
+            ...data.worked_example,
+            diagram_spec:
+              data.worked_example.diagram_spec ?? data.diagram_spec ?? null,
+          }
+        : null;
+      const twinEx = data.twin_example
+        ? {
+            ...data.twin_example,
+            diagram_spec:
+              data.twin_example.diagram_spec ?? data.diagram_spec ?? null,
+          }
+        : null;
+
       setFetchedExamples((prev) => ({
         ...prev,
         [tabCacheKey]: {
-          workedExample: data.worked_example ?? null,
-          twinExample: data.twin_example ?? null,
+          workedExample: workedEx,
+          twinExample: twinEx,
           topicTitle: data.topic_title ?? null,
           lessonMarkdown: data.lesson_markdown ?? null,
           uiInputType: data.ui_input_type ?? null,
@@ -5352,6 +5512,16 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         }
         filledDisplay = lines.join("; ");
         setPracticeInput(lines.join("\n"));
+      } else if (
+        uiInputType === "statement_reason_picker" &&
+        bundle.statement_reason_spec
+      ) {
+        const parsed = parseCanonicalStatementReasonAnswer(
+          bundle.statement_reason_spec,
+          data
+        );
+        setStatementReasonValues(parsed.values);
+        filledDisplay = parsed.display || filledDisplay;
       } else {
         const rawSource =
           data.raw_input ||
@@ -5457,6 +5627,33 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
               data.solution_steps_sa_latex.length > 0
           ));
 
+      const isGeometryRetryGuidedState =
+        (data.evaluation_status === "INCORRECT" ||
+          data.evaluation_status === "FORMAT_INTERCEPT") &&
+        !revealedSolutionAndLocked &&
+        (data.fsm_state === "S1_SOCRATIC_RETRY" ||
+          data.fsm_state === "S2_SOCRATIC_GUIDED");
+
+      const nextRetryPrompt: RetryWorkingPrompt | null =
+        isGeometryRetryGuidedState
+          ? data.retry_working_prompt ??
+            (isWorkingStepsRequiredDiagnostic(data)
+              ? buildFallbackRetryWorkingPrompt(bundle.statement_reason_spec)
+              : null)
+          : null;
+
+      if (nextRetryPrompt && !activeRetryWorkingPrompt) {
+        setActiveRetryWorkingPrompt(nextRetryPrompt);
+        setRetryWorkingSteps(
+          buildInitialRetryWorkingSteps(
+            nextRetryPrompt,
+            statementReasonValues,
+            bundle.statement_reason_spec,
+            practiceInput
+          )
+        );
+      }
+
       if (data.evaluation_status === "CORRECT") {
         setFadedStatus("CORRECT");
         setTimeout(() => {
@@ -5466,14 +5663,28 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         setTimeout(() => {
           nextProblemBtnRef.current?.focus();
         }, 60);
+      } else if (nextRetryPrompt || activeRetryWorkingPrompt) {
+        setTimeout(() => {
+          firstStatementReasonInputRef.current?.focus();
+        }, 60);
       } else if (data.sub_step_verified) {
-        setPracticeInput("");
+        if (uiInputType !== "statement_reason_picker") {
+          setPracticeInput("");
+        }
         setTimeout(() => {
           if (uiInputType === "multi_line_steps") {
             practiceTextareaRef.current?.focus();
+          } else if (uiInputType === "statement_reason_picker") {
+            firstStatementReasonInputRef.current?.focus();
           } else {
             practiceInputRef.current?.focus();
           }
+        }, 60);
+      } else if (uiInputType === "statement_reason_picker") {
+        // Preserve entered statement(s) and selected reason(s) across S1/S2 retries
+        // so learners can fix just the mismatched piece (REASON_MISMATCH or STATEMENT_MISMATCH).
+        setTimeout(() => {
+          firstStatementReasonInputRef.current?.focus();
         }, 60);
       } else if (uiInputType === "multi_line_steps") {
         // Preserve multi-line working so the learner can inspect and edit steps in place.
@@ -5498,7 +5709,14 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     }
   };
 
+  const isRetryGuidedWorkingActive = Boolean(
+    activeRetryWorkingPrompt && retryWorkingSteps.length >= 1
+  );
+
   const getSerializedPracticeInput = (): string => {
+    if (isRetryGuidedWorkingActive) {
+      return serializeRetryWorkingSteps(retryWorkingSteps);
+    }
     switch (uiInputType) {
       case "multi_select_chips": {
         const ordered = NUMBER_SET_CHIPS.map((c) => c.value).filter((v) =>
@@ -5536,6 +5754,15 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           .map((line) => line.trim())
           .filter(Boolean);
         return lines.join("\n");
+      }
+      case "statement_reason_picker": {
+        if (bundle.statement_reason_spec) {
+          return serializeStatementReasonValues(
+            bundle.statement_reason_spec,
+            statementReasonValues
+          );
+        }
+        return practiceInput.trim();
       }
       case "math_input":
       default:
@@ -5614,6 +5841,84 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       snippet,
       offset
     );
+  };
+
+  const handleQuickInsertDegree = () => {
+    if (isPracticeInputDisabled) return;
+
+    if (isRetryGuidedWorkingActive) {
+      setRetryWorkingSteps((prev) => {
+        if (prev.length === 0) return prev;
+        const copy = [...prev];
+        let targetIdx = copy.length - 1;
+        for (let i = copy.length - 1; i >= 0; i--) {
+          if (copy[i].statement.trim().length > 0) {
+            targetIdx = i;
+            break;
+          }
+        }
+        const cur = copy[targetIdx].statement;
+        if (!cur.trim().endsWith("°")) {
+          copy[targetIdx] = {
+            ...copy[targetIdx],
+            statement: `${cur.trimEnd()}°`,
+          };
+        }
+        return copy;
+      });
+      return;
+    }
+
+    if (
+      uiInputType === "statement_reason_picker" &&
+      bundle.statement_reason_spec
+    ) {
+      const editableRows = (bundle.statement_reason_spec.rows || []).filter(
+        (r) => (r.statement_input_type ?? "math_input") === "math_input"
+      );
+      const targetRow =
+        editableRows.find((r) => {
+          const val = (statementReasonValues[r.row_id]?.statement || "").trim();
+          return val.length > 0 && !val.includes("°");
+        }) ?? editableRows[editableRows.length - 1];
+      if (targetRow) {
+        setStatementReasonValues((prev) => {
+          const existing = prev[targetRow.row_id] ?? {
+            statement: "",
+            reason: "",
+          };
+          const trimmedEnd = existing.statement.trimEnd();
+          if (trimmedEnd.endsWith("°")) return prev;
+          return {
+            ...prev,
+            [targetRow.row_id]: {
+              ...existing,
+              statement: `${trimmedEnd}°`,
+            },
+          };
+        });
+        setTimeout(() => {
+          firstStatementReasonInputRef.current?.focus();
+        }, 0);
+        return;
+      }
+    }
+
+    const trimmedEnd = practiceInput.trimEnd();
+    if (!trimmedEnd.endsWith("°")) {
+      setPracticeInput(`${trimmedEnd}°`);
+    }
+    setTimeout(() => {
+      const el =
+        uiInputType === "multi_line_steps"
+          ? practiceTextareaRef.current
+          : practiceInputRef.current;
+      if (el) {
+        el.focus();
+        const pos = `${trimmedEnd}°`.length;
+        el.setSelectionRange(pos, pos);
+      }
+    }, 0);
   };
 
   const handleMultiPartToolbarInsert = (
@@ -5924,7 +6229,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           >
             <div className="flex flex-wrap items-center gap-1.5">
               <span
-                className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider ${
+                className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold tracking-wider ${
                   isSlate
                     ? "bg-indigo-600 text-white"
                     : "bg-indigo-600 text-white"
@@ -6254,7 +6559,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         <div className="flex flex-col items-center gap-1">
                           <label
                             htmlFor="faded-bounds-lower"
-                            className="text-[11px] font-bold uppercase tracking-wider text-slate-400"
+                            className="text-[11px] font-bold tracking-wider text-slate-400"
                           >
                             Lower
                           </label>
@@ -6299,7 +6604,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         <div className="flex flex-col items-center gap-1">
                           <label
                             htmlFor="faded-bounds-upper"
-                            className="text-[11px] font-bold uppercase tracking-wider text-slate-400"
+                            className="text-[11px] font-bold tracking-wider text-slate-400"
                           >
                             Upper
                           </label>
@@ -6768,11 +7073,27 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   </div>
                 </div>
 
-                {!notebookVisible && (
-                  <GeometryCanvas
-                    visualPayload={bundle.visual_payload}
-                    dark={isSlate}
-                  />
+                {bundle.diagram_spec ? (
+                  <div
+                    data-testid="practice-geometry-diagram"
+                    className={`w-full max-w-full overflow-hidden rounded-xl border p-3 sm:p-4 ${
+                      isSlate
+                        ? "border-slate-700 bg-white/95 text-slate-900"
+                        : "border-slate-200/90 bg-white text-slate-900"
+                    }`}
+                  >
+                    <GeometryDiagram
+                      spec={bundle.diagram_spec}
+                      className="w-full max-w-full"
+                    />
+                  </div>
+                ) : (
+                  !notebookVisible && (
+                    <GeometryCanvas
+                      visualPayload={bundle.visual_payload}
+                      dark={isSlate}
+                    />
+                  )
                 )}
 
                 <div className="space-y-4">
@@ -6792,7 +7113,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                     />
                   </div>
 
-                  {bundle.proof_line_prompt && (
+                  {bundle.proof_line_prompt &&
+                    !(
+                      uiInputType === "statement_reason_picker" &&
+                      bundle.statement_reason_spec
+                    ) && (
                       <div
                         className={`space-y-2.5 rounded-xl p-3.5 border ${
                           isSlate
@@ -7024,7 +7349,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               <div className="flex flex-col items-center gap-1">
                                 <label
                                   htmlFor="bounds-lower-input"
-                                  className="text-[11px] font-bold uppercase tracking-wider text-slate-400"
+                                  className="text-[11px] font-bold tracking-wider text-slate-400"
                                 >
                                   Lower
                                 </label>
@@ -7079,7 +7404,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               <div className="flex flex-col items-center gap-1">
                                 <label
                                   htmlFor="bounds-upper-input"
-                                  className="text-[11px] font-bold uppercase tracking-wider text-slate-400"
+                                  className="text-[11px] font-bold tracking-wider text-slate-400"
                                 >
                                   Upper
                                 </label>
@@ -7643,9 +7968,82 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         )}
 
                         {/* =======================================================
+                            WIDGET 5B: statement_reason_picker (Wave 5A/5B Geometry)
+                            + Retry Guided-Working Mode (S1/S2 when retry_working_prompt present)
+                           ======================================================= */}
+                        {isRetryGuidedWorkingActive &&
+                        activeRetryWorkingPrompt ? (
+                          <div className="space-y-3 min-w-0 max-w-full">
+                            <StatementReasonPicker
+                              key={`${problemKey}__retry`}
+                              spec={
+                                bundle.statement_reason_spec ?? {
+                                  mode: "single_step_reason",
+                                  reason_bank:
+                                    activeRetryWorkingPrompt.reason_bank ?? [],
+                                  rows: [],
+                                }
+                              }
+                              values={statementReasonValues}
+                              onChange={setStatementReasonValues}
+                              retryPrompt={activeRetryWorkingPrompt}
+                              retrySteps={retryWorkingSteps}
+                              onRetryStepsChange={setRetryWorkingSteps}
+                              disabled={isPracticeInputDisabled}
+                              dark={isSlate}
+                              firstInputRef={firstStatementReasonInputRef}
+                            />
+                            <button
+                              type="submit"
+                              disabled={
+                                !canSubmitPractice || isPracticeInputDisabled
+                              }
+                              className="w-full sm:w-auto inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                            >
+                              {isSubmitting
+                                ? "Grading..."
+                                : isSolutionRevealedAndLocked
+                                ? "Answer Locked"
+                                : "Check Guided Working"}
+                            </button>
+                          </div>
+                        ) : uiInputType === "statement_reason_picker" &&
+                          bundle.statement_reason_spec ? (
+                            <div className="space-y-3 min-w-0 max-w-full">
+                              <StatementReasonPicker
+                                key={problemKey}
+                                spec={bundle.statement_reason_spec}
+                                values={statementReasonValues}
+                                onChange={setStatementReasonValues}
+                                disabled={isPracticeInputDisabled}
+                                dark={isSlate}
+                                firstInputRef={firstStatementReasonInputRef}
+                              />
+                              <button
+                                type="submit"
+                                disabled={
+                                  !canSubmitPractice || isPracticeInputDisabled
+                                }
+                                className="w-full sm:w-auto inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                              >
+                                {isSubmitting
+                                  ? "Grading..."
+                                  : isSolutionRevealedAndLocked
+                                  ? "Answer Locked"
+                                  : isActiveRetryState
+                                  ? "Check Retry"
+                                  : "Submit Answer"}
+                              </button>
+                            </div>
+                          ) : null}
+
+                        {/* =======================================================
                             WIDGET 6: math_input (existing default)
                            ======================================================= */}
-                        {uiInputType === "math_input" && (
+                        {!isRetryGuidedWorkingActive &&
+                          (uiInputType === "math_input" ||
+                            (uiInputType === "statement_reason_picker" &&
+                              !bundle.statement_reason_spec)) && (
                           <>
                             <label
                               htmlFor="practice-constructed-input"
@@ -7834,6 +8232,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                 )}
 
                 {submitResult && (() => {
+                  const missingDegreeTriggered =
+                    isMissingDegreeDiagnostic(submitResult);
+                  const workingStepsRequiredTriggered =
+                    isWorkingStepsRequiredDiagnostic(submitResult);
                   const trapTriggered = isTrapDiagnosticFeedback(submitResult);
                   const isBracketFormatIntercept =
                     submitResult.evaluation_status === "FORMAT_INTERCEPT" &&
@@ -7863,7 +8265,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       aria-live="polite"
                       data-attempt-seq={feedbackSeq}
                       data-testid={
-                        trapTriggered ? "trap-diagnostic-banner" : "submit-feedback-banner"
+                        missingDegreeTriggered
+                          ? "missing-degree-diagnostic-banner"
+                          : trapTriggered
+                          ? "trap-diagnostic-banner"
+                          : "submit-feedback-banner"
                       }
                       className={`rounded-xl border px-4 py-3.5 space-y-2.5 transition-all duration-300 ${flashRingClass} ${
                         submitResult.evaluation_status === "CORRECT"
@@ -7885,9 +8291,29 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2">
-                          {trapTriggered && (
+                          {missingDegreeTriggered ? (
                             <span
-                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-extrabold uppercase tracking-wide ${
+                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-extrabold tracking-wide ${
+                                isSlate
+                                  ? "bg-amber-500/20 text-amber-300 border border-amber-500/60"
+                                  : "bg-amber-200/80 text-amber-950 border border-amber-400"
+                              }`}
+                            >
+                              Degree Symbol Needed (°)
+                            </span>
+                          ) : workingStepsRequiredTriggered ? (
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-extrabold tracking-wide ${
+                                isSlate
+                                  ? "bg-indigo-500/20 text-indigo-200 border border-indigo-500/60"
+                                  : "bg-indigo-100 text-indigo-900 border border-indigo-300"
+                              }`}
+                            >
+                              Guided Working Steps Required
+                            </span>
+                          ) : trapTriggered ? (
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-extrabold tracking-wide ${
                                 isSlate
                                   ? "bg-amber-500/20 text-amber-300 border border-amber-500/60"
                                   : "bg-amber-200/80 text-amber-950 border border-amber-400"
@@ -7895,7 +8321,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                             >
                               <span aria-hidden>⚠</span> Watch Out — Classroom Trap
                             </span>
-                          )}
+                          ) : null}
                           <span className="text-xs font-bold tracking-wide">
                             {submitResult.evaluation_status === "CORRECT"
                               ? submitResult.counted_for_mastery
@@ -7912,6 +8338,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               ? trapTriggered
                                 ? "Classroom Trap — Worked Solution Revealed"
                                 : "Worked Solution Revealed — Try a Similar Problem"
+                              : missingDegreeTriggered
+                              ? "Add Degree Symbol (°) & Retry"
+                              : workingStepsRequiredTriggered
+                              ? "Complete Step-by-Step Working Above"
                               : trapTriggered
                               ? "Diagnostic Catch"
                               : "Diagnostic Feedback — Correct Your Answer Above"}
@@ -7948,12 +8378,36 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         />
                       </div>
 
-                      {trapTriggered && !isSolutionRevealedAndLocked && (
-                        <p className="text-xs opacity-80">
-                          Your previous input is still above — review this trap and
-                          adjust your answer to retry.
-                        </p>
+                      {missingDegreeTriggered && !isSolutionRevealedAndLocked && (
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            data-testid="quick-insert-degree-btn"
+                            aria-label="Append degree symbol to answer"
+                            title="Append Degree Symbol (°) to Your Answer"
+                            onClick={handleQuickInsertDegree}
+                            className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                              isSlate
+                                ? "border-indigo-400 bg-indigo-600 text-white hover:bg-indigo-500"
+                                : "border-indigo-600 bg-indigo-600 text-white hover:bg-indigo-500"
+                            }`}
+                          >
+                            Tap to Insert °
+                          </button>
+                          <span className="text-xs opacity-85">
+                            Your previous answer is preserved above — add ° using this button or the Maths Symbols toolbar.
+                          </span>
+                        </div>
                       )}
+
+                      {trapTriggered &&
+                        !missingDegreeTriggered &&
+                        !isSolutionRevealedAndLocked && (
+                          <p className="text-xs opacity-80">
+                            Your previous input is still above — review this feedback and
+                            adjust your answer to retry.
+                          </p>
+                        )}
 
                       {submitResult.socratic_prompt &&
                         !isSolutionRevealedAndLocked && (

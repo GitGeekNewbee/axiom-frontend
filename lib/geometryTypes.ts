@@ -39,6 +39,7 @@ export interface DiagramSegment {
   extendEnd?: number;
   label?: string | null;
   labelOffset?: DiagramOffset | null;
+  labelHalo?: boolean | null;
 }
 
 export interface DiagramPolygon {
@@ -56,7 +57,8 @@ export interface DiagramAngle {
   ray1: string;
   ray2: string;
   kind: DiagramAngleKind;
-  arcCount?: 1 | 2 | 3;
+  arcCount?: 0 | 1 | 2 | 3;
+  equalGroup?: string | null;
   radius: number;
   label?: string | null;
   labelRadius?: number | null;

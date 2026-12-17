@@ -58,6 +58,8 @@ export interface CompiledBlueprintSummary {
   fire_credit_weights: Record<string, number>;
   unlocks: string[];
   target_seconds_per_item?: number | null;
+  display_order?: number | null;
+  is_compiled?: boolean;
   has_lesson_markdown: boolean;
 }
 
@@ -71,6 +73,7 @@ export const BLUEPRINT_TOPIC_ORDER = [
   "gr9_fnc_",
   "gr9_alg_",
   "gr9_equ_",
+  "gr9_ssg_",
 ] as const;
 
 const BLUEPRINT_TOPIC_FALLBACKS: Record<string, string> = {
@@ -83,6 +86,7 @@ const BLUEPRINT_TOPIC_FALLBACKS: Record<string, string> = {
   gr9_fnc_: "Functions and Relationships",
   gr9_alg_: "Algebraic Expressions",
   gr9_equ_: "Algebraic Equations",
+  gr9_ssg_: "Space and Shape (Geometry)",
 };
 
 export const BLUEPRINT_NODE_METADATA: Record<
@@ -167,6 +171,7 @@ const BLUEPRINT_STRAND_FALLBACKS: Record<string, string> = {
   gr9_fnc_: "Patterns, Functions and Algebra",
   gr9_alg_: "Patterns, Functions and Algebra",
   gr9_equ_: "Patterns, Functions and Algebra",
+  gr9_ssg_: "Space and Shape (Geometry)",
 };
 
 export function resolveBlueprintTopic(bp: CompiledBlueprintSummary): string {
@@ -211,19 +216,16 @@ export function formatStrandLabel(raw?: string | null, nodeId?: string): string 
   return "";
 }
 
+/**
+ * Preserve the exact pedagogical topological order returned by
+ * `GET /v1/curriculum/blueprints` (e.g. Space & Shape:
+ * `gr9_ssg_008 -> gr9_ssg_009 -> gr9_ssg_010 -> gr9_ssg_001 -> gr9_ssg_005 -> gr9_ssg_002 -> gr9_ssg_014`).
+ * Never re-sort alphabetically by `node_id` on the client.
+ */
 export function sortBlueprintsCanonical(
   nodes: CompiledBlueprintSummary[]
 ): CompiledBlueprintSummary[] {
-  const rank = (nodeId: string) => {
-    const idx = BLUEPRINT_TOPIC_ORDER.findIndex((p) => nodeId.startsWith(p));
-    return idx === -1 ? 99 : idx;
-  };
-  return [...nodes].sort((a, b) => {
-    const ra = rank(a.node_id);
-    const rb = rank(b.node_id);
-    if (ra !== rb) return ra - rb;
-    return a.node_id.localeCompare(b.node_id, undefined, { numeric: true });
-  });
+  return [...nodes];
 }
 
 export interface BlueprintTopicGroup {
