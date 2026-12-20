@@ -532,7 +532,9 @@ export default function GeometryPreviewPage() {
                     : "rounded-lg px-3.5 py-1.5 text-sm font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900"
                 }
               >
-                All 6 Concepts (Single Seed)
+                {singleState.items.length > 0
+                  ? `All ${singleState.items.length} Presets (Single Seed)`
+                  : "All Presets (Single Seed)"}
               </button>
               <button
                 type="button"

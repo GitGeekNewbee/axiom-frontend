@@ -106,6 +106,7 @@ export interface StatementReasonRowPrompt {
 
 export interface StatementReasonSpec {
   mode?: "single_step_reason" | "multi_step_reason" | "two_part_proof";
+  proof_header_latex?: string | null;
   reason_bank: string[];
   rows: StatementReasonRowPrompt[];
 }

@@ -48,7 +48,7 @@ export interface StatementReasonPickerProps {
 }
 
 const LATEX_COMMAND_RE =
-  /\\(?:angle|hat|circ|parallel|triangle|perp|therefore|frac|dfrac|sqrt|text|mathbb|cdot|times|div|neq|le|ge|pm)\b|[\^_]/;
+  /\\(?:angle|hat|circ|parallel|triangle|perp|equiv|mid|therefore|frac|dfrac|sqrt|text|mathbb|cdot|times|div|neq|le|ge|pm)\b|[\^_]/;
 
 const SIMPLE_ASSIGNMENT_RE =
   /^\s*(?:\\?(?:measured)?angle\s*[A-Za-z]{1,3}(?:_\{?[0-9]+\}?)?|∠\s*[A-Za-z]{1,3}(?:_\{?[0-9]+\}?)?|\\(?:wide)?hat\{[A-Za-z]\}(?:_\{?[0-9]+\}?)?|[A-Z]_[0-9]+|[A-Z]{2}|[a-zA-Z])\s*=\s*-?\d+(?:[.,]\d+)?\s*(?:°|\^?\\circ|cm|mm|m|km)?\s*$/i;
@@ -102,6 +102,10 @@ function normalizeForReasonMatch(raw: string): string {
     .replace(/\\angle|∠/g, "angle")
     .replace(/\\triangle|△|∆/g, "triangle")
     .replace(/\\perp|⊥/g, "perp")
+    .replace(/\\equiv|≡/g, " equiv ")
+    .replace(/\\mid\s*\\mid\s*\\mid|∣\s*∣\s*∣|\|\s*\|\s*\|/g, " similar ")
+    .replace(/\\dfrac\b/g, "\\frac")
+    .replace(/\\text\{([^}]*)\}/g, "$1")
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
@@ -359,6 +363,19 @@ function matchStatementOption(
   return cleanAutoFillStatement(trimmed);
 }
 
+function splitStatementReasonPipe(raw: string): [string, string] | null {
+  const spacedIdx = raw.lastIndexOf(" | ");
+  if (spacedIdx >= 0) {
+    return [raw.slice(0, spacedIdx).trim(), raw.slice(spacedIdx + 3).trim()];
+  }
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "|" && raw[i - 1] !== "|" && raw[i + 1] !== "|") {
+      return [raw.slice(0, i).trim(), raw.slice(i + 1).trim()];
+    }
+  }
+  return null;
+}
+
 export function parseCanonicalStatementReasonAnswer(
   spec: StatementReasonSpec,
   data: {
@@ -436,15 +453,15 @@ export function parseCanonicalStatementReasonAnswer(
 
   // 2. Try "value | reason" format (single-row or per-row canonical_answers)
   if (!populatedFromJson) {
-    const pipedCanonicalAnswers = (data.canonical_answers ?? []).filter((c) =>
-      c.includes("|")
+    const pipedCanonicalAnswers = (data.canonical_answers ?? []).filter(
+      (c) => splitStatementReasonPipe(c) !== null
     );
     if (rows.length > 1 && pipedCanonicalAnswers.length >= rows.length) {
       rows.forEach((row, idx) => {
         const raw = pipedCanonicalAnswers[idx] ?? "";
-        const pipeIdx = raw.indexOf("|");
-        const stmtPart = pipeIdx >= 0 ? raw.slice(0, pipeIdx) : raw;
-        const rsnPart = pipeIdx >= 0 ? raw.slice(pipeIdx + 1) : "";
+        const split = splitStatementReasonPipe(raw);
+        const stmtPart = split ? split[0] : raw;
+        const rsnPart = split ? split[1] : "";
         next[row.row_id] = {
           statement:
             row.statement_input_type === "fixed_statement"
@@ -459,12 +476,15 @@ export function parseCanonicalStatementReasonAnswer(
         };
       });
     } else {
-      const pipeCandidate = candidates.find((c) => c.includes("|"));
+      const pipeCandidate = candidates.find(
+        (c) => splitStatementReasonPipe(c) !== null
+      );
       const targetRow = rows[0];
-      if (pipeCandidate) {
-        const pipeIdx = pipeCandidate.indexOf("|");
-        const stmtPart = pipeCandidate.slice(0, pipeIdx).trim();
-        const rsnPart = pipeCandidate.slice(pipeIdx + 1).trim();
+      const split = pipeCandidate
+        ? splitStatementReasonPipe(pipeCandidate)
+        : null;
+      if (split) {
+        const [stmtPart, rsnPart] = split;
         next[targetRow.row_id] = {
           statement:
             targetRow.statement_input_type === "fixed_statement"
@@ -702,6 +722,29 @@ interface RowGroup {
   rows: StatementReasonRowPrompt[];
 }
 
+interface ProofHeaderLineProps {
+  latex: string;
+  dark: boolean;
+  testId: string;
+}
+
+const ProofHeaderLine: React.FC<ProofHeaderLineProps> = ({
+  latex,
+  dark,
+  testId,
+}) => (
+  <div
+    data-testid={testId}
+    className={`rounded-xl border px-3.5 py-2.5 text-sm sm:text-base font-semibold leading-relaxed w-full max-w-full min-w-0 break-words overflow-x-auto ${
+      dark
+        ? "border-indigo-700/70 bg-indigo-950/40 text-indigo-100"
+        : "border-indigo-200/90 bg-white text-slate-900"
+    }`}
+  >
+    <SaLatexMath content={toSaMathContent(latex)} />
+  </div>
+);
+
 export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
   spec,
   values,
@@ -723,6 +766,11 @@ export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
   const isRetryMode = Boolean(
     retryPrompt && retrySteps && retrySteps.length >= 1 && onRetryStepsChange
   );
+
+  const proofHeaderLatex =
+    spec.mode === "two_part_proof"
+      ? (spec.proof_header_latex ?? "").trim()
+      : "";
 
   const groups: RowGroup[] = useMemo(() => {
     const rows = spec.rows ?? [];
@@ -958,6 +1006,14 @@ export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
         />
 
         <div className="space-y-3 w-full max-w-full min-w-0">
+          {proofHeaderLatex && (
+            <ProofHeaderLine
+              latex={proofHeaderLatex}
+              dark={dark}
+              testId="retry-statement-reason-proof-header"
+            />
+          )}
+
           {retrySteps.map((step, idx) => {
             const isFirst = idx === 0;
             const stepNumber = idx + 1;
@@ -1226,6 +1282,83 @@ export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
             );
           })}
 
+          {/* Proof-Level Same-Line Preview on Retry when proof_header_latex is present */}
+          {proofHeaderLatex && retrySteps.length > 0 && (
+            <div
+              data-testid="retry-statement-reason-proof-preview"
+              className={`rounded-xl border px-3.5 py-3 space-y-2 w-full max-w-full min-w-0 break-words overflow-x-auto ${
+                dark
+                  ? "border-slate-700/80 bg-slate-900/90 text-slate-100"
+                  : "border-indigo-100 bg-white text-slate-900"
+              }`}
+            >
+              <span
+                className={`block text-[11px] font-semibold ${
+                  dark ? "text-slate-400" : "text-slate-500"
+                }`}
+              >
+                Same-Line Preview
+              </span>
+              <div className="space-y-1.5 text-sm sm:text-base font-medium leading-relaxed w-full max-w-full min-w-0 break-words">
+                <div
+                  data-testid="retry-statement-reason-proof-preview-header"
+                  className={`font-semibold w-full max-w-full min-w-0 break-words ${
+                    dark ? "text-indigo-100" : "text-slate-900"
+                  }`}
+                >
+                  <SaLatexMath content={toSaMathContent(proofHeaderLatex)} />
+                </div>
+                {retrySteps.map((step, idx) => (
+                  <div
+                    key={`retry-proof-preview-${step.row_id}`}
+                    className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 w-full max-w-full min-w-0 break-words"
+                  >
+                    <span
+                      className={`shrink-0 font-semibold ${
+                        dark ? "text-indigo-300" : "text-indigo-700"
+                      }`}
+                    >
+                      {idx + 1}.
+                    </span>
+                    <span
+                      className={dark ? "text-indigo-200" : "text-indigo-950"}
+                    >
+                      {renderStatementPreviewContent(
+                        {
+                          statement_input_type: "math_input",
+                          statement_prefix_latex: step.statement_prefix_latex,
+                          unit_suffix: step.unit_suffix,
+                        },
+                        step.statement
+                      )}
+                    </span>
+                    {step.require_reason && (
+                      <span
+                        className={
+                          step.reason
+                            ? dark
+                              ? "text-slate-300 text-xs sm:text-sm"
+                              : "text-slate-700 text-xs sm:text-sm"
+                            : "text-xs italic text-slate-400"
+                        }
+                      >
+                        {step.reason ? (
+                          <SaLatexMath
+                            content={toSaMathContent(
+                              formatBracketedReason(step.reason)
+                            )}
+                          />
+                        ) : (
+                          "(Select geometric reason)"
+                        )}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Progressive "+ Add a Step" Button directly below the last visible step card */}
           {!disabled && !isSingleStepRetry && (
             <div className="flex flex-wrap items-center justify-between gap-2 min-w-0 w-full">
@@ -1316,17 +1449,21 @@ export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
         />
       )}
 
-      {groups.map((group, groupIdx) => (
+      {groups.map((group, groupIdx) => {
+        const isPart1Proof =
+          group.partNumber === 1 || (group.partNumber === null && groupIdx === 0);
+
+        return (
         <div
           key={group.partNumber !== null ? `part-${group.partNumber}` : "main"}
           className={
             group.partNumber !== null
-              ? `space-y-3 rounded-xl border p-3 sm:p-3.5 ${
+              ? `space-y-3 rounded-xl border p-3 sm:p-3.5 w-full max-w-full min-w-0 ${
                   dark
                     ? "border-slate-700/80 bg-slate-900/50"
                     : "border-slate-200/90 bg-slate-50/50"
                 }`
-              : "space-y-3"
+              : "space-y-3 w-full max-w-full min-w-0"
           }
         >
           {group.partNumber !== null && (
@@ -1341,6 +1478,14 @@ export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
                 Part {group.partNumber}
               </span>
             </div>
+          )}
+
+          {proofHeaderLatex && isPart1Proof && (
+            <ProofHeaderLine
+              latex={proofHeaderLatex}
+              dark={dark}
+              testId="statement-reason-proof-header"
+            />
           )}
 
           {group.rows.map((row, rowIdxInGroup) => {
@@ -1424,7 +1569,7 @@ export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
 
                   {inputType === "fixed_statement" ? (
                     <div
-                      className={`rounded-xl border px-3 py-2.5 text-sm sm:text-base font-medium break-words ${
+                      className={`rounded-xl border px-3 py-2.5 text-sm sm:text-base font-medium break-words max-w-full min-w-0 overflow-x-auto ${
                         dark
                           ? "border-slate-700 bg-slate-900/80 text-slate-100"
                           : "border-slate-200 bg-white text-slate-900"
@@ -1433,10 +1578,10 @@ export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
                       <SaLatexMath content={toSaMathContent(statementValue)} />
                     </div>
                   ) : inputType === "select_statement" ? (
-                    <div className="space-y-2 min-w-0">
+                    <div className="space-y-2 min-w-0 w-full max-w-full">
                       {row.statement_prefix_latex && (
                         <div
-                          className={`text-sm font-medium ${
+                          className={`text-sm font-medium break-words max-w-full min-w-0 overflow-x-auto ${
                             dark ? "text-slate-200" : "text-slate-800"
                           }`}
                         >
@@ -1448,7 +1593,7 @@ export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
                       <div
                         role="group"
                         aria-label="Statement options"
-                        className="flex flex-wrap gap-2"
+                        className="flex flex-wrap gap-2 min-w-0 w-full"
                       >
                         {(row.statement_options ?? []).map((opt) => {
                           const isSelected = statementValue === opt;
@@ -1480,7 +1625,7 @@ export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
                       </div>
                     </div>
                   ) : (
-                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0 w-full">
                       {row.statement_prefix_latex && (
                         <span
                           className={`shrink-0 text-sm sm:text-base font-semibold ${
@@ -1584,7 +1729,7 @@ export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
                     <div
                       role="group"
                       aria-label="Geometric reason bank"
-                      className="flex flex-wrap gap-2"
+                      className="flex flex-wrap gap-2 min-w-0 w-full"
                     >
                       {filteredReasons.map((reason) => {
                         const isSelected = selectedReason === reason;
@@ -1678,8 +1823,103 @@ export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
               </div>
             );
           })}
+
+          {proofHeaderLatex && isPart1Proof && group.rows.length > 0 && (
+            <div
+              data-testid="statement-reason-proof-preview"
+              className={`rounded-xl border px-3.5 py-3 space-y-2 w-full max-w-full min-w-0 break-words overflow-x-auto ${
+                dark
+                  ? "border-slate-700/80 bg-slate-900/90 text-slate-100"
+                  : "border-indigo-100 bg-white text-slate-900"
+              }`}
+            >
+              <span
+                className={`block text-[11px] font-semibold ${
+                  dark ? "text-slate-400" : "text-slate-500"
+                }`}
+              >
+                Same-Line Preview
+              </span>
+              <div className="space-y-1.5 text-sm sm:text-base font-medium leading-relaxed w-full max-w-full min-w-0 break-words">
+                <div
+                  data-testid="statement-reason-proof-preview-header"
+                  className={`font-semibold w-full max-w-full min-w-0 break-words ${
+                    dark ? "text-indigo-100" : "text-slate-900"
+                  }`}
+                >
+                  <SaLatexMath content={toSaMathContent(proofHeaderLatex)} />
+                </div>
+                {group.rows.map((row, rowIdxInGroup) => {
+                  const inputType = row.statement_input_type ?? "math_input";
+                  const requiresReason = row.require_reason !== false;
+                  const entry = values[row.row_id] ?? {
+                    statement:
+                      inputType === "fixed_statement"
+                        ? getFixedStatementValue(row)
+                        : "",
+                    reason: "",
+                  };
+                  const statementValue =
+                    inputType === "fixed_statement"
+                      ? entry.statement || getFixedStatementValue(row)
+                      : entry.statement;
+                  const selectedReason = entry.reason;
+
+                  return (
+                    <div
+                      key={`proof-preview-${row.row_id}`}
+                      className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 w-full max-w-full min-w-0 break-words"
+                    >
+                      <span
+                        className={`shrink-0 font-semibold ${
+                          dark ? "text-indigo-300" : "text-indigo-700"
+                        }`}
+                      >
+                        {rowIdxInGroup + 1}.
+                      </span>
+                      <span
+                        className={dark ? "text-indigo-200" : "text-indigo-950"}
+                      >
+                        {renderStatementPreviewContent(
+                          {
+                            statement_input_type: row.statement_input_type,
+                            statement_prefix_latex: row.statement_prefix_latex,
+                            unit_suffix: row.unit_suffix,
+                            fixedFallback: getFixedStatementValue(row),
+                          },
+                          statementValue
+                        )}
+                      </span>
+                      {requiresReason && (
+                        <span
+                          className={
+                            selectedReason
+                              ? dark
+                                ? "text-slate-300 text-xs sm:text-sm"
+                                : "text-slate-700 text-xs sm:text-sm"
+                              : "text-xs italic text-slate-400"
+                          }
+                        >
+                          {selectedReason ? (
+                            <SaLatexMath
+                              content={toSaMathContent(
+                                formatBracketedReason(selectedReason)
+                              )}
+                            />
+                          ) : (
+                            "(Select geometric reason)"
+                          )}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
-      ))}
+        );
+      })}
     </div>
   );
 };
