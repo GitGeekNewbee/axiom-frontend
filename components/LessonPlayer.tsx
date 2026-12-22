@@ -2729,6 +2729,22 @@ interface MultiLineStepGuide {
   placeholder: string;
 }
 
+function extractEquationMathSpans(prompt: string): string[] {
+  if (!prompt) return [];
+  const mathSpans: string[] = [];
+  const re = /\$\$([\s\S]+?)\$\$|\$([^$]+?)\$/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(prompt)) !== null) {
+    const inner = (match[1] ?? match[2] ?? "").trim();
+    if (inner) mathSpans.push(inner);
+  }
+  if (mathSpans.length === 0) {
+    return [prompt];
+  }
+  const eqSpans = mathSpans.filter((span) => span.includes("="));
+  return eqSpans.length > 0 ? eqSpans : mathSpans;
+}
+
 function deriveMultiLineStepGuide(
   bundle: GeneratedProblemBundle
 ): MultiLineStepGuide {
@@ -3247,11 +3263,22 @@ function deriveMultiLineStepGuide(
   // Wave 4A: Grade 9 Algebraic Equations multi-step linear & variable-denominator solving
   if (bundle.node_id === "gr9_equ_001") {
     const taskId = (bundle.task_id || "").toLowerCase();
-    const lowPrompt = (bundle.prompt_sa_latex || "").toLowerCase();
+    const rawPrompt = bundle.prompt_sa_latex || "";
+    const lowPrompt = rawPrompt.toLowerCase();
+    const equationSpans = extractEquationMathSpans(rawPrompt);
+    const equationHasSquareBrackets = equationSpans.some((span) =>
+      span.includes("[")
+    );
+    const equationHasBrackets =
+      equationSpans.length > 0
+        ? equationSpans.some(
+            (span) => span.includes("(") || span.includes("[")
+          )
+        : taskId.includes("bracket");
     const isNestedBrackets =
       taskId === "solve_linear_nested_brackets" ||
       lowPrompt.includes("nested brackets") ||
-      lowPrompt.includes("[");
+      equationHasSquareBrackets;
 
     if (isNestedBrackets) {
       const steps = Math.max(4, bundle.expected_arity || 4);
@@ -3281,30 +3308,43 @@ function deriveMultiLineStepGuide(
       acceptBareFinal: true,
       instructionLabel:
         "strictly one = per line (final line accepts x = k, k = x, or k)",
-      hints:
-        steps === 2
+      hints: !equationHasBrackets
+        ? steps === 2
           ? [
               "Line 1: Collect x-terms on one side and constants on the other",
               "Line 2: Final solution (x = k, k = x, or bare k)",
             ]
-          : steps === 3
-          ? [
-              "Line 1: Expand brackets carefully (watch minus signs)",
-              "Line 2: Collect x-terms on one side and constants on the other",
+          : [
+              "Line 1: Group x-terms on one side and constants on the other",
+              "Line 2: Collect like terms on both sides",
               "Line 3: Final solution (x = k, k = x, or bare k)",
             ]
-          : [
-              "Line 1: Expand inner brackets ([...] and (...) interchangeable)",
-              "Line 2: Simplify inside brackets or expand remaining brackets",
-              "Line 3: Collect x-terms on one side and constants on the other",
-              "Line 4: Final solution (x = k, k = x, or bare k)",
-            ],
-      placeholder:
-        steps === 2
+        : steps === 2
+        ? [
+            "Line 1: Expand brackets carefully (watch minus signs)",
+            "Line 2: Final solution (x = k, k = x, or bare k)",
+          ]
+        : steps === 3
+        ? [
+            "Line 1: Expand brackets carefully (watch minus signs)",
+            "Line 2: Collect x-terms on one side and constants on the other",
+            "Line 3: Final solution (x = k, k = x, or bare k)",
+          ]
+        : [
+            "Line 1: Expand inner brackets ([...] and (...) interchangeable)",
+            "Line 2: Simplify inside brackets or expand remaining brackets",
+            "Line 3: Collect x-terms on one side and constants on the other",
+            "Line 4: Final solution (x = k, k = x, or bare k)",
+          ],
+      placeholder: !equationHasBrackets
+        ? steps === 2
           ? "e.g.\n3x = 12\nx = 4"
-          : steps === 3
-          ? "e.g.\n2x + 6 = 5x - 9\n-3x = -15\nx = 5"
-          : "e.g.\n2[3x - x - 4] = 12\n2(2x - 4) = 12\n4x = 20\nx = 5",
+          : "e.g.\n5x - 2x = 9 + 6\n3x = 15\nx = 5"
+        : steps === 2
+        ? "e.g.\n2x + 6 = 10\nx = 2"
+        : steps === 3
+        ? "e.g.\n2x + 6 = 5x - 9\n-3x = -15\nx = 5"
+        : "e.g.\n2[3x - x - 4] = 12\n2(2x - 4) = 12\n4x = 20\nx = 5",
     };
   }
 
@@ -4795,7 +4835,13 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const [activeMultiLineRetryHint, setActiveMultiLineRetryHint] = useState<
     string | null
   >(null);
-  const [showAttempt1Steps, setShowAttempt1Steps] = useState<boolean>(false);
+  const isBundleMultiLineRetry =
+    uiInputType === "multi_line_steps" &&
+    (bundle.fsm_state === "S1_SOCRATIC_RETRY" ||
+      bundle.fsm_state === "S2_SOCRATIC_GUIDED");
+  const [showAttempt1Steps, setShowAttempt1Steps] = useState<boolean>(
+    isBundleMultiLineRetry
+  );
   const [hintAssistedForProblem, setHintAssistedForProblem] =
     useState<boolean>(false);
   const [retryWorkingSteps, setRetryWorkingSteps] = useState<
@@ -4892,12 +4938,23 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     bundle.worked_example?.faded_step_canonical_answer ?? "",
   ].join("__");
   const [prevProblemKey, setPrevProblemKey] = useState<string>(problemKey);
+  const currentProblemInstanceKey = bundle.problem_instance_id ?? problemKey;
+  const [prevProblemInstanceKey, setPrevProblemInstanceKey] = useState<string>(
+    currentProblemInstanceKey
+  );
   const [prevNodeId, setPrevNodeId] = useState<string>(bundle.node_id);
 
   if (bundle.node_id !== prevNodeId) {
     setPrevNodeId(bundle.node_id);
     setShowMasterySummary(false);
     setExtraRepsMode(false);
+  }
+
+  if (currentProblemInstanceKey !== prevProblemInstanceKey) {
+    setPrevProblemInstanceKey(currentProblemInstanceKey);
+    setShowAttempt1Steps(isBundleMultiLineRetry);
+  } else if (isBundleMultiLineRetry && !showAttempt1Steps) {
+    setShowAttempt1Steps(true);
   }
 
   if (problemKey !== prevProblemKey) {
@@ -4960,7 +5017,6 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
     setHintTier(0);
     setHintAssistedForProblem(false);
-    setShowAttempt1Steps(false);
     setActiveMultiLineRetryHint(null);
     setGlossaryToken(null);
     setPracticeInput("");
@@ -5710,6 +5766,15 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         setActiveMultiLineRetryHint(
           data.retry_working_prompt?.prompt_hint ?? null
         );
+        if (
+          rawInputValue.includes("\n") ||
+          data.fsm_state === "S1_SOCRATIC_RETRY" ||
+          data.fsm_state === "S2_SOCRATIC_GUIDED" ||
+          data.retry_working_prompt?.mode === "multi_line_steps" ||
+          (data.evaluation_status === "INCORRECT" && !revealedSolutionAndLocked)
+        ) {
+          setShowAttempt1Steps(true);
+        }
       }
 
       const isGeometryRetryGuidedState =
@@ -5909,7 +5974,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     uiInputType === "multi_line_steps" &&
       bundle.allow_direct_final_answer === true &&
       !isActiveRetryState &&
-      !showAttempt1Steps
+      !isBundleMultiLineRetry &&
+      !showAttempt1Steps &&
+      !practiceInput.includes("\n")
   );
 
   const fadedEquationLatex =
