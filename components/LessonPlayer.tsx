@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import katex from "katex";
@@ -153,6 +153,18 @@ export interface GeneratedProblemBundle {
   part_labels?: string[] | null;
   variable_ledger?: string[] | null;
   solution_steps_sa_latex?: string[] | null;
+  allow_direct_final_answer?: boolean;
+  task_type?: "LESSON" | "REVIEW" | "REMEDIATION" | string;
+  is_spaced_repetition_review?: boolean;
+}
+
+export interface LineDiagnosticResponse {
+  line_index: number;
+  step_number: number;
+  submitted_line: string;
+  status: "correct" | "incorrect" | "carry_through" | "incomplete" | string;
+  feedback_sa_latex: string;
+  error_category?: string | null;
 }
 
 export type EvaluationStatus = "CORRECT" | "INCORRECT" | "FORMAT_INTERCEPT";
@@ -178,9 +190,11 @@ export interface RetryWorkingStepPrompt {
 }
 
 export interface RetryWorkingPrompt {
-  mode: "retry_guided_working";
-  steps: RetryWorkingStepPrompt[];
+  mode?: string;
+  steps?: RetryWorkingStepPrompt[];
   reason_bank?: string[] | null;
+  min_rows?: number;
+  prompt_hint?: string;
 }
 
 export interface PracticeSubmitResponse {
@@ -198,6 +212,8 @@ export interface PracticeSubmitResponse {
   trap_diagnostic_triggered?: boolean;
   solution_steps_sa_latex?: string[] | null;
   retry_working_prompt?: RetryWorkingPrompt | null;
+  line_diagnostics?: LineDiagnosticResponse[] | null;
+  error_category?: string | null;
   diagnostic_code?:
     | "MISSING_DEGREE_SYMBOL"
     | "WORKING_STEPS_REQUIRED"
@@ -4237,6 +4253,8 @@ interface NodeProgressHeaderProps {
   kpQuestionsTarget: number;
   streakResetPolicy?: string | null;
   calculatorPolicy?: string | null;
+  taskType?: "LESSON" | "REVIEW" | "REMEDIATION" | string;
+  isSpacedRepetitionReview?: boolean;
   currentRoundCorrect: boolean;
   isTransferProblem: boolean;
   inspector: boolean;
@@ -4257,6 +4275,8 @@ const NodeProgressHeader: React.FC<NodeProgressHeaderProps> = ({
   kpQuestionsTarget,
   streakResetPolicy,
   calculatorPolicy,
+  taskType,
+  isSpacedRepetitionReview,
   currentRoundCorrect,
   isTransferProblem,
   inspector,
@@ -4296,7 +4316,7 @@ const NodeProgressHeader: React.FC<NodeProgressHeaderProps> = ({
       }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           {inspector && (
             <span
               className={`inline-flex items-center rounded-lg px-2.5 py-0.5 text-xs font-semibold tracking-wide ${
@@ -4333,6 +4353,29 @@ const NodeProgressHeader: React.FC<NodeProgressHeaderProps> = ({
                 : `${tag}: Practice Question ${qNum} of ${kpQuestionsTarget}`;
             })()}
           </span>
+          {(taskType === "REVIEW" || isSpacedRepetitionReview === true) ? (
+            <span
+              data-testid="task-type-badge"
+              className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                dark
+                  ? "border-sky-700/70 bg-sky-950/60 text-sky-200"
+                  : "border-sky-200 bg-sky-50 text-sky-800"
+              }`}
+            >
+              Spaced Review
+            </span>
+          ) : taskType === "REMEDIATION" ? (
+            <span
+              data-testid="task-type-badge"
+              className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                dark
+                  ? "border-amber-700/70 bg-amber-950/60 text-amber-200"
+                  : "border-amber-200 bg-amber-50 text-amber-800"
+              }`}
+            >
+              Guided Practice
+            </span>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -4748,6 +4791,12 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     );
   const [activeRetryWorkingPrompt, setActiveRetryWorkingPrompt] =
     useState<RetryWorkingPrompt | null>(null);
+  const [activeMultiLineRetryHint, setActiveMultiLineRetryHint] = useState<
+    string | null
+  >(null);
+  const [showAttempt1Steps, setShowAttempt1Steps] = useState<boolean>(false);
+  const [hintAssistedForProblem, setHintAssistedForProblem] =
+    useState<boolean>(false);
   const [retryWorkingSteps, setRetryWorkingSteps] = useState<
     RetryWorkingStepItem[]
   >([]);
@@ -4909,6 +4958,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     }
 
     setHintTier(0);
+    setHintAssistedForProblem(false);
+    setShowAttempt1Steps(false);
+    setActiveMultiLineRetryHint(null);
     setGlossaryToken(null);
     setPracticeInput("");
     setSelectedChips([]);
@@ -5065,7 +5117,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         } else if (uiInputType === "multi_part_inputs") {
           firstMultiPartRef.current?.focus();
         } else if (uiInputType === "multi_line_steps") {
-          practiceTextareaRef.current?.focus();
+          (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
         } else if (uiInputType === "statement_reason_picker") {
           firstStatementReasonInputRef.current?.focus();
         } else if (uiInputType === "math_input") {
@@ -5511,8 +5563,18 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
             lines[lines.length - 1] = `${targetVar} = ${last}`;
           }
         }
-        filledDisplay = lines.join("; ");
-        setPracticeInput(lines.join("\n"));
+        if (isBookFirstDirectAttempt) {
+          const finalAnswerLine =
+            lines[lines.length - 1] ??
+            formatSaDecimalInput(
+              data.raw_input || data.canonical_answers?.[0] || ""
+            );
+          filledDisplay = finalAnswerLine;
+          setPracticeInput(finalAnswerLine);
+        } else {
+          filledDisplay = lines.join("; ");
+          setPracticeInput(lines.join("\n"));
+        }
       } else if (
         uiInputType === "statement_reason_picker" &&
         bundle.statement_reason_spec
@@ -5593,6 +5655,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           response_time_ms: responseTimeMs,
           event_id: eventId,
           client_timestamp: new Date().toISOString(),
+          hint_assisted: hintAssistedForProblem || hintTier > 0,
         }),
       });
 
@@ -5628,7 +5691,18 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
               data.solution_steps_sa_latex.length > 0
           ));
 
+      const isMultiLineRetryPrompt =
+        data.retry_working_prompt?.mode === "multi_line_steps" ||
+        uiInputType === "multi_line_steps";
+
+      if (uiInputType === "multi_line_steps") {
+        setActiveMultiLineRetryHint(
+          data.retry_working_prompt?.prompt_hint ?? null
+        );
+      }
+
       const isGeometryRetryGuidedState =
+        !isMultiLineRetryPrompt &&
         (data.evaluation_status === "INCORRECT" ||
           data.evaluation_status === "FORMAT_INTERCEPT") &&
         !revealedSolutionAndLocked &&
@@ -5643,7 +5717,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
               : null)
           : null;
 
-      if (nextRetryPrompt && !activeRetryWorkingPrompt) {
+      if (
+        nextRetryPrompt &&
+        nextRetryPrompt.mode !== "multi_line_steps" &&
+        !activeRetryWorkingPrompt
+      ) {
         setActiveRetryWorkingPrompt(nextRetryPrompt);
         setRetryWorkingSteps(
           buildInitialRetryWorkingSteps(
@@ -5664,7 +5742,12 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         setTimeout(() => {
           nextProblemBtnRef.current?.focus();
         }, 60);
-      } else if (nextRetryPrompt || activeRetryWorkingPrompt) {
+      } else if (
+        nextRetryPrompt ||
+        (activeRetryWorkingPrompt &&
+          activeRetryWorkingPrompt.mode !== "multi_line_steps" &&
+          uiInputType !== "multi_line_steps")
+      ) {
         setTimeout(() => {
           firstStatementReasonInputRef.current?.focus();
         }, 60);
@@ -5674,7 +5757,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         }
         setTimeout(() => {
           if (uiInputType === "multi_line_steps") {
-            practiceTextareaRef.current?.focus();
+            (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
           } else if (uiInputType === "statement_reason_picker") {
             firstStatementReasonInputRef.current?.focus();
           } else {
@@ -5690,7 +5773,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       } else if (uiInputType === "multi_line_steps") {
         // Preserve multi-line working so the learner can inspect and edit steps in place.
         setTimeout(() => {
-          practiceTextareaRef.current?.focus();
+          (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
         }, 60);
       } else if (uiInputType === "math_input") {
         // Keep the learner's input intact (especially on trap diagnostics) so they
@@ -5711,7 +5794,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   };
 
   const isRetryGuidedWorkingActive = Boolean(
-    activeRetryWorkingPrompt && retryWorkingSteps.length >= 1
+    activeRetryWorkingPrompt &&
+      activeRetryWorkingPrompt.mode !== "multi_line_steps" &&
+      uiInputType !== "multi_line_steps" &&
+      retryWorkingSteps.length >= 1
   );
 
   const getSerializedPracticeInput = (): string => {
@@ -5808,6 +5894,12 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     isSubmitting ||
     submitResult?.evaluation_status === "CORRECT" ||
     isSolutionRevealedAndLocked;
+  const isBookFirstDirectAttempt = Boolean(
+    uiInputType === "multi_line_steps" &&
+      bundle.allow_direct_final_answer === true &&
+      !isActiveRetryState &&
+      !showAttempt1Steps
+  );
 
   const fadedEquationLatex =
     !isLoadingActiveExample && activeDisplayedWorkedExample
@@ -5834,7 +5926,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
   const handlePracticeToolbarInsert = (snippet: string, offset?: number) => {
     const targetRef =
-      uiInputType === "multi_line_steps" ? practiceTextareaRef : practiceInputRef;
+      uiInputType === "multi_line_steps" && !isBookFirstDirectAttempt
+        ? practiceTextareaRef
+        : practiceInputRef;
     insertIntoInput(
       targetRef,
       practiceInput,
@@ -5911,7 +6005,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     }
     setTimeout(() => {
       const el =
-        uiInputType === "multi_line_steps"
+        uiInputType === "multi_line_steps" && !isBookFirstDirectAttempt
           ? practiceTextareaRef.current
           : practiceInputRef.current;
       if (el) {
@@ -6074,6 +6168,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const handleNextHint = () => {
     const next = Math.min(4, hintTier + 1);
     setHintTier(next);
+    setHintAssistedForProblem(true);
     if (next === 4) {
       setIsNotebookCollapsed(false);
     }
@@ -6213,6 +6308,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           kpQuestionsTarget={effectiveKpTarget}
           streakResetPolicy={effectiveStreakResetPolicy}
           calculatorPolicy={effectiveCalculatorPolicy}
+          taskType={bundle.task_type}
+          isSpacedRepetitionReview={bundle.is_spaced_repetition_review}
           currentRoundCorrect={currentRoundCorrect}
           isTransferProblem={isTransferProblem}
           inspector={inspector}
@@ -7840,133 +7937,268 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         {/* =======================================================
                             WIDGET 5: multi_line_steps (gr9_exp_004, gr9_pat_002, gr9_fnc_001, gr9_alg_002/003/005/007-013, gr9_equ_001-004)
                            ======================================================= */}
-                        {uiInputType === "multi_line_steps" && multiLineGuide && (
-                          <div
-                            className="space-y-2.5"
-                            data-testid="widget-multi-line-steps"
-                          >
-                            <div className="space-y-1">
-                              <label
-                                htmlFor="practice-multiline-input"
-                                className={`block text-xs font-medium ${
-                                  isSlate ? "text-slate-300" : "text-slate-600"
-                                }`}
+                        {uiInputType === "multi_line_steps" &&
+                          multiLineGuide &&
+                          (isBookFirstDirectAttempt ? (
+                            <div
+                              className="space-y-2.5 min-w-0 max-w-full"
+                              data-testid="widget-multi-line-steps"
+                            >
+                              <div
+                                data-testid="book-first-direct-answer"
+                                className="space-y-2 min-w-0 max-w-full"
                               >
-                                Show your working step by step (
-                                <strong
-                                  className={
-                                    isSlate ? "text-indigo-300" : "text-indigo-700"
-                                  }
+                                <label
+                                  htmlFor="practice-direct-answer-input"
+                                  className={`block text-xs font-medium leading-relaxed ${
+                                    isSlate ? "text-slate-300" : "text-slate-600"
+                                  }`}
                                 >
-                                  {Math.max(
-                                    2,
-                                    multiLineGuide.minSteps ??
-                                      multiLineGuide.expectedSteps
-                                  )}
-                                  –
-                                  {Math.max(
-                                    (multiLineGuide.minSteps ??
-                                      multiLineGuide.expectedSteps) + 2,
-                                    multiLineGuide.maxSteps ??
-                                      multiLineGuide.expectedSteps + 2
-                                  )}{" "}
-                                  lines
-                                </strong>
-                                , {multiLineGuide.instructionLabel}):
-                              </label>
-                              <div className="flex flex-wrap gap-1.5">
-                                {multiLineGuide.hints.map((hint, idx) => (
-                                  <span
-                                    key={idx}
-                                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                                  Work out the steps in your exercise book, then
+                                  enter your final answer below.
+                                </label>
+
+                                <MathInputToolbar
+                                  disabled={isPracticeInputDisabled}
+                                  dark={isSlate}
+                                  showEquationTools
+                                  equationMode={multiLineGuide.mode}
+                                  targetVar={multiLineGuide.targetVar}
+                                  onInsertSnippet={handlePracticeToolbarInsert}
+                                />
+
+                                <div className="flex flex-col sm:flex-row gap-2 min-w-0">
+                                  <input
+                                    ref={practiceInputRef}
+                                    id="practice-direct-answer-input"
+                                    type="text"
+                                    value={practiceInput}
+                                    onChange={(e) =>
+                                      setPracticeInput(e.target.value)
+                                    }
+                                    disabled={isPracticeInputDisabled}
+                                    placeholder={
+                                      multiLineGuide.mode === "quadratic_steps"
+                                        ? "Enter your final roots (e.g. x = -1/2 or x = 3)..."
+                                        : multiLineGuide.mode ===
+                                          "factorisation_steps"
+                                        ? "Enter the completely factorised product..."
+                                        : multiLineGuide.mode ===
+                                          "algebraic_fraction_steps"
+                                        ? "Enter your final simplified fraction..."
+                                        : multiLineGuide.mode === "pattern_rule"
+                                        ? "Enter the general rule (e.g. 4n - 1)..."
+                                        : multiLineGuide.mode ===
+                                          "algebraic_steps"
+                                        ? "Enter your final simplified expression..."
+                                        : `Enter your final answer (e.g. ${
+                                            multiLineGuide.targetVar || "x"
+                                          } = 5)...`
+                                    }
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    className={`flex-1 min-w-0 rounded-xl border px-3.5 py-2.5 font-mono text-base placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
                                       isSlate
-                                        ? "border-slate-700 bg-slate-800/80 text-slate-300"
-                                        : "border-slate-200 bg-slate-50 text-slate-600"
+                                        ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-indigo-400 focus:ring-indigo-400/20 disabled:bg-slate-800 disabled:text-slate-400"
+                                        : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600 focus:ring-indigo-600/15 disabled:bg-slate-50 disabled:text-slate-500"
+                                    }`}
+                                  />
+                                  <button
+                                    type="submit"
+                                    disabled={
+                                      !canSubmitPractice ||
+                                      isPracticeInputDisabled
+                                    }
+                                    className="w-full sm:w-auto inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                                  >
+                                    {isSubmitting
+                                      ? "Grading..."
+                                      : isSolutionRevealedAndLocked
+                                      ? "Answer Locked"
+                                      : "Submit Answer"}
+                                  </button>
+                                </div>
+
+                                <LiveMathPreviewBadge
+                                  rawInput={practiceInput}
+                                  dark={isSlate}
+                                />
+
+                                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                                  <button
+                                    type="button"
+                                    data-testid="show-attempt1-steps-btn"
+                                    disabled={isPracticeInputDisabled}
+                                    onClick={() => {
+                                      setShowAttempt1Steps(true);
+                                      setTimeout(() => {
+                                        practiceTextareaRef.current?.focus();
+                                      }, 30);
+                                    }}
+                                    className={`inline-flex items-center rounded-lg border px-3 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
+                                      isSlate
+                                        ? "border-slate-700 bg-slate-800/90 text-slate-200 hover:border-indigo-400 hover:text-indigo-200"
+                                        : "border-slate-300 bg-white text-slate-700 hover:border-indigo-400 hover:bg-indigo-50/70 hover:text-indigo-800"
                                     }`}
                                   >
-                                    {hint}
-                                  </span>
-                                ))}
+                                    Show working steps instead
+                                  </button>
+                                </div>
                               </div>
                             </div>
+                          ) : (
+                            <div
+                              className="space-y-2.5 min-w-0 max-w-full"
+                              data-testid="widget-multi-line-steps"
+                            >
+                              {isActiveRetryState && (
+                                <div
+                                  data-testid="multiline-retry-hint"
+                                  className={`rounded-xl border px-3 py-2 text-xs font-medium leading-relaxed break-words ${
+                                    isSlate
+                                      ? "border-indigo-700/70 bg-indigo-950/60 text-indigo-100"
+                                      : "border-indigo-200 bg-indigo-50/80 text-indigo-900"
+                                  }`}
+                                >
+                                  {activeMultiLineRetryHint ||
+                                    "Let's check your working step by step (one step per line)."}
+                                </div>
+                              )}
+                              <div className="space-y-1">
+                                <label
+                                  htmlFor="practice-multiline-input"
+                                  className={`block text-xs font-medium leading-relaxed break-words ${
+                                    isSlate ? "text-slate-300" : "text-slate-600"
+                                  }`}
+                                >
+                                  Show your working step by step —{" "}
+                                  <strong
+                                    className={
+                                      isSlate
+                                        ? "text-indigo-300"
+                                        : "text-indigo-700"
+                                    }
+                                  >
+                                    {Math.max(
+                                      2,
+                                      multiLineGuide.minSteps ??
+                                        multiLineGuide.expectedSteps
+                                    )}
+                                    –
+                                    {Math.max(
+                                      (multiLineGuide.minSteps ??
+                                        multiLineGuide.expectedSteps) + 2,
+                                      multiLineGuide.maxSteps ??
+                                        multiLineGuide.expectedSteps + 2
+                                    )}{" "}
+                                    lines
+                                  </strong>
+                                  : {multiLineGuide.instructionLabel}
+                                </label>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {multiLineGuide.hints.map((hint, idx) => (
+                                    <span
+                                      key={idx}
+                                      className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                                        isSlate
+                                          ? "border-slate-700 bg-slate-800/80 text-slate-300"
+                                          : "border-slate-200 bg-slate-50 text-slate-600"
+                                      }`}
+                                    >
+                                      {hint}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
 
-                            <MathInputToolbar
-                              disabled={isPracticeInputDisabled}
-                              dark={isSlate}
-                              showEquationTools
-                              equationMode={multiLineGuide.mode}
-                              targetVar={multiLineGuide.targetVar}
-                              onInsertSnippet={handlePracticeToolbarInsert}
-                            />
+                              <MathInputToolbar
+                                disabled={isPracticeInputDisabled}
+                                dark={isSlate}
+                                showEquationTools
+                                equationMode={multiLineGuide.mode}
+                                targetVar={multiLineGuide.targetVar}
+                                onInsertSnippet={handlePracticeToolbarInsert}
+                              />
 
-                            <textarea
-                              ref={practiceTextareaRef}
-                              id="practice-multiline-input"
-                              rows={Math.max(4, multiLineGuide.expectedSteps)}
-                              value={practiceInput}
-                              onChange={(e) => setPracticeInput(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (
-                                  (e.ctrlKey || e.metaKey) &&
-                                  e.key === "Enter" &&
-                                  canSubmitPractice &&
-                                  !isPracticeInputDisabled
-                                ) {
-                                  e.preventDefault();
-                                  const serialized =
-                                    getSerializedPracticeInput();
-                                  if (serialized) {
-                                    void submitPracticePayload(serialized);
+                              <textarea
+                                ref={practiceTextareaRef}
+                                id="practice-multiline-input"
+                                rows={Math.max(
+                                  4,
+                                  multiLineGuide.expectedSteps,
+                                  submitResult?.retry_working_prompt?.min_rows ??
+                                    0
+                                )}
+                                value={practiceInput}
+                                onChange={(e) =>
+                                  setPracticeInput(e.target.value)
+                                }
+                                onKeyDown={(e) => {
+                                  if (
+                                    (e.ctrlKey || e.metaKey) &&
+                                    e.key === "Enter" &&
+                                    canSubmitPractice &&
+                                    !isPracticeInputDisabled
+                                  ) {
+                                    e.preventDefault();
+                                    const serialized =
+                                      getSerializedPracticeInput();
+                                    if (serialized) {
+                                      void submitPracticePayload(serialized);
+                                    }
                                   }
-                                }
-                              }}
-                              disabled={isPracticeInputDisabled}
-                              placeholder={multiLineGuide.placeholder}
-                              autoComplete="off"
-                              spellCheck={false}
-                              className={`w-full rounded-xl border px-3.5 py-2.5 font-mono text-sm sm:text-base leading-relaxed placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
-                                isSlate
-                                  ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-indigo-400 focus:ring-indigo-400/20 disabled:bg-slate-800 disabled:text-slate-400"
-                                  : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600 focus:ring-indigo-600/15 disabled:bg-slate-50 disabled:text-slate-500"
-                              }`}
-                            />
+                                }}
+                                disabled={isPracticeInputDisabled}
+                                placeholder={multiLineGuide.placeholder}
+                                autoComplete="off"
+                                spellCheck={false}
+                                className={`w-full rounded-xl border px-3.5 py-2.5 font-mono text-sm sm:text-base leading-relaxed placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
+                                  isSlate
+                                    ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-indigo-400 focus:ring-indigo-400/20 disabled:bg-slate-800 disabled:text-slate-400"
+                                    : "border-slate-300 bg-white text-slate-900 focus:border-indigo-600 focus:ring-indigo-600/15 disabled:bg-slate-50 disabled:text-slate-500"
+                                }`}
+                              />
 
-                            <LiveMultiLineMathPreview
-                              rawInput={practiceInput}
-                              expectedSteps={multiLineGuide.expectedSteps}
-                              minSteps={multiLineGuide.minSteps}
-                              maxSteps={multiLineGuide.maxSteps}
-                              mode={multiLineGuide.mode}
-                              targetVar={multiLineGuide.targetVar}
-                              acceptBareFinal={multiLineGuide.acceptBareFinal}
-                              dark={isSlate}
-                            />
+                              <LiveMultiLineMathPreview
+                                rawInput={practiceInput}
+                                expectedSteps={multiLineGuide.expectedSteps}
+                                minSteps={multiLineGuide.minSteps}
+                                maxSteps={multiLineGuide.maxSteps}
+                                mode={multiLineGuide.mode}
+                                targetVar={multiLineGuide.targetVar}
+                                acceptBareFinal={multiLineGuide.acceptBareFinal}
+                                dark={isSlate}
+                              />
 
-                            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                              <span className="text-[11px] text-slate-400">
-                                Press <kbd className="font-mono">Enter</kbd> for
-                                a new step ·{" "}
-                                <kbd className="font-mono">Ctrl+Enter</kbd> to
-                                submit
-                              </span>
-                              <button
-                                type="submit"
-                                disabled={
-                                  !canSubmitPractice || isPracticeInputDisabled
-                                }
-                                className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
-                              >
-                                {isSubmitting
-                                  ? "Grading..."
-                                  : isSolutionRevealedAndLocked
-                                  ? "Answer Locked"
-                                  : isActiveRetryState
-                                  ? "Check Retry"
-                                  : "Submit Steps"}
-                              </button>
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                                <span className="text-[11px] text-slate-400">
+                                  Press <kbd className="font-mono">Enter</kbd>{" "}
+                                  for a new step ·{" "}
+                                  <kbd className="font-mono">Ctrl+Enter</kbd> to
+                                  submit
+                                </span>
+                                <button
+                                  type="submit"
+                                  disabled={
+                                    !canSubmitPractice ||
+                                    isPracticeInputDisabled
+                                  }
+                                  className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                                >
+                                  {isSubmitting
+                                    ? "Grading..."
+                                    : isSolutionRevealedAndLocked
+                                    ? "Answer Locked"
+                                    : submitResult?.fsm_state ===
+                                      "S2_SOCRATIC_GUIDED"
+                                    ? "Check Correction"
+                                    : isActiveRetryState
+                                    ? "Check Retry"
+                                    : "Submit Steps"}
+                                </button>
+                              </div>
                             </div>
-                          </div>
-                        )}
+                          ))}
 
                         {/* =======================================================
                             WIDGET 5B: statement_reason_picker (Wave 5A/5B Geometry)
@@ -8252,6 +8484,25 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       bundle.solution_steps_sa_latex ??
                       null
                     : null;
+                  const lineDiagnostics = submitResult.line_diagnostics ?? null;
+                  const hasLineDiagnostics = Boolean(
+                    lineDiagnostics && lineDiagnostics.length > 0
+                  );
+                  const firstIncorrectDiag = hasLineDiagnostics
+                    ? lineDiagnostics!.find((d) => d.status === "incorrect") ??
+                      lineDiagnostics!.find((d) => d.status === "incomplete") ??
+                      null
+                    : null;
+                  const trimmedSummaryFeedback = (
+                    submitResult.feedback_sa_latex || ""
+                  ).trim();
+                  const isDuplicateLineFeedback = Boolean(
+                    hasLineDiagnostics &&
+                      trimmedSummaryFeedback &&
+                      firstIncorrectDiag &&
+                      trimmedSummaryFeedback ===
+                        (firstIncorrectDiag.feedback_sa_latex || "").trim()
+                  );
                   const flashRingClass = feedbackFlash
                     ? submitResult.evaluation_status === "CORRECT"
                       ? "ring-2 ring-emerald-400/80"
@@ -8368,16 +8619,142 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         </div>
                       </div>
 
-                      <div
-                        className={`leading-relaxed overflow-x-auto max-w-full ${
-                          trapTriggered ? "text-sm sm:text-base font-medium" : "text-sm"
-                        }`}
-                      >
-                        <RichMarkdownPrompt
-                          content={submitResult.feedback_sa_latex}
-                          dark={isSlate}
-                        />
-                      </div>
+                      {hasLineDiagnostics && (
+                        <div
+                          data-testid="line-diagnostics-card"
+                          className={`rounded-xl border p-3 space-y-2 min-w-0 max-w-full ${
+                            isSlate
+                              ? "border-slate-700 bg-slate-900/90 text-slate-100"
+                              : "border-slate-200 bg-white/95 text-slate-900"
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                            <h4
+                              className={`text-xs font-bold tracking-wide ${
+                                isSlate ? "text-indigo-300" : "text-indigo-800"
+                              }`}
+                            >
+                              Line-by-Line Check
+                            </h4>
+                            <span
+                              className={`text-[11px] font-medium ${
+                                isSlate ? "text-slate-400" : "text-slate-500"
+                              }`}
+                            >
+                              {lineDiagnostics!.length}{" "}
+                              {lineDiagnostics!.length === 1 ? "line" : "lines"}{" "}
+                              checked
+                            </span>
+                          </div>
+                          <ol className="space-y-2 min-w-0">
+                            {lineDiagnostics!.map((d, idx) => {
+                              const isCorrectLine = d.status === "correct";
+                              const isCarryThroughLine =
+                                d.status === "carry_through";
+                              const isIncorrectLine = d.status === "incorrect";
+                              const statusLabel = isCorrectLine
+                                ? "Correct"
+                                : isCarryThroughLine
+                                ? "Follows Earlier Line"
+                                : "Check This Line";
+                              const pillClass = isCorrectLine
+                                ? isSlate
+                                  ? "border-emerald-700/80 bg-emerald-950/70 text-emerald-300"
+                                  : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                : isCarryThroughLine
+                                ? isSlate
+                                  ? "border-sky-700/80 bg-sky-950/70 text-sky-300"
+                                  : "border-sky-200 bg-sky-50 text-sky-800"
+                                : isIncorrectLine
+                                ? isSlate
+                                  ? "border-rose-700/80 bg-rose-950/70 text-rose-200"
+                                  : "border-rose-300 bg-rose-50 text-rose-800"
+                                : isSlate
+                                ? "border-amber-600/80 bg-amber-950/70 text-amber-200"
+                                : "border-amber-300 bg-amber-50 text-amber-900";
+                              const rowClass = isCorrectLine
+                                ? isSlate
+                                  ? "border-emerald-800/60 bg-emerald-950/25"
+                                  : "border-emerald-200/80 bg-emerald-50/40"
+                                : isCarryThroughLine
+                                ? isSlate
+                                  ? "border-slate-700/80 bg-slate-800/50"
+                                  : "border-slate-200 bg-slate-50/70"
+                                : isIncorrectLine
+                                ? isSlate
+                                  ? "border-rose-800/70 bg-rose-950/30"
+                                  : "border-rose-200 bg-rose-50/50"
+                                : isSlate
+                                ? "border-amber-700/70 bg-amber-950/35"
+                                : "border-amber-300/90 bg-amber-50/60";
+                              return (
+                                <li
+                                  key={`${d.line_index}-${d.step_number}-${idx}`}
+                                  data-testid={`line-diagnostic-row-${d.step_number}`}
+                                  className={`rounded-lg border p-2.5 space-y-1.5 min-w-0 max-w-full ${rowClass}`}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
+                                    <span
+                                      className={`text-xs font-bold ${
+                                        isSlate
+                                          ? "text-slate-200"
+                                          : "text-slate-800"
+                                      }`}
+                                    >
+                                      Line {d.step_number}
+                                    </span>
+                                    <span
+                                      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${pillClass}`}
+                                    >
+                                      {statusLabel}
+                                    </span>
+                                  </div>
+                                  {d.submitted_line && (
+                                    <div
+                                      className={`rounded-md px-2 py-1 font-mono text-xs break-words min-w-0 max-w-full ${
+                                        isSlate
+                                          ? "bg-slate-950/70 text-slate-100"
+                                          : "bg-white/90 text-slate-900 border border-slate-200/70"
+                                      }`}
+                                    >
+                                      {d.submitted_line}
+                                    </div>
+                                  )}
+                                  {d.feedback_sa_latex && (
+                                    <div
+                                      className={`text-xs sm:text-sm leading-relaxed break-words overflow-x-auto max-w-full min-w-0 ${
+                                        isSlate
+                                          ? "text-slate-200"
+                                          : "text-slate-700"
+                                      }`}
+                                    >
+                                      <RichMarkdownPrompt
+                                        content={d.feedback_sa_latex}
+                                        dark={isSlate}
+                                      />
+                                    </div>
+                                  )}
+                                </li>
+                              );
+                            })}
+                          </ol>
+                        </div>
+                      )}
+
+                      {!isDuplicateLineFeedback && trimmedSummaryFeedback && (
+                        <div
+                          className={`leading-relaxed overflow-x-auto max-w-full ${
+                            trapTriggered
+                              ? "text-sm sm:text-base font-medium"
+                              : "text-sm"
+                          }`}
+                        >
+                          <RichMarkdownPrompt
+                            content={submitResult.feedback_sa_latex}
+                            dark={isSlate}
+                          />
+                        </div>
+                      )}
 
                       {missingDegreeTriggered && !isSolutionRevealedAndLocked && (
                         <div className="flex flex-wrap items-center gap-2 pt-0.5">
