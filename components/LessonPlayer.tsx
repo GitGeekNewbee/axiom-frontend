@@ -11,6 +11,7 @@ import {
 import { EalPrompt } from "./notebook/EalToken";
 import type { WorkspaceTheme } from "./notebook/theme";
 import { getApiBaseUrl } from "../lib/api";
+import { getAuthHeaders, handleUnauthorizedResponse } from "../lib/auth";
 import type { DiagramSpec } from "../lib/geometryTypes";
 import { GeometryDiagram } from "./geometry/GeometryDiagram";
 import StatementReasonPicker, {
@@ -5245,11 +5246,14 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         `${resolvedApiBase}/v1/practice/example?${params.toString()}`,
         {
           method: "GET",
-          headers: { Accept: "application/json" },
+          headers: getAuthHeaders({ Accept: "application/json" }),
           cache: "no-store",
           signal: controller.signal,
         }
       );
+      if (handleUnauthorizedResponse(res.status)) {
+        return;
+      }
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -5448,10 +5452,13 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         )}`,
         {
           method: "GET",
-          headers: { Accept: "application/json" },
+          headers: getAuthHeaders({ Accept: "application/json" }),
           cache: "no-store",
         }
       );
+      if (handleUnauthorizedResponse(res.status)) {
+        return;
+      }
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -5644,9 +5651,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       const resolvedApiBase = apiBaseUrl || getApiBaseUrl();
       const res = await fetch(`${resolvedApiBase}/v1/practice/submit`, {
         method: "POST",
-        headers: {
+        headers: getAuthHeaders({
           "Content-Type": "application/json",
-        },
+        }),
         body: JSON.stringify({
           learner_id: learnerId,
           problem_instance_id: bundle.problem_instance_id,
@@ -5658,6 +5665,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           hint_assisted: hintAssistedForProblem || hintTier > 0,
         }),
       });
+
+      if (handleUnauthorizedResponse(res.status)) {
+        throw new Error("Your session has expired. Please sign in again.");
+      }
 
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));

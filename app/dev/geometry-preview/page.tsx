@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { GeometryDiagram } from "@/components/geometry/GeometryDiagram";
 import { getApiBaseUrl } from "@/lib/api";
+import { getAuthHeaders, isDevRoutesEnvEnabled } from "@/lib/auth";
 import type {
   GeometryContactSheetResponse,
   GeometryContactSheetTelemetry,
@@ -281,6 +282,24 @@ function DiagramAuditCard({
 }
 
 export default function GeometryPreviewPage() {
+  if (!isDevRoutesEnvEnabled()) {
+    return (
+      <main className="flex flex-1 items-center justify-center bg-slate-50 px-4 py-16 text-slate-900">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 text-center shadow-xs space-y-2">
+          <h1 className="text-lg font-bold text-slate-900">
+            Page Not Available
+          </h1>
+          <p className="text-sm text-slate-600">
+            This developer preview page is not enabled in this environment.
+          </p>
+        </div>
+      </main>
+    );
+  }
+  return <GeometryPreviewWorkbench />;
+}
+
+function GeometryPreviewWorkbench() {
   const [mode, setMode] = useState<AuditMode>("single");
   const [viewportMode, setViewportMode] = useState<ViewportMode>("desktop");
 
@@ -327,7 +346,7 @@ export default function GeometryPreviewPage() {
       try {
         const response = await fetch(endpoint, {
           signal: controller.signal,
-          headers: { Accept: "application/json" },
+          headers: getAuthHeaders({ Accept: "application/json" }),
         });
         if (!response.ok) {
           throw new Error(
@@ -375,7 +394,7 @@ export default function GeometryPreviewPage() {
       try {
         const response = await fetch(endpoint, {
           signal: controller.signal,
-          headers: { Accept: "application/json" },
+          headers: getAuthHeaders({ Accept: "application/json" }),
         });
         if (!response.ok) {
           throw new Error(

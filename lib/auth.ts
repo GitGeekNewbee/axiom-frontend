@@ -1,0 +1,217 @@
+import { getApiBaseUrl } from "./api";
+
+export interface AuthUser {
+  learner_id: string;
+  email: string;
+  display_name: string;
+  role: "student" | "teacher" | "admin" | string;
+  enrolled_grade: number;
+}
+
+const ACCESS_TOKEN_KEY = "axiom_access_token";
+const AUTH_USER_KEY = "axiom_auth_user";
+export const AUTH_UNAUTHORIZED_EVENT = "axiom:auth-unauthorized";
+
+export function isAuthRequired(): boolean {
+  const flag = process.env.NEXT_PUBLIC_REQUIRE_AUTH?.trim().toLowerCase();
+  if (flag === "true") return true;
+  if (flag === "false") return false;
+  return process.env.NODE_ENV === "production";
+}
+
+export function isInspectorEnvEnabled(): boolean {
+  const flag = process.env.NEXT_PUBLIC_ENABLE_INSPECTOR?.trim().toLowerCase();
+  if (flag === "true") return true;
+  if (flag === "false") return false;
+  return process.env.NODE_ENV !== "production";
+}
+
+export function isDevRoutesEnvEnabled(): boolean {
+  const flag = process.env.NEXT_PUBLIC_ENABLE_DEV_ROUTES?.trim().toLowerCase();
+  if (flag === "true") return true;
+  if (flag === "false") return false;
+  return process.env.NODE_ENV !== "production";
+}
+
+export function getGoogleClientId(): string {
+  return (process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || "").trim();
+}
+
+export function getStoredAccessToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const token = window.sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    return token && token.trim() ? token.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getStoredAuthUser(): AuthUser | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(AUTH_USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AuthUser>;
+    if (
+      typeof parsed.learner_id === "string" &&
+      typeof parsed.email === "string" &&
+      typeof parsed.display_name === "string"
+    ) {
+      return {
+        learner_id: parsed.learner_id,
+        email: parsed.email,
+        display_name: parsed.display_name,
+        role: typeof parsed.role === "string" ? parsed.role : "student",
+        enrolled_grade:
+          typeof parsed.enrolled_grade === "number" ? parsed.enrolled_grade : 9,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveAuthSession(token: string, user: AuthUser): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(ACCESS_TOKEN_KEY, token);
+    window.sessionStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+export function clearAuthSession(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(ACCESS_TOKEN_KEY);
+    window.sessionStorage.removeItem(AUTH_USER_KEY);
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+export function handleUnauthorizedResponse(status: number): boolean {
+  if (status !== 401) return false;
+  clearAuthSession();
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(AUTH_UNAUTHORIZED_EVENT));
+  }
+  return true;
+}
+
+export function getAuthHeaders(
+  extra?: Record<string, string>
+): Record<string, string> {
+  const headers: Record<string, string> = extra ? { ...extra } : {};
+  const token = getStoredAccessToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+function parseAuthUserPayload(payload: unknown): AuthUser | null {
+  if (!payload || typeof payload !== "object") return null;
+  const record = payload as Record<string, unknown>;
+  const candidate =
+    record.user && typeof record.user === "object"
+      ? (record.user as Record<string, unknown>)
+      : record;
+  if (
+    typeof candidate.learner_id === "string" &&
+    typeof candidate.email === "string"
+  ) {
+    return {
+      learner_id: candidate.learner_id,
+      email: candidate.email,
+      display_name:
+        typeof candidate.display_name === "string" &&
+        candidate.display_name.trim()
+          ? candidate.display_name
+          : candidate.email,
+      role: typeof candidate.role === "string" ? candidate.role : "student",
+      enrolled_grade:
+        typeof candidate.enrolled_grade === "number"
+          ? candidate.enrolled_grade
+          : 9,
+    };
+  }
+  return null;
+}
+
+export async function signInWithGoogleCredential(
+  idToken: string
+): Promise<AuthUser> {
+  const apiBase = getApiBaseUrl();
+  const res = await fetch(`${apiBase}/v1/auth/google`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({ id_token: idToken }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    const detail =
+      typeof errBody?.detail === "string" && errBody.detail.trim()
+        ? errBody.detail.trim()
+        : res.status === 403
+        ? "Access is restricted to authorised @harvestschools.org.za Google Workspace accounts."
+        : res.status === 503
+        ? "Google Sign-In is temporarily unavailable on the server. Please try again shortly or contact your educator."
+        : `Sign-in failed (HTTP ${res.status}).`;
+    throw new Error(detail);
+  }
+
+  const data = (await res.json()) as Record<string, unknown>;
+  const token =
+    typeof data.access_token === "string" && data.access_token.trim()
+      ? data.access_token.trim()
+      : typeof data.token === "string" && data.token.trim()
+      ? data.token.trim()
+      : null;
+  const user = parseAuthUserPayload(data);
+
+  if (!token || !user) {
+    throw new Error("Invalid authentication response received from server.");
+  }
+
+  saveAuthSession(token, user);
+  return user;
+}
+
+export async function fetchCurrentAuthUser(): Promise<AuthUser | null> {
+  const token = getStoredAccessToken();
+  if (!token) return null;
+
+  try {
+    const apiBase = getApiBaseUrl();
+    const res = await fetch(`${apiBase}/v1/auth/me`, {
+      method: "GET",
+      headers: getAuthHeaders({ Accept: "application/json" }),
+      cache: "no-store",
+    });
+
+    if (res.status === 401) {
+      clearAuthSession();
+      return null;
+    }
+
+    if (!res.ok) {
+      return null;
+    }
+
+    const data: unknown = await res.json();
+    const user = parseAuthUserPayload(data);
+    if (!user) return null;
+    saveAuthSession(token, user);
+    return user;
+  } catch {
+    return null;
+  }
+}

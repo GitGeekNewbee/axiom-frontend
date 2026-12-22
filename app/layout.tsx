@@ -1,4 +1,5 @@
-﻿import "./globals.css";
+import "./globals.css";
+import CopyrightFooter from "../components/CopyrightFooter";
 
 export const metadata = {
   title: "Axiom Math Engine",
@@ -14,9 +15,10 @@ export default function RootLayout({
     <html lang="en" suppressHydrationWarning>
       <body
         suppressHydrationWarning
-        className="bg-slate-50 text-slate-900 antialiased"
+        className="flex min-h-screen flex-col overflow-x-hidden bg-slate-50 text-slate-900 antialiased"
       >
-        {children}
+        <div className="flex flex-1 flex-col">{children}</div>
+        <CopyrightFooter />
       </body>
     </html>
   );

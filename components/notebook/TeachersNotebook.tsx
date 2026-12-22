@@ -16,6 +16,7 @@ import NotebookDiagram from "./NotebookDiagram";
 import { GeometryDiagram } from "../geometry/GeometryDiagram";
 import type { WorkspaceTheme } from "./theme";
 import { getApiBaseUrl } from "../../lib/api";
+import { getAuthHeaders, handleUnauthorizedResponse } from "../../lib/auth";
 import type { DiagramSpec } from "../../lib/geometryTypes";
 import {
   adaptLatexColorsForTheme,
@@ -324,12 +325,15 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
       `${resolvedApiBase}/v1/curriculum/nodes/${encodeURIComponent(nodeId)}/lesson`,
       {
         method: "GET",
-        headers: { Accept: "application/json" },
+        headers: getAuthHeaders({ Accept: "application/json" }),
         cache: "no-store",
         signal: controller.signal,
       }
     )
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => {
+        if (handleUnauthorizedResponse(res.status)) return null;
+        return res.ok ? res.json() : null;
+      })
       .then((data: { lesson_markdown?: string } | null) => {
         settled = true;
         if (controller.signal.aborted) return;
@@ -579,11 +583,14 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
         `${resolvedApiBase}/v1/practice/example?${params.toString()}`,
         {
           method: "GET",
-          headers: { Accept: "application/json" },
+          headers: getAuthHeaders({ Accept: "application/json" }),
           cache: "no-store",
           signal: controller.signal,
         }
       );
+      if (handleUnauthorizedResponse(res.status)) {
+        return;
+      }
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }

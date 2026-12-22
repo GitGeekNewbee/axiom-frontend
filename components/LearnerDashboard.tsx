@@ -11,13 +11,6 @@ export interface DailyXPPoint {
   questions_answered: number;
 }
 
-export interface LeagueMemberEntry {
-  rank: number;
-  display_name: string;
-  weekly_xp: number;
-  is_current_learner: boolean;
-}
-
 export interface PrerequisiteSummary {
   node_id: string;
   topic_title: string;
@@ -270,13 +263,15 @@ export interface LearnerDashboardData {
   daily_goal_xp: number;
   week_total_xp: number;
   weekly_series: DailyXPPoint[];
-  league_name: string;
-  league_days_left: number;
-  league_entries: LeagueMemberEntry[];
   lessons: ModuleLessonCard[];
   /** Optional backend streak data; hidden gracefully when absent. */
   streak_days?: number;
   streak_freeze_active?: boolean;
+  /** Batch 3 unified DAG router and spaced review fields. */
+  due_reviews_count?: number;
+  due_review_node_ids?: string[];
+  next_up_node_id?: string | null;
+  next_up_task_type?: "LESSON" | "REVIEW" | string;
 }
 
 interface LearnerDashboardProps {
@@ -284,31 +279,11 @@ interface LearnerDashboardProps {
   localProgressByNode: Record<string, number>;
   blueprints?: CompiledBlueprintSummary[];
   onSelectLesson: (nodeId: string, startKp?: number) => void;
+  /** Launches the unified DAG router (GET /v1/practice/next without hardcoded node_id). */
+  onAutoRoute?: () => void;
   /** Inspector On shows raw node IDs; Off hides them. */
   inspector?: boolean;
   theme?: WorkspaceTheme;
-}
-
-const PROMOTION_ZONE_RANKS = 3;
-const NEIGHBOURHOOD = 2;
-
-/** Top-3 promotion zone + ±2 ranks around the learner; "gap" marks hidden ranks. */
-export function windowLeagueEntries(
-  entries: LeagueMemberEntry[]
-): (LeagueMemberEntry | "gap")[] {
-  const sorted = [...entries].sort((a, b) => a.rank - b.rank);
-  const me = sorted.find((e) => e.is_current_learner);
-  const keep = sorted.filter(
-    (e) =>
-      e.rank <= PROMOTION_ZONE_RANKS ||
-      (me !== undefined && Math.abs(e.rank - me.rank) <= NEIGHBOURHOOD && e.rank <= me.rank + NEIGHBOURHOOD)
-  );
-  const out: (LeagueMemberEntry | "gap")[] = [];
-  keep.forEach((e, i) => {
-    if (i > 0 && e.rank - keep[i - 1].rank > 1) out.push("gap");
-    out.push(e);
-  });
-  return out;
 }
 
 export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
@@ -316,7 +291,8 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
   localProgressByNode,
   blueprints = [],
   onSelectLesson,
-  inspector = true,
+  onAutoRoute,
+  inspector = false,
   theme = "light",
 }) => {
   const isSlate = theme === "slate";
@@ -362,7 +338,9 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
         )
       : data.module_completion_pct;
 
-  const windowedLeague = windowLeagueEntries(data.league_entries);
+  const dueReviewCount = data.due_reviews_count ?? 0;
+  const dueReviewNodeSet = new Set(data.due_review_node_ids ?? []);
+  const hasDueReviews = dueReviewCount > 0;
 
   const todayPct = Math.min(
     100,
@@ -403,15 +381,45 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
     activeAndUpcomingLessons[0]?.node_id ||
     enrichedLessons[0]?.node_id;
 
+  const fallbackNextNodeId =
+    sortedBlueprints.find(
+      (bp) =>
+        (localProgressByNode[bp.node_id] || 0) < 100 &&
+        bp.prerequisite_ids.every(
+          (pid) => (localProgressByNode[pid] || 0) >= 100
+        )
+    )?.node_id ||
+    sortedBlueprints.find(
+      (bp) => (localProgressByNode[bp.node_id] || 0) < 100
+    )?.node_id ||
+    primaryActiveNodeId ||
+    null;
+
+  const upNextNodeId = data.next_up_node_id || fallbackNextNodeId;
+  const upNextTopicTitle = upNextNodeId
+    ? blueprintTitleById[upNextNodeId] ||
+      BLUEPRINT_NODE_METADATA[upNextNodeId]?.title ||
+      enrichedLessons.find((l) => l.node_id === upNextNodeId)?.topic_title ||
+      "Your Next Mathematics Topic"
+    : "Your Next Mathematics Topic";
+
+  const handleLaunchUpNext = () => {
+    if (onAutoRoute) {
+      onAutoRoute();
+    } else if (upNextNodeId) {
+      onSelectLesson(upNextNodeId, 1);
+    }
+  };
+
   const renderLessonCard = (lesson: ModuleLessonCard) => {
     const isPrimaryActive = lesson.node_id === primaryActiveNodeId;
     const isMastered =
       lesson.status === "MASTERED" || lesson.progress_pct >= 100;
+    const isReviewDue = dueReviewNodeSet.has(lesson.node_id);
     const prereqsMet = lesson.prerequisites.every((p) => p.is_mastered);
     const isUnlocked =
       !isMastered && (lesson.status === "UNLOCKED" || prereqsMet);
     const isLocked = !isMastered && !isUnlocked;
-    const estMinutes = lesson.grade >= 9 ? 10 : 8;
 
     return (
       <div
@@ -530,12 +538,21 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                 Up Next
               </span>
             )}
+            {isReviewDue && (
+              <span
+                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
+                  isSlate
+                    ? "bg-amber-950/70 border-amber-700 text-amber-300"
+                    : "bg-amber-50 border-amber-300 text-amber-800"
+                }`}
+              >
+                Review Due
+              </span>
+            )}
           </div>
 
           <span className="text-xs font-semibold text-slate-400">
-            {isMastered
-              ? `${lesson.xp_reward} XP`
-              : `~${estMinutes} mins • ${lesson.xp_reward} XP`}
+            {lesson.xp_reward} XP
           </span>
         </div>
 
@@ -666,10 +683,94 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
   };
 
   return (
-    <div className="max-w-5xl mx-auto py-5 px-4 sm:px-6">
+    <div className="max-w-5xl mx-auto py-5 px-4 sm:px-6 space-y-5">
+      {/* Top Action Card: Up Next & Spaced Review Delivery */}
+      <section
+        aria-label="Up Next"
+        data-testid="up-next-action-card"
+        className={`rounded-2xl border p-4 sm:p-5 shadow-2xs transition-all ${
+          hasDueReviews
+            ? isSlate
+              ? "border-amber-600/80 bg-amber-950/30"
+              : "border-amber-300 bg-amber-50/70"
+            : isSlate
+            ? "border-indigo-500/70 bg-slate-900"
+            : "border-indigo-200 bg-white"
+        }`}
+      >
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
+                  hasDueReviews
+                    ? isSlate
+                      ? "border-amber-700 bg-amber-950/70 text-amber-300"
+                      : "border-amber-300 bg-amber-100/80 text-amber-900"
+                    : isSlate
+                    ? "border-indigo-700 bg-indigo-950/70 text-indigo-300"
+                    : "border-indigo-200 bg-indigo-50 text-indigo-700"
+                }`}
+              >
+                Up Next
+              </span>
+              {hasDueReviews && (
+                <span
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
+                    isSlate
+                      ? "border-amber-700/80 bg-slate-900 text-amber-200"
+                      : "border-amber-200 bg-white text-amber-800"
+                  }`}
+                >
+                  Review Queue
+                </span>
+              )}
+            </div>
+
+            <h2
+              className={`text-base sm:text-lg font-bold leading-snug ${
+                isSlate ? "text-slate-100" : "text-slate-900"
+              }`}
+            >
+              {hasDueReviews
+                ? `Spaced Review Due (${dueReviewCount})`
+                : upNextTopicTitle}
+            </h2>
+
+            <p
+              className={`text-xs leading-relaxed ${
+                isSlate ? "text-slate-300" : "text-slate-600"
+              }`}
+            >
+              {hasDueReviews
+                ? `Complete your scheduled spaced repetition review to lock in long-term mastery${
+                    upNextNodeId && data.next_up_task_type === "REVIEW"
+                      ? ` — starting with ${upNextTopicTitle}.`
+                      : "."
+                  }`
+                : "Continue along your personalised Grade 9 CAPS learning pathway."}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleLaunchUpNext}
+            className={`w-full sm:w-auto shrink-0 rounded-xl px-4 py-2.5 text-xs sm:text-sm font-semibold text-white shadow-2xs transition cursor-pointer ${
+              hasDueReviews
+                ? "bg-amber-600 hover:bg-amber-500"
+                : "bg-indigo-600 hover:bg-indigo-500"
+            }`}
+          >
+            {hasDueReviews
+              ? "Start Spaced Review →"
+              : "Continue Learning →"}
+          </button>
+        </div>
+      </section>
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* =================================================================
-            LEFT COLUMN (4 COLS): COURSE RING, XP VELOCITY CHART, & LEAGUE
+            LEFT COLUMN (4 COLS): COURSE RING & XP VELOCITY CHART
            ================================================================= */}
         <div className="lg:col-span-4 space-y-5">
           {/* 1. Module Progress Ring Card */}
@@ -765,29 +866,31 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                 />
               </div>
               {data.streak_days !== undefined && (
-                <div
-                  className="flex items-center justify-between pt-1 text-xs"
-                  data-testid="daily-streak"
-                >
-                  <span className="font-bold text-orange-500">
-                    🔥 {data.streak_days}-day streak
-                  </span>
-                  <span
-                    className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                      data.streak_freeze_active
-                        ? isSlate
-                          ? "border-sky-700 bg-sky-950/60 text-sky-300"
-                          : "border-sky-300 bg-sky-50 text-sky-700"
-                        : isSlate
-                        ? "border-slate-700 text-slate-400"
-                        : "border-slate-200 text-slate-400"
-                    }`}
-                    title="Weekends are a grace period: a quiet Saturday or Sunday won't break your streak."
-                  >
-                    {data.streak_freeze_active
-                      ? "❄ Weekend freeze active"
-                      : "Weekend grace on"}
-                  </span>
+                <div className="space-y-1 pt-1" data-testid="daily-streak">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
+                    <span className="font-bold text-orange-500">
+                      🔥 {data.streak_days}-Day Streak
+                    </span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                        data.streak_freeze_active
+                          ? isSlate
+                            ? "border-sky-700 bg-sky-950/60 text-sky-300"
+                            : "border-sky-300 bg-sky-50 text-sky-700"
+                          : isSlate
+                          ? "border-slate-700 text-slate-300"
+                          : "border-slate-200 text-slate-600"
+                      }`}
+                    >
+                      {data.streak_freeze_active
+                        ? "Streak Grace Active"
+                        : "6-Day Streak Protector"}
+                    </span>
+                  </div>
+                  <p className="text-[11px] leading-snug text-slate-400">
+                    Passive weekend grace plus 1 earned weekday grace day per 6
+                    consecutive active days.
+                  </p>
                 </div>
               )}
             </div>
@@ -878,113 +981,10 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
               </div>
             </div>
           </div>
-
-          {/* 3. Weekly Cohort League Card */}
-          <div
-            className={`rounded-2xl border shadow-2xs p-5 space-y-4 ${
-              isSlate
-                ? "bg-slate-900 border-slate-700"
-                : "bg-white border-slate-200/90"
-            }`}
-          >
-            <div
-              className={`text-center space-y-0.5 border-b pb-3 ${
-                isSlate ? "border-slate-800" : "border-slate-100"
-              }`}
-            >
-              <h3
-                className={`text-base font-extrabold ${
-                  isSlate ? "text-indigo-200" : "text-indigo-950"
-                }`}
-              >
-                {data.league_name}
-              </h3>
-              <p className="text-xs font-medium text-slate-400">
-                {data.league_days_left}{" "}
-                {data.league_days_left === 1 ? "day" : "days"} left this week
-              </p>
-              <p
-                className={`text-[11px] font-semibold ${
-                  isSlate ? "text-emerald-400" : "text-emerald-700"
-                }`}
-              >
-                🟢 Top {PROMOTION_ZONE_RANKS} move up to the next division
-              </p>
-            </div>
-
-            <div className="space-y-2">
-              {windowedLeague.map((item, gi) => {
-                if (item === "gap") {
-                  return (
-                    <div
-                      key={`gap-${gi}`}
-                      aria-hidden
-                      className="text-center text-xs text-slate-400 leading-none"
-                    >
-                      ⋮
-                    </div>
-                  );
-                }
-                const entry = item;
-                return (
-                  <div
-                    key={`${entry.rank}-${entry.display_name}`}
-                    className={`flex items-center justify-between rounded-xl px-3 py-2 text-xs transition ${
-                      entry.is_current_learner
-                        ? isSlate
-                          ? "bg-indigo-950/70 border border-indigo-600 font-bold text-indigo-100"
-                          : "bg-indigo-50/80 border border-indigo-200 font-bold text-indigo-950"
-                        : entry.rank <= PROMOTION_ZONE_RANKS
-                        ? isSlate
-                          ? "bg-emerald-950/40 text-slate-200"
-                          : "bg-emerald-50/60 text-slate-700"
-                        : isSlate
-                        ? "text-slate-300 hover:bg-slate-800"
-                        : "text-slate-700 hover:bg-slate-50"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 truncate">
-                      <span
-                        className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold ${
-                          entry.rank === 1
-                            ? "bg-amber-100 text-amber-800"
-                            : entry.rank === 2
-                            ? "bg-slate-200 text-slate-700"
-                            : entry.rank === 3
-                            ? "bg-orange-100 text-orange-800"
-                            : "text-slate-400"
-                        }`}
-                      >
-                        {entry.rank}
-                      </span>
-                      <span className="truncate">
-                        {entry.display_name}
-                        {entry.is_current_learner && " (You)"}
-                      </span>
-                    </div>
-                    <span className="font-semibold text-slate-400 shrink-0 ml-2">
-                      {entry.weekly_xp} XP
-                    </span>
-                  </div>
-                );
-              })}
-              {windowedLeague.some(
-                (e) => e !== "gap" && e.is_current_learner && e.rank > 3
-              ) && (
-                <p
-                  className={`pt-1 text-center text-[11px] font-medium ${
-                    isSlate ? "text-emerald-400" : "text-emerald-700"
-                  }`}
-                >
-                  Next milestone: reach the Top 3 Promotion Zone 🚀
-                </p>
-              )}
-            </div>
-          </div>
         </div>
 
         {/* =================================================================
-            RIGHT COLUMN (8 COLS): COMPILED GRADE 9 TERM 1 MAP + ACTIVE LESSONS
+            RIGHT COLUMN (8 COLS): UNIFIED GRADE 9 CURRICULUM MAP
            ================================================================= */}
         <div className="lg:col-span-8 space-y-5">
           {/* Grade 9 Compiled Blueprint Nodes (from /v1/curriculum/blueprints) */}
@@ -1127,15 +1127,29 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                               <div className="space-y-2">
                                 <div className="flex flex-wrap items-center justify-between gap-1.5">
                                   <div className="flex flex-wrap items-center gap-1.5">
-                                    <span
-                                      className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold ${
-                                        isSlate
-                                          ? "bg-indigo-950 text-indigo-300 border border-indigo-800"
-                                          : "bg-indigo-50 text-indigo-700 border border-indigo-200/80"
-                                      }`}
-                                    >
-                                      {bp.node_id}
-                                    </span>
+                                    {inspector && (
+                                      <span
+                                        className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold ${
+                                          isSlate
+                                            ? "bg-indigo-950 text-indigo-300 border border-indigo-800"
+                                            : "bg-indigo-50 text-indigo-700 border border-indigo-200/80"
+                                        }`}
+                                      >
+                                        {bp.node_id}
+                                      </span>
+                                    )}
+                                    {dueReviewNodeSet.has(bp.node_id) && (
+                                      <span
+                                        data-testid="review-due-badge"
+                                        className={`inline-flex items-center gap-0.5 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                                          isSlate
+                                            ? "border-amber-700 bg-amber-950/70 text-amber-300"
+                                            : "border-amber-300 bg-amber-50 text-amber-800"
+                                        }`}
+                                      >
+                                        Review Due
+                                      </span>
+                                    )}
                                     {bp.is_diagnostic_anchor && (
                                       <span
                                         data-testid="diagnostic-anchor-badge"
@@ -1296,8 +1310,8 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
             </section>
           )}
 
-          {/* Active & Upcoming Lessons */}
-          {activeAndUpcomingLessons.length > 0 && (
+          {/* Fallback Legacy Lessons (only shown when compiled blueprints are unavailable) */}
+          {blueprints.length === 0 && activeAndUpcomingLessons.length > 0 && (
             <div className="space-y-3.5">
               <div className="flex items-center justify-between px-1">
                 <h3 className="text-xs font-bold tracking-wider text-slate-400">
@@ -1311,8 +1325,8 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
             </div>
           )}
 
-          {/* Completed (100% Mastered) Lessons */}
-          {completedLessons.length > 0 && (
+          {/* Completed (100% Mastered) Lessons (fallback only when compiled blueprints are unavailable) */}
+          {blueprints.length === 0 && completedLessons.length > 0 && (
             <div className="space-y-3.5 pt-2">
               <div className="flex items-center justify-between px-1">
                 <h3

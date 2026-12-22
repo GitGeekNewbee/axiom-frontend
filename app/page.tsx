@@ -22,7 +22,20 @@ import LearnerDashboard, {
   sortBlueprintsCanonical,
 } from "../components/LearnerDashboard";
 import { useWorkspaceTheme } from "../components/notebook/theme";
+import GoogleSignInGate from "../components/GoogleSignInGate";
 import { getApiBaseUrl } from "../lib/api";
+import {
+  AUTH_UNAUTHORIZED_EVENT,
+  type AuthUser,
+  clearAuthSession,
+  fetchCurrentAuthUser,
+  getAuthHeaders,
+  getGoogleClientId,
+  getStoredAuthUser,
+  handleUnauthorizedResponse,
+  isAuthRequired,
+  isInspectorEnvEnabled,
+} from "../lib/auth";
 
 function computeNextUnlockedLesson(params: {
   activeNodeId: string;
@@ -169,10 +182,11 @@ async function requestBlueprintsCatalog(
     const apiBase = getApiBaseUrl();
     const res = await fetch(`${apiBase}/v1/curriculum/blueprints`, {
       method: "GET",
-      headers: { Accept: "application/json" },
+      headers: getAuthHeaders({ Accept: "application/json" }),
       cache: "no-store",
       signal,
     });
+    if (handleUnauthorizedResponse(res.status)) return [];
     if (!res.ok) return [];
     const data: { node_count?: number; nodes?: CompiledBlueprintSummary[] } =
       await res.json();
@@ -209,11 +223,17 @@ async function requestProblemBundle(opts: {
       `${apiBase}/v1/practice/next?${params.toString()}`,
       {
         method: "GET",
-        headers: { Accept: "application/json" },
+        headers: getAuthHeaders({ Accept: "application/json" }),
         cache: "no-store",
         signal: opts.signal,
       }
     );
+    if (handleUnauthorizedResponse(res.status)) {
+      return {
+        bundle: null,
+        error: "Your session has expired. Please sign in again.",
+      };
+    }
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
       return {
@@ -255,11 +275,12 @@ async function requestDashboardData(
       `${apiBase}/v1/practice/dashboard?${params.toString()}`,
       {
         method: "GET",
-        headers: { Accept: "application/json" },
+        headers: getAuthHeaders({ Accept: "application/json" }),
         cache: "no-store",
         signal,
       }
     );
+    if (handleUnauthorizedResponse(res.status)) return null;
     if (!res.ok) return null;
     return (await res.json()) as DashboardPayload;
   } catch {
@@ -269,6 +290,10 @@ async function requestDashboardData(
 
 function AxiomPracticeContent() {
   const searchParams = useSearchParams();
+  const authRequired = isAuthRequired();
+  const inspectorEnvEnabled = isInspectorEnvEnabled();
+  const googleClientId = getGoogleClientId();
+
   const initialLearnerId = useMemo(() => {
     const param = searchParams.get("learner");
     if (param === "2") return LEARNER_PROFILES[1].id;
@@ -277,26 +302,41 @@ function AxiomPracticeContent() {
   }, [searchParams]);
 
   const initialView: "DASHBOARD" | "LESSON" =
-    searchParams.get("view") === "dashboard" ? "DASHBOARD" : "LESSON";
+    searchParams.get("view") === "lesson" ? "LESSON" : "DASHBOARD";
 
   const [theme, setTheme] = useWorkspaceTheme();
   const isSlate = theme === "slate";
 
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authHydrated, setAuthHydrated] = useState<boolean>(false);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [showOptionalSignIn, setShowOptionalSignIn] = useState<boolean>(false);
+
   const [activeView, setActiveView] = useState<"DASHBOARD" | "LESSON">(
     initialView
   );
-  const [learnerId, setLearnerId] = useState<string>(initialLearnerId);
+  const [devLearnerId, setDevLearnerId] = useState<string>(initialLearnerId);
   const [bundle, setBundle] = useState<GeneratedProblemBundle | null>(null);
   const [dashboardData, setDashboardData] =
     useState<DashboardPayload | null>(null);
+  const [dashboardLoading, setDashboardLoading] = useState<boolean>(true);
   const [blueprints, setBlueprints] = useState<CompiledBlueprintSummary[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(initialView === "LESSON");
   const [error, setError] = useState<string | null>(null);
 
   const [inspectorMode, setInspectorMode] = useState<boolean>(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string>("gr9_num_001");
   const [selectedKp, setSelectedKp] = useState<number>(1);
   const [seedInput, setSeedInput] = useState<number>(1);
+
+  const learnerId = authUser ? authUser.learner_id : devLearnerId;
+  const canUseInspector =
+    inspectorEnvEnabled &&
+    (authUser
+      ? authUser.role === "teacher" || authUser.role === "admin"
+      : !authRequired);
+  const effectiveInspectorMode = canUseInspector && inspectorMode;
+  const canFetchAppData = authHydrated && (!authRequired || Boolean(authUser));
 
   const [kpMasteryProgress, setKpMasteryProgress] = useState<
     Record<string, number>
@@ -370,11 +410,63 @@ function AxiomPracticeContent() {
     []
   );
 
-  // Initial load on mount / URL-profile change.
+  // Hydrate Google Workspace auth session on mount via sessionStorage + /v1/auth/me.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      const stored = getStoredAuthUser();
+      if (stored) {
+        setAuthUser(stored);
+      }
+      const verified = await fetchCurrentAuthUser();
+      if (cancelled) return;
+      if (verified) {
+        setAuthUser(verified);
+      } else {
+        setAuthUser(null);
+      }
+      setAuthHydrated(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Listen for 401 unauthorised events raised by any API call across the app.
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      cancelPendingPracticeFetch();
+      if (dashboardAbortRef.current) {
+        dashboardAbortRef.current.abort();
+        dashboardAbortRef.current = null;
+      }
+      setAuthUser(null);
+      setInspectorMode(false);
+      setAuthNotice(
+        "Your session has expired. Please sign in again with your @harvestschools.org.za Google account."
+      );
+      if (authRequired) {
+        setBundle(null);
+        setDashboardData(null);
+        setLoading(false);
+        setDashboardLoading(false);
+      }
+    };
+    window.addEventListener(AUTH_UNAUTHORIZED_EVENT, handleUnauthorized);
+    return () => {
+      window.removeEventListener(AUTH_UNAUTHORIZED_EVENT, handleUnauthorized);
+    };
+  }, [authRequired, cancelPendingPracticeFetch]);
+
+  // Initial load on mount / auth-or-profile change.
   // Deferred by 0ms so React StrictMode's synchronous unmount-remount cancels
   // the first timer before firing any HTTP call, avoiding duplicate concurrent
-  // /v1/practice/next requests on localhost.
+  // requests on localhost. Never fetches before auth hydration/sign-in when required.
   useEffect(() => {
+    if (!canFetchAppData) return;
+
     let cancelled = false;
     const metaAbort = new AbortController();
 
@@ -386,40 +478,53 @@ function AxiomPracticeContent() {
       initialLoadTimerRef.current = null;
       if (cancelled) return;
 
-      const reqKey = JSON.stringify({
-        learnerId: initialLearnerId,
-        seed: 1,
-        nodeId: "gr9_num_001",
-        cognitiveLevel: 1,
-      });
+      const shouldAutoFetchLesson = initialView === "LESSON";
+      setDashboardLoading(true);
 
-      if (practiceAbortRef.current) {
-        practiceAbortRef.current.abort();
+      let practiceController: AbortController | null = null;
+      let seq = practiceReqSeqRef.current;
+
+      if (shouldAutoFetchLesson) {
+        const reqKey = JSON.stringify({
+          learnerId,
+          seed: 1,
+          nodeId: "",
+          cognitiveLevel: null,
+        });
+
+        if (practiceAbortRef.current) {
+          practiceAbortRef.current.abort();
+        }
+        practiceController = new AbortController();
+        practiceAbortRef.current = practiceController;
+        inFlightPracticeKeyRef.current = reqKey;
+        seq = ++practiceReqSeqRef.current;
+        setLoading(true);
       }
-      const practiceController = new AbortController();
-      practiceAbortRef.current = practiceController;
-      inFlightPracticeKeyRef.current = reqKey;
-      const seq = ++practiceReqSeqRef.current;
 
       (async () => {
         const [probRes, dashRes, bpList] = await Promise.all([
-          requestProblemBundle({
-            learnerId: initialLearnerId,
-            seed: 1,
-            nodeId: "gr9_num_001",
-            cognitiveLevel: 1,
-            signal: practiceController.signal,
-          }),
-          requestDashboardData(initialLearnerId, metaAbort.signal),
+          shouldAutoFetchLesson && practiceController
+            ? requestProblemBundle({
+                learnerId,
+                seed: 1,
+                signal: practiceController.signal,
+              })
+            : Promise.resolve(null),
+          requestDashboardData(learnerId, metaAbort.signal),
           requestBlueprintsCatalog(metaAbort.signal),
         ]);
 
         if (!cancelled && !metaAbort.signal.aborted) {
           if (bpList.length > 0) setBlueprints(bpList);
-          applyDashboardPayload(dashRes, initialLearnerId);
+          applyDashboardPayload(dashRes, learnerId);
+          setDashboardLoading(false);
         }
 
         if (
+          !shouldAutoFetchLesson ||
+          !practiceController ||
+          !probRes ||
           cancelled ||
           practiceController.signal.aborted ||
           probRes.aborted ||
@@ -430,6 +535,10 @@ function AxiomPracticeContent() {
         if (practiceAbortRef.current === practiceController) {
           practiceAbortRef.current = null;
           inFlightPracticeKeyRef.current = null;
+        }
+        if (probRes.bundle) {
+          setSelectedNodeId(probRes.bundle.node_id);
+          setSelectedKp(probRes.bundle.cognitive_level);
         }
         setBundle(probRes.bundle);
         setError(probRes.error);
@@ -456,7 +565,7 @@ function AxiomPracticeContent() {
         dashboardAbortRef.current = null;
       }
     };
-  }, [initialLearnerId, applyDashboardPayload]);
+  }, [canFetchAppData, learnerId, initialView, applyDashboardPayload]);
 
   const blueprintById = useMemo(() => {
     const map: Record<string, CompiledBlueprintSummary> = {};
@@ -615,7 +724,7 @@ function AxiomPracticeContent() {
       const useSeed = overrideSeed ?? seedInput;
       const useLearner = overrideLearner ?? learnerId;
 
-      const sendTarget = (inspectorMode || explicitTarget) && Boolean(useNode);
+      const sendTarget = explicitTarget && Boolean(useNode);
       const reqKey = JSON.stringify({
         learnerId: useLearner,
         seed: useSeed,
@@ -673,11 +782,15 @@ function AxiomPracticeContent() {
         practiceAbortRef.current = null;
         inFlightPracticeKeyRef.current = null;
       }
+      if (res.bundle) {
+        setSelectedNodeId(res.bundle.node_id);
+        setSelectedKp(res.bundle.cognitive_level);
+      }
       setBundle(res.bundle);
       setError(res.error);
       setLoading(false);
     },
-    [inspectorMode, selectedNodeId, selectedKp, seedInput, learnerId]
+    [selectedNodeId, selectedKp, seedInput, learnerId]
   );
 
   const handleSubmissionEvaluated = (
@@ -762,7 +875,11 @@ function AxiomPracticeContent() {
         return;
       }
 
-      if (updatedPasses >= targetForNode && activeKp === 4 && !inspectorMode) {
+      if (
+        updatedPasses >= targetForNode &&
+        activeKp === 4 &&
+        !effectiveInspectorMode
+      ) {
         const incompleteEarlierKp = [1, 2, 3].find(
           (kp) =>
             (kpMasteryProgress[`${learnerId}__${activeNode}__kp_${kp}`] || 0) <
@@ -776,7 +893,7 @@ function AxiomPracticeContent() {
         }
       }
 
-      if (inspectorMode) {
+      if (effectiveInspectorMode) {
         setSeedInput(nextSeed);
         fetchProblem(activeNode, activeKp, nextSeed, learnerId, true);
         return;
@@ -790,6 +907,15 @@ function AxiomPracticeContent() {
       setSelectedKp(response.next_problem.cognitive_level);
       setLoading(false);
       setError(null);
+      return;
+    }
+
+    if (
+      !effectiveInspectorMode &&
+      (bundle?.is_spaced_repetition_review || bundle?.task_type === "REVIEW")
+    ) {
+      setSeedInput(nextSeed);
+      fetchProblem("", undefined, nextSeed, learnerId, false);
       return;
     }
 
@@ -891,12 +1017,15 @@ function AxiomPracticeContent() {
     const apiBase = getApiBaseUrl();
     const res = await fetch(`${apiBase}/v1/practice/inspector/master`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: getAuthHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         learner_id: learnerId,
         node_id: activeNode,
       }),
     });
+    if (handleUnauthorizedResponse(res.status)) {
+      throw new Error("Your session has expired. Please sign in again.");
+    }
     if (!res.ok) {
       const errBody = await res.json().catch(() => ({}));
       throw new Error(errBody.detail || `HTTP ${res.status}`);
@@ -913,6 +1042,44 @@ function AxiomPracticeContent() {
       [`${learnerId}__${activeNode}`]: 4,
     }));
     await fetchDashboard();
+  };
+
+  const handleAutoRoutePractice = () => {
+    setReviewReturnKp(null);
+    setActiveView("LESSON");
+    fetchProblem("", undefined, seedInput, learnerId, false);
+  };
+
+  const handleSignedIn = (user: AuthUser) => {
+    cancelPendingPracticeFetch();
+    setAuthUser(user);
+    setAuthNotice(null);
+    setShowOptionalSignIn(false);
+    setInspectorMode(false);
+    setBundle(null);
+    setDashboardData(null);
+    setDashboardLoading(true);
+    setError(null);
+    setActiveView(searchParams.get("view") === "lesson" ? "LESSON" : "DASHBOARD");
+  };
+
+  const handleSignOut = () => {
+    clearAuthSession();
+    cancelPendingPracticeFetch();
+    if (dashboardAbortRef.current) {
+      dashboardAbortRef.current.abort();
+      dashboardAbortRef.current = null;
+    }
+    setAuthUser(null);
+    setInspectorMode(false);
+    setBundle(null);
+    setDashboardData(null);
+    setReviewReturnKp(null);
+    setAuthNotice(null);
+    setError(null);
+    if (!authRequired) {
+      setDevLearnerId(initialLearnerId);
+    }
   };
 
   const handleSelectLessonFromDashboard = (
@@ -993,17 +1160,42 @@ function AxiomPracticeContent() {
     }
   };
 
+  if (authRequired && !authHydrated) {
+    return (
+      <div
+        className={
+          isSlate
+            ? "axiom-slate flex flex-1 items-center justify-center bg-slate-950 px-4 py-16 text-sm text-slate-300"
+            : "flex flex-1 items-center justify-center bg-[#FAFAFA] px-4 py-16 text-sm text-slate-500"
+        }
+      >
+        Verifying your Harvest Combined School session...
+      </div>
+    );
+  }
+
+  if ((authRequired && !authUser) || showOptionalSignIn) {
+    return (
+      <GoogleSignInGate
+        onSignedIn={handleSignedIn}
+        notice={authNotice}
+        theme={theme}
+        onCancel={!authRequired ? () => setShowOptionalSignIn(false) : undefined}
+      />
+    );
+  }
+
   return (
     <div
       className={
         isSlate
-          ? "axiom-slate min-h-screen bg-slate-950 text-slate-100"
-          : "min-h-screen bg-[#FAFAFA] text-slate-900"
+          ? "axiom-slate flex-1 bg-slate-950 text-slate-100"
+          : "flex-1 bg-[#FAFAFA] text-slate-900"
       }
     >
-      <div className="bg-slate-900 text-slate-100 border-b border-slate-800 px-4 py-2 text-xs">
+      <div className="bg-slate-900 text-slate-100 border-b border-slate-800 px-3 sm:px-4 py-2 text-xs">
         <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
             <span className="font-bold tracking-wide text-indigo-400">
               Axiom
             </span>
@@ -1027,7 +1219,12 @@ function AxiomPracticeContent() {
               </button>
               <button
                 type="button"
-                onClick={() => setActiveView("LESSON")}
+                onClick={() => {
+                  setActiveView("LESSON");
+                  if (!bundle && !loading) {
+                    handleAutoRoutePractice();
+                  }
+                }}
                 className={`rounded-md px-2.5 py-1 font-semibold transition cursor-pointer ${
                   activeView === "LESSON"
                     ? "bg-indigo-600 text-white"
@@ -1038,17 +1235,19 @@ function AxiomPracticeContent() {
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setInspectorMode(!inspectorMode)}
-              className={`rounded px-2 py-1 font-semibold transition cursor-pointer ${
-                inspectorMode
-                  ? "bg-slate-800 border border-indigo-500/60 text-indigo-300"
-                  : "bg-slate-800 text-slate-400 hover:text-white"
-              }`}
-            >
-              {inspectorMode ? "Inspector: On" : "Inspector: Off"}
-            </button>
+            {canUseInspector && (
+              <button
+                type="button"
+                onClick={() => setInspectorMode(!inspectorMode)}
+                className={`rounded px-2 py-1 font-semibold transition cursor-pointer ${
+                  effectiveInspectorMode
+                    ? "bg-slate-800 border border-indigo-500/60 text-indigo-300"
+                    : "bg-slate-800 text-slate-400 hover:text-white"
+                }`}
+              >
+                {effectiveInspectorMode ? "Inspector: On" : "Inspector: Off"}
+              </button>
+            )}
 
             <div
               className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700"
@@ -1079,33 +1278,38 @@ function AxiomPracticeContent() {
               </button>
             </div>
 
-            <label className="flex items-center gap-1">
-              <span className="text-slate-400">Profile:</span>
-              <select
-                value={learnerId}
-                onChange={(e) => {
-                  const nextLearner = e.target.value;
-                  setLearnerId(nextLearner);
-                  setReviewReturnKp(null);
-                  fetchProblem(
-                    selectedNodeId,
-                    selectedKp,
-                    seedInput,
-                    nextLearner
-                  );
-                  fetchDashboard(nextLearner);
-                }}
-                className="rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
-              >
-                {LEARNER_PROFILES.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+            {canUseInspector && !authUser && (
+              <label className="flex items-center gap-1">
+                <span className="text-slate-400">Profile:</span>
+                <select
+                  value={learnerId}
+                  onChange={(e) => {
+                    const nextLearner = e.target.value;
+                    setDevLearnerId(nextLearner);
+                    setReviewReturnKp(null);
+                    if (activeView === "LESSON") {
+                      fetchProblem(
+                        selectedNodeId,
+                        selectedKp,
+                        seedInput,
+                        nextLearner,
+                        effectiveInspectorMode
+                      );
+                    }
+                    fetchDashboard(nextLearner);
+                  }}
+                  className="rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
+                >
+                  {LEARNER_PROFILES.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
 
-            {!inspectorMode && blueprints.length > 0 && (
+            {canUseInspector && !effectiveInspectorMode && blueprints.length > 0 && (
               <label className="flex items-center gap-1">
                 <span className="text-slate-400">Grade 9:</span>
                 <select
@@ -1136,117 +1340,181 @@ function AxiomPracticeContent() {
             )}
           </div>
 
-          {inspectorMode && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                setReviewReturnKp(null);
-                setActiveView("LESSON");
-                fetchProblem();
-              }}
-              className="flex flex-wrap items-center gap-2"
-            >
-              <label className="flex items-center gap-1">
-                <span className="text-slate-400">Node:</span>
-                <select
-                  value={selectedNodeId}
-                  onChange={(e) => {
-                    const nextNode = e.target.value;
-                    setReviewReturnKp(null);
-                    setSelectedNodeId(nextNode);
-                    setSelectedKp(1);
-                    setActiveView("LESSON");
-                    fetchProblem(nextNode, 1, seedInput, learnerId, true);
-                  }}
-                  className="max-w-[280px] rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
+          <div className="flex flex-wrap items-center gap-2">
+            {authUser ? (
+              <div className="inline-flex max-w-full items-center gap-2 rounded-full border border-slate-700 bg-slate-800/90 px-2.5 py-1">
+                <span className="max-w-[140px] sm:max-w-[200px] truncate font-semibold text-slate-100">
+                  {authUser.display_name}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="shrink-0 rounded-full bg-slate-700 px-2 py-0.5 text-[11px] font-semibold text-slate-200 transition hover:bg-slate-600 hover:text-white cursor-pointer"
                 >
-                  {groupedBlueprints.map((group) => (
-                    <optgroup
-                      key={group.topic}
-                      label={`Gr 9 — ${group.topic} (${group.nodes.length})`}
-                    >
-                      {group.nodes.map((bp) => (
-                        <option key={bp.node_id} value={bp.node_id}>
-                          {bp.node_id} ({resolveBlueprintTitle(bp)})
+                  Sign Out
+                </button>
+              </div>
+            ) : (
+              !authRequired &&
+              Boolean(googleClientId) && (
+                <button
+                  type="button"
+                  onClick={() => setShowOptionalSignIn(true)}
+                  className="rounded-lg border border-indigo-500/60 bg-indigo-950/70 px-2.5 py-1 font-semibold text-indigo-200 transition hover:bg-indigo-900/80 cursor-pointer"
+                >
+                  Sign In
+                </button>
+              )
+            )}
+
+            {effectiveInspectorMode && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setReviewReturnKp(null);
+                  setActiveView("LESSON");
+                  fetchProblem(
+                    selectedNodeId,
+                    selectedKp,
+                    seedInput,
+                    learnerId,
+                    true
+                  );
+                }}
+                className="flex flex-wrap items-center gap-2"
+              >
+                <label className="flex items-center gap-1">
+                  <span className="text-slate-400">Node:</span>
+                  <select
+                    value={selectedNodeId}
+                    onChange={(e) => {
+                      const nextNode = e.target.value;
+                      setReviewReturnKp(null);
+                      setSelectedNodeId(nextNode);
+                      setSelectedKp(1);
+                      setActiveView("LESSON");
+                      fetchProblem(nextNode, 1, seedInput, learnerId, true);
+                    }}
+                    className="max-w-[280px] rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
+                  >
+                    {groupedBlueprints.map((group) => (
+                      <optgroup
+                        key={group.topic}
+                        label={`Gr 9 — ${group.topic} (${group.nodes.length})`}
+                      >
+                        {group.nodes.map((bp) => (
+                          <option key={bp.node_id} value={bp.node_id}>
+                            {bp.node_id} ({resolveBlueprintTitle(bp)})
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                    <optgroup label="Legacy Exponents Spine (11)">
+                      {INSPECTOR_NODES.map((n) => (
+                        <option key={n.id} value={n.id}>
+                          {n.label}
                         </option>
                       ))}
                     </optgroup>
-                  ))}
-                  <optgroup label="Legacy Exponents Spine (11)">
-                    {INSPECTOR_NODES.map((n) => (
-                      <option key={n.id} value={n.id}>
-                        {n.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                </select>
-              </label>
+                  </select>
+                </label>
 
-              <label className="flex items-center gap-1">
-                <span className="text-slate-400">KP:</span>
-                <select
-                  value={selectedKp}
-                  onChange={(e) => {
-                    const nextKp = Number(e.target.value);
-                    setReviewReturnKp(null);
-                    setSelectedKp(nextKp);
-                    setActiveView("LESSON");
-                    fetchProblem(
-                      selectedNodeId,
-                      nextKp,
-                      seedInput,
-                      learnerId,
-                      true
-                    );
-                  }}
-                  className="rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
+                <label className="flex items-center gap-1">
+                  <span className="text-slate-400">KP:</span>
+                  <select
+                    value={selectedKp}
+                    onChange={(e) => {
+                      const nextKp = Number(e.target.value);
+                      setReviewReturnKp(null);
+                      setSelectedKp(nextKp);
+                      setActiveView("LESSON");
+                      fetchProblem(
+                        selectedNodeId,
+                        nextKp,
+                        seedInput,
+                        learnerId,
+                        true
+                      );
+                    }}
+                    className="rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
+                  >
+                    <option value={1}>KP 1 (Foundational / Numerical)</option>
+                    <option value={2}>KP 2 (Symbolic / Algebraic)</option>
+                    <option value={3}>KP 3 (Signed Coefficients / Scope)</option>
+                    <option value={4}>KP 4 (Multi-Step Synthesis)</option>
+                  </select>
+                </label>
+
+                <label className="flex items-center gap-1">
+                  <span className="text-slate-400">Seed:</span>
+                  <input
+                    type="number"
+                    value={seedInput}
+                    onChange={(e) => setSeedInput(Number(e.target.value) || 1)}
+                    className="w-14 rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs font-mono text-white focus:border-indigo-500 focus:outline-hidden"
+                  />
+                </label>
+
+                <button
+                  type="submit"
+                  className="rounded bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 font-semibold text-white transition cursor-pointer"
                 >
-                  <option value={1}>KP 1 (Foundational / Numerical)</option>
-                  <option value={2}>KP 2 (Symbolic / Algebraic)</option>
-                  <option value={3}>KP 3 (Signed Coefficients / Scope)</option>
-                  <option value={4}>KP 4 (Multi-Step Synthesis)</option>
-                </select>
-              </label>
+                  Load Problem
+                </button>
 
-              <label className="flex items-center gap-1">
-                <span className="text-slate-400">Seed:</span>
-                <input
-                  type="number"
-                  value={seedInput}
-                  onChange={(e) => setSeedInput(Number(e.target.value) || 1)}
-                  className="w-14 rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs font-mono text-white focus:border-indigo-500 focus:outline-hidden"
-                />
-              </label>
-
-              <button
-                type="submit"
-                className="rounded bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 font-semibold text-white transition cursor-pointer"
-              >
-                Load Problem
-              </button>
-
-              <button
-                type="button"
-                onClick={handleCopyBugSnapshot}
-                title="Copy current problem state to clipboard for debugging"
-                className="rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 font-medium text-slate-200 transition cursor-pointer"
-              >
-                {copiedSnapshot ? "Copied!" : "Copy Snapshot"}
-              </button>
-            </form>
-          )}
+                <button
+                  type="button"
+                  onClick={handleCopyBugSnapshot}
+                  title="Copy current problem state to clipboard for debugging"
+                  className="rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 font-medium text-slate-200 transition cursor-pointer"
+                >
+                  {copiedSnapshot ? "Copied!" : "Copy Snapshot"}
+                </button>
+              </form>
+            )}
+          </div>
         </div>
       </div>
 
-      {activeView === "DASHBOARD" && dashboardData ? (
-        <LearnerDashboard
-          data={dashboardData}
-          localProgressByNode={localProgressByNode}
-          blueprints={blueprints}
-          onSelectLesson={handleSelectLessonFromDashboard}
-          inspector={inspectorMode}
-          theme={theme}
-        />
+      {activeView === "DASHBOARD" ? (
+        dashboardData ? (
+          <LearnerDashboard
+            data={dashboardData}
+            localProgressByNode={localProgressByNode}
+            blueprints={blueprints}
+            onSelectLesson={handleSelectLessonFromDashboard}
+            onAutoRoute={handleAutoRoutePractice}
+            inspector={effectiveInspectorMode}
+            theme={theme}
+          />
+        ) : dashboardLoading ? (
+          <div className="max-w-2xl mx-auto py-20 px-4 text-center text-sm text-slate-400">
+            Loading your learning dashboard...
+          </div>
+        ) : (
+          <div
+            className={`max-w-xl mx-auto my-12 rounded-2xl border p-6 text-center text-sm space-y-3 ${
+              isSlate
+                ? "border-slate-700 bg-slate-900 text-slate-200"
+                : "border-slate-200 bg-white text-slate-800"
+            }`}
+          >
+            <p className="font-bold">Could Not Load Dashboard</p>
+            <p className="text-xs text-slate-400">
+              Please check your connection and try again.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setDashboardLoading(true);
+                fetchDashboard().finally(() => setDashboardLoading(false));
+              }}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        )
       ) : loading ? (
         <div className="max-w-2xl mx-auto py-20 px-4 text-center text-sm text-slate-400">
           Generating mathematical problem bundle...
@@ -1263,7 +1531,15 @@ function AxiomPracticeContent() {
           <p className="font-mono text-xs">{error}</p>
           <button
             type="button"
-            onClick={() => fetchProblem()}
+            onClick={() =>
+              fetchProblem(
+                selectedNodeId,
+                selectedKp,
+                seedInput,
+                learnerId,
+                effectiveInspectorMode
+              )
+            }
             className="rounded-lg bg-red-900 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800 cursor-pointer"
           >
             Retry
@@ -1299,7 +1575,7 @@ function AxiomPracticeContent() {
           theme={theme}
           onProblemCompleted={handleProblemCompleted}
           onSubmissionEvaluated={handleSubmissionEvaluated}
-          inspector={inspectorMode}
+          inspector={effectiveInspectorMode}
           seed={seedInput}
           onSkipQuestion={handleInspectorSkipQuestion}
           onJumpToStage={handleInspectorJumpToStage}
@@ -1324,7 +1600,7 @@ function AxiomPracticeContent() {
         />
       ) : (
         <div
-          className={`max-w-xl mx-auto my-12 rounded-2xl border p-8 text-center space-y-2 ${
+          className={`max-w-xl mx-auto my-12 rounded-2xl border p-8 text-center space-y-3 ${
             isSlate
               ? "border-slate-700 bg-slate-900 text-slate-100"
               : "border-slate-200 bg-white text-slate-900"
@@ -1334,8 +1610,29 @@ function AxiomPracticeContent() {
             All Unlocked Curriculum Nodes Completed
           </p>
           <p className="text-xs text-slate-400">
-            Switch to Inspector Mode above to test specific CAPS nodes and KPs.
+            {canUseInspector
+              ? "Switch to Inspector Mode above to test specific CAPS nodes and KPs."
+              : "Select a topic from your dashboard or click Continue Learning to begin."}
           </p>
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveView("DASHBOARD");
+                fetchDashboard();
+              }}
+              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              Return to Dashboard
+            </button>
+            <button
+              type="button"
+              onClick={handleAutoRoutePractice}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 cursor-pointer"
+            >
+              Continue Learning &rarr;
+            </button>
+          </div>
         </div>
       )}
     </div>
