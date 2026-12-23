@@ -20,7 +20,7 @@ interface LeaderboardTabProps {
 const METRIC_OPTIONS: { value: LeaderboardSortBy; label: string }[] = [
   { value: "mastered_nodes", label: "Mastered Nodes" },
   { value: "socratic_recoveries", label: "Socratic Recoveries" },
-  { value: "daily_streak", label: "Daily Streak" },
+  { value: "streak_days", label: "Daily Streak" },
   { value: "xp", label: "XP" },
 ];
 
@@ -30,7 +30,7 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
   onOpenLearner,
 }) => {
   const isSlate = theme === "slate";
-  const [windowScope, setWindowScope] = useState<LeaderboardWindow>("weekly");
+  const [windowScope, setWindowScope] = useState<LeaderboardWindow>("week");
   const [sortBy, setSortBy] = useState<LeaderboardSortBy>("mastered_nodes");
   const [data, setData] = useState<TeacherLeaderboardResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -105,7 +105,7 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
           >
             {(
               [
-                ["weekly", "Weekly"],
+                ["week", "Weekly"],
                 ["term", "Term"],
               ] as const
             ).map(([val, label]) => (
@@ -163,7 +163,7 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
         </button>
       </div>
 
-      {/* Educator Roster View Notice */}
+      {/* Teacher Roster View Notice */}
       <div
         className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs ${
           isSlate
@@ -173,10 +173,10 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
       >
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded-full bg-indigo-600 px-2.5 py-0.5 text-[11px] font-bold text-white">
-            Educator Roster View
+            Teacher Roster View
           </span>
           <span>
-            Full Grade {grade} class roster for internal educator review only.
+            Full Grade {grade} class roster for internal teacher review only.
             Learners only see an opt-in Top 5 summary — never full class
             rankings.
           </span>
@@ -187,7 +187,7 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
         <div
           className={`rounded-2xl border p-10 text-center text-sm ${cardSurface} ${mutedText}`}
         >
-          Loading {windowScope === "weekly" ? "Weekly" : "Term"} Educator Roster
+          Loading {windowScope === "week" ? "Weekly" : "Term"} Teacher Roster
           View...
         </div>
       ) : error ? (
@@ -198,7 +198,7 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
               : "border-rose-200 bg-rose-50 text-rose-900"
           }`}
         >
-          <p className="font-bold">Could not load Educator Roster View</p>
+          <p className="font-bold">Could not load Teacher Roster View</p>
           <p className="text-xs">{error}</p>
           <button
             type="button"
@@ -210,14 +210,14 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
         </div>
       ) : (
         <section
-          aria-label="Educator Roster View Leaderboard"
+          aria-label="Teacher Roster View Leaderboard"
           className={`rounded-2xl border p-4 sm:p-5 shadow-2xs space-y-3 ${cardSurface}`}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-bold">
-                Educator Roster View —{" "}
-                {windowScope === "weekly" ? "Weekly" : "Term"} Standings
+                Teacher Roster View —{" "}
+                {windowScope === "week" ? "Weekly" : "Term"} Standings
               </h2>
               <p className={`text-xs ${mutedText}`}>
                 Sorted by{" "}
@@ -261,7 +261,7 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
                   </th>
                   <th
                     className={`py-2 px-2 text-right font-semibold ${
-                      sortBy === "daily_streak" ? "text-indigo-600 dark:text-indigo-400" : ""
+                      sortBy === "streak_days" ? "text-indigo-600 dark:text-indigo-400" : ""
                     }`}
                   >
                     Daily Streak
@@ -337,10 +337,10 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
                       </td>
                       <td
                         className={`py-2.5 px-2 text-right ${
-                          sortBy === "daily_streak" ? "font-bold" : ""
+                          sortBy === "streak_days" ? "font-bold" : ""
                         }`}
                       >
-                        {formatSaNumber(entry.daily_streak)} d
+                        {formatSaNumber(entry.streak_days ?? entry.daily_streak)} d
                       </td>
                       <td
                         className={`py-2.5 px-2 text-right ${

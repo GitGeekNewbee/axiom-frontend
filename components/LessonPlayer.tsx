@@ -5802,12 +5802,12 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     setGodModeNotice(null);
     try {
       await onTeacherResetSelf();
-      setGodModeNotice("Your educator sandbox progress has been reset.");
+      setGodModeNotice("Your teacher sandbox progress has been reset.");
     } catch (err) {
       setGodModeNotice(
         err instanceof Error && err.message
           ? `Could not reset sandbox (${err.message}).`
-          : "Could not reset educator sandbox."
+          : "Could not reset teacher sandbox."
       );
     } finally {
       setIsResettingSandbox(false);

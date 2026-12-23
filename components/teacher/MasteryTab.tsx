@@ -72,13 +72,13 @@ function cellShortCode(status?: HeatmapCellStatus): string {
     case "DUE_REVIEW":
       return "R";
     case "IN_PROGRESS":
-      return "·";
+      return "◐";
     case "STRUGGLING":
       return "!";
     case "UNLOCKED":
       return "○";
     default:
-      return "";
+      return "—";
   }
 }
 
@@ -419,9 +419,8 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
               Trouble Spots — Board Reteaching Queue
             </h2>
             <p className={`text-xs ${mutedText}`}>
-              Topics with stuck learners and their most common wrong{" "}
-              <code className="font-mono text-[11px]">raw_input</code> answers
-              for next-day board reteaching
+              Topics with stuck learners and their most common wrong answers for
+              next-day board reteaching
             </p>
           </div>
           <span
@@ -495,11 +494,11 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
                   </button>
                 </div>
 
-                {/* Common wrong raw_input answers */}
+                {/* Common wrong answers */}
                 {spot.common_wrong_answers.length > 0 && (
                   <div className="space-y-1.5">
                     <p className={`text-[11px] font-semibold ${mutedText}`}>
-                      Most common wrong answers (raw input):
+                      Most common wrong answers:
                     </p>
                     <div className="flex flex-wrap gap-1.5">
                       {spot.common_wrong_answers.slice(0, 5).map((wa, idx) => (
@@ -596,7 +595,7 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
                   status
                 )}`}
               >
-                <span>{cellShortCode(status) || "·"}</span>
+                <span>{cellShortCode(status)}</span>
                 <span>{cellLabel(status)}</span>
               </span>
             ))}

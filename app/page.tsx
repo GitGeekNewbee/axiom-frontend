@@ -1084,14 +1084,14 @@ function AxiomPracticeContent() {
       setReviewReturnKp(null);
       await fetchDashboard(learnerId);
       setTeacherResetNotice(
-        res.message || "Your educator sandbox progress has been reset."
+        res.message || "Your teacher sandbox progress has been reset."
       );
       setTimeout(() => setTeacherResetNotice(null), 4000);
     } catch (err) {
       const msg =
         err instanceof Error && err.message
           ? err.message
-          : "Could not reset educator sandbox.";
+          : "Could not reset teacher sandbox.";
       setTeacherResetNotice(msg);
       throw err;
     } finally {
@@ -1299,7 +1299,7 @@ function AxiomPracticeContent() {
                 href="/teacher"
                 className="rounded-lg border border-emerald-500/60 bg-emerald-950/70 px-2.5 py-1 font-semibold text-emerald-200 transition hover:bg-emerald-900/80 hover:text-white"
               >
-                Educator Dashboard
+                Teacher Dashboard
               </Link>
             )}
 
@@ -1553,7 +1553,7 @@ function AxiomPracticeContent() {
                     onClick={() => {
                       if (
                         window.confirm(
-                          "Reset only your own educator sandbox progress? Learner records are never affected."
+                          "Reset only your own teacher sandbox progress? Learner records are never affected."
                         )
                       ) {
                         handleTeacherResetSelf().catch(() => {});

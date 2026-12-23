@@ -10,9 +10,28 @@ import {
   formatSaNumber,
   formatSaPercent,
   getTodaySastIso,
+  GRADE_OVERRIDE_STRAND_OPTIONS,
+  type GradeOverrideMacroStrand,
   type TeacherLearnerDetailResponse,
   updateLearnerGradeOverride,
 } from "../../lib/teacherApi";
+
+const GRADE_CEILING_OPTIONS = [4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
+
+function formatOverrideStrandLabel(macroStrand: string): string {
+  const match = GRADE_OVERRIDE_STRAND_OPTIONS.find(
+    (opt) => opt.value === macroStrand
+  );
+  if (match) return match.label;
+  return macroStrand
+    .toLowerCase()
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function isKnownOverrideStrand(val: string): val is GradeOverrideMacroStrand {
+  return GRADE_OVERRIDE_STRAND_OPTIONS.some((opt) => opt.value === val);
+}
 
 interface LearnerDetailDrawerProps {
   learnerId: string | null;
@@ -81,10 +100,16 @@ export const LearnerDetailDrawer: React.FC<LearnerDetailDrawerProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   // Grade-Ceiling Override form state
-  const [overrideGrade, setOverrideGrade] = useState<string>("");
-  const [overrideReason, setOverrideReason] = useState<string>("");
+  const [overrideStrand, setOverrideStrand] =
+    useState<GradeOverrideMacroStrand>("NUMBERS_ALGEBRA");
+  const [overrideMaxGrade, setOverrideMaxGrade] = useState<number>(10);
   const [savingOverride, setSavingOverride] = useState<boolean>(false);
-  const [overrideFeedback, setOverrideFeedback] = useState<string | null>(null);
+  const [overrideFeedback, setOverrideFeedback] = useState<{
+    type: "success" | "error";
+    message: string;
+    effectiveCeiling?: number;
+    newlyUnlockedNodeIds?: string[];
+  } | null>(null);
 
   // Email-Ready Parent Summary state (editable)
   const [recipientEmail, setRecipientEmail] = useState<string>("");
@@ -119,12 +144,21 @@ export const LearnerDetailDrawer: React.FC<LearnerDetailDrawerProps> = ({
         });
         if (!cancelled) {
           setDetail(res);
-          setOverrideGrade(
-            res.grade_ceiling_override !== null
-              ? String(res.grade_ceiling_override)
-              : ""
-          );
-          setOverrideReason(res.grade_override_reason || "");
+          const firstOverride = res.strand_overrides[0];
+          if (
+            firstOverride &&
+            isKnownOverrideStrand(firstOverride.macro_strand)
+          ) {
+            setOverrideStrand(firstOverride.macro_strand);
+            setOverrideMaxGrade(
+              Math.min(12, Math.max(4, Math.round(firstOverride.override_max_grade)))
+            );
+          } else {
+            setOverrideStrand("NUMBERS_ALGEBRA");
+            setOverrideMaxGrade(
+              Math.min(12, Math.max(4, Math.round(res.enrolled_grade + 1)))
+            );
+          }
 
           const fallback = buildFallbackParentEmail(res);
           setEmailSubject(res.parent_email?.subject || fallback.subject);
@@ -168,40 +202,75 @@ export const LearnerDetailDrawer: React.FC<LearnerDetailDrawerProps> = ({
 
   if (!learnerId) return null;
 
+  const handleSelectOverrideStrand = (nextStrand: GradeOverrideMacroStrand) => {
+    setOverrideStrand(nextStrand);
+    setOverrideFeedback(null);
+    const existing = activeDetail?.strand_overrides.find(
+      (o) => o.macro_strand === nextStrand
+    );
+    if (existing) {
+      setOverrideMaxGrade(
+        Math.min(12, Math.max(4, Math.round(existing.override_max_grade)))
+      );
+    } else if (activeDetail) {
+      setOverrideMaxGrade(
+        Math.min(12, Math.max(4, Math.round(activeDetail.enrolled_grade + 1)))
+      );
+    }
+  };
+
   const handleSaveOverride = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeDetail || savingOverride) return;
     setSavingOverride(true);
     setOverrideFeedback(null);
     try {
-      const parsedGrade =
-        overrideGrade.trim() === "" ? null : Number(overrideGrade);
       const res = await updateLearnerGradeOverride({
         learnerId: activeDetail.learner_id,
         payload: {
-          grade_ceiling: parsedGrade,
-          reason: overrideReason.trim() || null,
+          macro_strand: overrideStrand,
+          override_max_grade: overrideMaxGrade,
         },
       });
-      setDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              grade_ceiling_override: res.grade_ceiling_override,
-              grade_override_reason: res.reason ?? null,
-            }
-          : prev
-      );
-      setOverrideFeedback(
-        res.message || "Grade ceiling override saved cleanly."
-      );
+      setDetail((prev) => {
+        if (!prev) return prev;
+        const nextOverrides = [...prev.strand_overrides];
+        const existingIdx = nextOverrides.findIndex(
+          (item) => item.macro_strand === res.macro_strand
+        );
+        const updatedItem = {
+          macro_strand: res.macro_strand,
+          override_max_grade: res.effective_grade_ceiling,
+          updated_at: new Date().toISOString(),
+        };
+        if (existingIdx >= 0) {
+          nextOverrides[existingIdx] = updatedItem;
+        } else {
+          nextOverrides.push(updatedItem);
+        }
+        return {
+          ...prev,
+          strand_overrides: nextOverrides,
+        };
+      });
+      const strandLabel = formatOverrideStrandLabel(res.macro_strand);
+      setOverrideFeedback({
+        type: "success",
+        message:
+          res.message ||
+          `${strandLabel} effective ceiling updated to Grade ${res.effective_grade_ceiling}.`,
+        effectiveCeiling: res.effective_grade_ceiling,
+        newlyUnlockedNodeIds: res.newly_unlocked_node_ids,
+      });
       onOverrideSaved?.();
     } catch (err) {
-      setOverrideFeedback(
-        err instanceof Error
-          ? err.message
-          : "Could not update grade ceiling override."
-      );
+      setOverrideFeedback({
+        type: "error",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Could not update grade ceiling override.",
+      });
     } finally {
       setSavingOverride(false);
     }
@@ -286,7 +355,20 @@ export const LearnerDetailDrawer: React.FC<LearnerDetailDrawerProps> = ({
                   Grade {activeDetail.enrolled_grade}
                 </span>
               )}
-              {activeDetail?.grade_ceiling_override !== null &&
+              {activeDetail && activeDetail.strand_overrides.length > 0 ? (
+                <span
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                    isSlate
+                      ? "border-amber-700 bg-amber-950/70 text-amber-200"
+                      : "border-amber-300 bg-amber-50 text-amber-900"
+                  }`}
+                >
+                  {formatSaNumber(activeDetail.strand_overrides.length)} Strand
+                  Override
+                  {activeDetail.strand_overrides.length === 1 ? "" : "s"}
+                </span>
+              ) : (
+                activeDetail?.grade_ceiling_override !== null &&
                 activeDetail?.grade_ceiling_override !== undefined && (
                   <span
                     className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
@@ -297,7 +379,8 @@ export const LearnerDetailDrawer: React.FC<LearnerDetailDrawerProps> = ({
                   >
                     Ceiling: Grade {activeDetail.grade_ceiling_override}
                   </span>
-                )}
+                )
+              )}
             </div>
             {activeDetail?.email && (
               <p className={`mt-0.5 text-xs ${mutedText}`}>{activeDetail.email}</p>
@@ -593,57 +676,115 @@ export const LearnerDetailDrawer: React.FC<LearnerDetailDrawerProps> = ({
             {/* Grade-Ceiling Override Form */}
             <section
               aria-label="Grade-Ceiling Override"
-              className={`rounded-2xl border p-4 space-y-3 ${sectionBg}`}
+              className={`rounded-2xl border p-4 space-y-3.5 ${sectionBg}`}
             >
               <div>
-                <h3 className="text-sm font-bold">Grade-Ceiling Override</h3>
+                <h3 className="text-sm font-bold">
+                  Strand Grade-Ceiling Override
+                </h3>
                 <p className={`text-xs ${mutedText}`}>
-                  Adjust the maximum CAPS grade level unlocked for this learner
-                  (for extension or targeted support).
+                  Adjust the maximum CAPS grade ceiling for a specific macro
+                  strand (Grades 4–12) to support extension or targeted revision.
                 </p>
+              </div>
+
+              {/* Active Strand Overrides */}
+              <div className="space-y-1.5">
+                <p className={`text-[11px] font-semibold ${mutedText}`}>
+                  Active Strand Overrides:
+                </p>
+                {activeDetail.strand_overrides.length === 0 ? (
+                  <p className={`text-xs ${mutedText}`}>
+                    No strand overrides set — currently using enrolled Grade{" "}
+                    {activeDetail.enrolled_grade} across all strands.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {activeDetail.strand_overrides.map((ov) => (
+                      <button
+                        key={ov.macro_strand}
+                        type="button"
+                        onClick={() => {
+                          if (isKnownOverrideStrand(ov.macro_strand)) {
+                            handleSelectOverrideStrand(ov.macro_strand);
+                          }
+                        }}
+                        title={
+                          ov.updated_at
+                            ? `Updated ${formatSaDateTimeLabel(ov.updated_at)} — click to edit`
+                            : "Click to edit override"
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition cursor-pointer ${
+                          isSlate
+                            ? "border-amber-700 bg-amber-950/60 text-amber-200 hover:border-amber-500"
+                            : "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                        }`}
+                      >
+                        <span>{formatOverrideStrandLabel(ov.macro_strand)}</span>
+                        <span className="rounded bg-amber-600/20 px-1.5 py-0.5 text-[10px] font-bold">
+                          Grade {ov.override_max_grade}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <form onSubmit={handleSaveOverride} className="space-y-3">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <label className="block space-y-1 text-xs font-semibold">
-                    <span className={mutedText}>Maximum Grade Ceiling</span>
+                    <span className={mutedText}>CAPS Macro Strand</span>
                     <select
-                      value={overrideGrade}
-                      onChange={(e) => setOverrideGrade(e.target.value)}
+                      value={overrideStrand}
+                      onChange={(e) =>
+                        handleSelectOverrideStrand(
+                          e.target.value as GradeOverrideMacroStrand
+                        )
+                      }
                       className={`w-full rounded-lg border px-2.5 py-2 text-xs font-medium ${
                         isSlate
                           ? "border-slate-700 bg-slate-900 text-slate-100"
                           : "border-slate-300 bg-white text-slate-900"
                       }`}
                     >
-                      <option value="">
-                        Default (Enrolled Grade {activeDetail.enrolled_grade})
-                      </option>
-                      <option value="8">Grade 8 Ceiling</option>
-                      <option value="9">Grade 9 Ceiling</option>
-                      <option value="10">Grade 10 Extension</option>
-                      <option value="11">Grade 11 Extension</option>
-                      <option value="12">Grade 12 Extension</option>
+                      {GRADE_OVERRIDE_STRAND_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
                     </select>
                   </label>
 
                   <label className="block space-y-1 text-xs font-semibold">
-                    <span className={mutedText}>Educator Note (Optional)</span>
-                    <input
-                      type="text"
-                      value={overrideReason}
-                      onChange={(e) => setOverrideReason(e.target.value)}
-                      placeholder="e.g. Ready for Grade 10 algebra extension"
-                      className={`w-full rounded-lg border px-2.5 py-2 text-xs ${
+                    <span className={mutedText}>
+                      Override Max Grade (4–12)
+                    </span>
+                    <select
+                      value={overrideMaxGrade}
+                      onChange={(e) =>
+                        setOverrideMaxGrade(Number(e.target.value))
+                      }
+                      className={`w-full rounded-lg border px-2.5 py-2 text-xs font-medium ${
                         isSlate
-                          ? "border-slate-700 bg-slate-900 text-slate-100 placeholder:text-slate-500"
-                          : "border-slate-300 bg-white text-slate-900 placeholder:text-slate-400"
+                          ? "border-slate-700 bg-slate-900 text-slate-100"
+                          : "border-slate-300 bg-white text-slate-900"
                       }`}
-                    />
+                    >
+                      {GRADE_CEILING_OPTIONS.map((g) => (
+                        <option key={g} value={g}>
+                          Grade {g}
+                          {g === activeDetail.enrolled_grade
+                            ? " (Enrolled Grade)"
+                            : g > activeDetail.enrolled_grade
+                            ? " (Extension)"
+                            : " (Revision)"}
+                        </option>
+                      ))}
+                    </select>
                   </label>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="submit"
                     disabled={savingOverride}
@@ -651,12 +792,52 @@ export const LearnerDetailDrawer: React.FC<LearnerDetailDrawerProps> = ({
                   >
                     {savingOverride ? "Saving..." : "Save Grade Override"}
                   </button>
-                  {overrideFeedback && (
-                    <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                      {overrideFeedback}
-                    </span>
-                  )}
                 </div>
+
+                {overrideFeedback && (
+                  <div
+                    className={`rounded-xl border p-3 text-xs space-y-1.5 ${
+                      overrideFeedback.type === "error"
+                        ? isSlate
+                          ? "border-rose-800 bg-rose-950/50 text-rose-200"
+                          : "border-rose-200 bg-rose-50 text-rose-900"
+                        : isSlate
+                        ? "border-emerald-800 bg-emerald-950/50 text-emerald-200"
+                        : "border-emerald-200 bg-emerald-50 text-emerald-900"
+                    }`}
+                  >
+                    <p className="font-semibold">{overrideFeedback.message}</p>
+                    {overrideFeedback.type === "success" &&
+                      overrideFeedback.newlyUnlockedNodeIds &&
+                      overrideFeedback.newlyUnlockedNodeIds.length > 0 && (
+                        <div className="space-y-1 pt-0.5">
+                          <p className="font-medium">
+                            Newly unlocked CAPS topics (
+                            {formatSaNumber(
+                              overrideFeedback.newlyUnlockedNodeIds.length
+                            )}
+                            ):
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {overrideFeedback.newlyUnlockedNodeIds.map(
+                              (nid) => (
+                                <code
+                                  key={nid}
+                                  className={`rounded border px-1.5 py-0.5 font-mono text-[11px] ${
+                                    isSlate
+                                      ? "border-emerald-700 bg-slate-900 text-emerald-200"
+                                      : "border-emerald-300 bg-white text-emerald-900"
+                                  }`}
+                                >
+                                  {nid}
+                                </code>
+                              )
+                            )}
+                          </div>
+                        </div>
+                      )}
+                  </div>
+                )}
               </form>
             </section>
 

@@ -44,7 +44,7 @@ const KP_LABELS: Record<number, string> = {
 };
 
 function formatCalculatorPolicy(policy?: string | null): string {
-  if (!policy) return "Educator Discretion";
+  if (!policy) return "Teacher Discretion";
   const low = policy.toLowerCase();
   if (low.includes("forbid") || low.includes("non") || low === "no") {
     return "Non-Calculator";
@@ -59,7 +59,45 @@ function wrapIfLatex(text: string): string {
   const cleaned = toSaDecimalText(text.trim());
   if (!cleaned) return "";
   if (cleaned.includes("$")) return cleaned;
+
+  // Plain English text without LaTeX commands or math tokens
+  if (!cleaned.includes("\\") && !/[=<>^_{}\d+\-*/°]/.test(cleaned)) {
+    return cleaned;
+  }
+
+  // Keep trailing same-line geometric reason outside KaTeX so spaces are preserved
+  const trailingReasonMatch = cleaned.match(
+    /^(.+?)\s+(\([^()\\]*[A-Za-z]{3,}[^()\\]*\))$/
+  );
+  if (trailingReasonMatch && !cleaned.includes("\\text")) {
+    const mathPart = trailingReasonMatch[1].trim();
+    const reasonPart = trailingReasonMatch[2].trim();
+    if (mathPart && /[=<>^_{}\d\\°]/.test(mathPart)) {
+      return `$${mathPart}$ ${reasonPart}`;
+    }
+  }
+
+  // Multi-word sentence without LaTeX commands or equals sign
+  if (
+    !cleaned.includes("\\") &&
+    !cleaned.includes("=") &&
+    /[A-Za-z]{3,}\s+[A-Za-z]{3,}/.test(cleaned)
+  ) {
+    return cleaned;
+  }
+
   return `$${cleaned}$`;
+}
+
+function normaliseComparableMath(raw: string): string {
+  return toSaDecimalText(raw)
+    .replace(/\$/g, "")
+    .replace(/\\(?:quad|qquad|;|,|!|:|\s)/g, "")
+    .replace(/\\text\{[^}]*\}/g, "")
+    .replace(/\([^)]*\)\s*$/g, "")
+    .replace(/\s+/g, "")
+    .toLowerCase()
+    .trim();
 }
 
 export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
@@ -114,7 +152,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
   const [presenterDarkBoard, setPresenterDarkBoard] = useState<boolean>(false);
   const [presenterSource, setPresenterSource] = useState<
     "WORKED_EXAMPLE" | "QUESTIONS"
-  >("WORKED_EXAMPLE");
+  >("QUESTIONS");
   const [presenterQuestionIdx, setPresenterQuestionIdx] = useState<number>(0);
   const [revealedStepCount, setRevealedStepCount] = useState<number>(0);
 
@@ -158,9 +196,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
           setPack(res);
           setPresenterQuestionIdx(0);
           setRevealedStepCount(0);
-          if (!res.worked_example && res.questions.length > 0) {
-            setPresenterSource("QUESTIONS");
-          }
+          setPresenterSource(res.worked_example ? "WORKED_EXAMPLE" : "QUESTIONS");
         }
       } catch (err) {
         if (
@@ -245,39 +281,69 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
   const currentPresenterQuestion: PackQuestionItem | null =
     pack?.questions[presenterQuestionIdx] ?? pack?.questions[0] ?? null;
 
+  const effectivePresenterSource: "WORKED_EXAMPLE" | "QUESTIONS" =
+    presenterSource === "WORKED_EXAMPLE" && Boolean(pack?.worked_example)
+      ? "WORKED_EXAMPLE"
+      : "QUESTIONS";
+
   const presenterSteps = useMemo(() => {
-    if (presenterSource === "WORKED_EXAMPLE" && pack?.worked_example) {
+    if (effectivePresenterSource === "WORKED_EXAMPLE" && pack?.worked_example) {
       const we = pack.worked_example;
       const list = we.modelled_steps.map((s) => ({
-        latex: s.step_latex,
+        latex: wrapIfLatex(s.step_latex),
         explanation: s.explanation_short,
       }));
       if (we.faded_step_canonical_answer) {
         list.push({
           latex: wrapIfLatex(we.faded_step_canonical_answer),
-          explanation: "Final answer",
+          explanation: "Final Answer",
         });
       }
       return list;
     }
     if (!currentPresenterQuestion) return [];
-    const steps = currentPresenterQuestion.solution_steps_sa_latex.map(
-      (stepTex, idx) => ({
-        latex: wrapIfLatex(stepTex),
-        explanation: `Step ${idx + 1}`,
-      })
-    );
-    if (
-      currentPresenterQuestion.canonical_answer_sa_latex &&
-      steps.length === 0
-    ) {
+    const rawSteps = currentPresenterQuestion.solution_steps_sa_latex;
+    const steps = rawSteps.map((stepTex, idx) => ({
+      latex: wrapIfLatex(stepTex),
+      explanation: `Step ${idx + 1}`,
+    }));
+
+    const finalRaw = (
+      currentPresenterQuestion.canonical_answer_sa_latex ||
+      currentPresenterQuestion.correct_option_label ||
+      currentPresenterQuestion.correct_option_id ||
+      ""
+    ).trim();
+    const lastStepNorm =
+      rawSteps.length > 0
+        ? normaliseComparableMath(rawSteps[rawSteps.length - 1] || "")
+        : "";
+    const finalNorm = normaliseComparableMath(finalRaw);
+    const alreadyLastStep =
+      Boolean(finalNorm) &&
+      Boolean(lastStepNorm) &&
+      (lastStepNorm === finalNorm || lastStepNorm.endsWith(`=${finalNorm}`));
+
+    if (finalRaw && !alreadyLastStep) {
+      const optionPrefix =
+        currentPresenterQuestion.correct_option_id &&
+        !finalRaw
+          .toLowerCase()
+          .startsWith(`option ${currentPresenterQuestion.correct_option_id.toLowerCase()}`)
+          ? `Option ${currentPresenterQuestion.correct_option_id}: `
+          : "";
+      const reasonText =
+        currentPresenterQuestion.expected_reason_sa ||
+        currentPresenterQuestion.expected_reason_code ||
+        "";
+      const reasonSuffix = reasonText ? ` (${reasonText})` : "";
       steps.push({
-        latex: wrapIfLatex(currentPresenterQuestion.canonical_answer_sa_latex),
-        explanation: "Canonical Answer",
+        latex: `${optionPrefix}${wrapIfLatex(finalRaw)}${reasonSuffix}`,
+        explanation: "Final Answer",
       });
     }
     return steps;
-  }, [presenterSource, pack, currentPresenterQuestion]);
+  }, [effectivePresenterSource, pack, currentPresenterQuestion]);
 
   const cardSurface = isSlate
     ? "border-slate-700 bg-slate-900 text-slate-100"
@@ -302,11 +368,200 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
     return null;
   };
 
+  const renderQuestionStructuredPrompt = (
+    q: PackQuestionItem,
+    options: { dark?: boolean; presenter?: boolean } = {}
+  ) => {
+    const dark = Boolean(options.dark);
+    const presenter = Boolean(options.presenter);
+    const borderClass = dark ? "border-slate-700" : "border-slate-200";
+    const subtleBg = dark
+      ? "bg-slate-900/70 text-slate-200"
+      : "bg-slate-50 text-slate-800";
+    const headerBg = dark
+      ? "bg-slate-800 text-slate-200"
+      : "bg-slate-100 text-slate-800";
+
+    return (
+      <>
+        {q.mc_options && q.mc_options.length > 0 && (
+          <div
+            className={`grid grid-cols-1 sm:grid-cols-2 gap-2 ${
+              presenter ? "pt-1 text-base sm:text-xl" : "pl-8 pt-1 text-sm"
+            }`}
+          >
+            {q.mc_options.map((opt) => (
+              <div
+                key={opt.option_id}
+                className={`flex items-center gap-2 rounded-lg border px-3 py-1.5 ${borderClass}`}
+              >
+                <span className="font-bold">{opt.option_id}.</span>
+                <SaLatexMath
+                  content={sanitizeLatexForSaMath(opt.label_sa_latex)}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+
+        {q.statement_reason_spec && (
+          <div
+            className={`${
+              presenter ? "space-y-3 pt-1" : "pl-8 pt-1 space-y-2.5"
+            }`}
+          >
+            {q.statement_reason_spec.proof_header_latex && (
+              <div
+                className={`text-xs sm:text-sm font-semibold ${
+                  dark ? "text-slate-200" : "text-slate-800"
+                }`}
+              >
+                <SaLatexMath
+                  content={sanitizeLatexForSaMath(
+                    wrapIfLatex(q.statement_reason_spec.proof_header_latex)
+                  )}
+                />
+              </div>
+            )}
+
+            {q.statement_reason_spec.rows.length > 0 && (
+              <div
+                className={`overflow-x-auto rounded-lg border ${borderClass}`}
+              >
+                <table
+                  className={`w-full border-collapse ${
+                    presenter ? "text-sm sm:text-base" : "text-xs sm:text-sm"
+                  }`}
+                >
+                  <thead>
+                    <tr className={`border-b ${borderClass} ${headerBg}`}>
+                      <th className="w-3/5 px-3 py-1.5 text-left font-semibold">
+                        Statement
+                      </th>
+                      <th className="w-2/5 px-3 py-1.5 text-left font-semibold border-l border-current/15">
+                        Reason
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className={`divide-y ${dark ? "divide-slate-700" : "divide-slate-200"}`}>
+                    {q.statement_reason_spec.rows.map((row, rIdx) => (
+                      <tr key={row.row_id || `sr-row-${rIdx}`}>
+                        <td className="px-3 py-2.5 align-bottom">
+                          <div className="flex flex-wrap items-baseline gap-1.5">
+                            {row.statement_prefix_latex && (
+                              <SaLatexMath
+                                content={sanitizeLatexForSaMath(
+                                  wrapIfLatex(row.statement_prefix_latex)
+                                )}
+                              />
+                            )}
+                            {row.statement_input_type !== "fixed_statement" && (
+                              <span
+                                className={`inline-block min-w-[90px] flex-1 border-b border-dashed ${
+                                  dark
+                                    ? "border-slate-500"
+                                    : "border-slate-400"
+                                }`}
+                              >
+                                &nbsp;
+                              </span>
+                            )}
+                            {row.unit_suffix && (
+                              <span className="text-xs opacity-80">
+                                {row.unit_suffix}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5 align-bottom border-l border-current/15">
+                          {row.require_reason !== false ? (
+                            <span
+                              className={`block w-full border-b border-dashed ${
+                                dark ? "border-slate-500" : "border-slate-400"
+                              }`}
+                            >
+                              &nbsp;
+                            </span>
+                          ) : (
+                            <span className="text-xs opacity-60">Given</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {q.statement_reason_spec.reason_bank &&
+              q.statement_reason_spec.reason_bank.length > 0 && (
+                <div
+                  className={`rounded-lg border px-3 py-2 text-xs ${borderClass} ${subtleBg}`}
+                >
+                  <span className="font-semibold">Reason bank: </span>
+                  <span>
+                    {q.statement_reason_spec.reason_bank.join(" · ")}
+                  </span>
+                </div>
+              )}
+          </div>
+        )}
+
+        {q.proof_line_prompt && (
+          <div
+            className={`${
+              presenter ? "space-y-2.5 pt-1" : "pl-8 pt-1 space-y-2"
+            }`}
+          >
+            <div
+              className={`rounded-lg border px-3 py-2.5 ${borderClass} ${subtleBg}`}
+            >
+              <div className="flex flex-wrap items-baseline justify-between gap-3">
+                <div className={presenter ? "text-base sm:text-xl" : "text-sm"}>
+                  <span className="font-semibold mr-2">
+                    Line {q.proof_line_prompt.line_number}:
+                  </span>
+                  <SaLatexMath
+                    content={sanitizeLatexForSaMath(
+                      wrapIfLatex(q.proof_line_prompt.statement_template_latex)
+                    )}
+                  />
+                </div>
+                <div className="flex items-baseline gap-1.5 text-xs">
+                  <span className="font-semibold">Reason:</span>
+                  <span
+                    className={`inline-block min-w-[140px] border-b border-dashed ${
+                      dark ? "border-slate-500" : "border-slate-400"
+                    }`}
+                  >
+                    &nbsp;
+                  </span>
+                </div>
+              </div>
+            </div>
+            {q.proof_line_prompt.allowed_reason_bank &&
+              q.proof_line_prompt.allowed_reason_bank.length > 0 && (
+                <div
+                  className={`rounded-lg border px-3 py-1.5 text-xs ${borderClass} ${subtleBg}`}
+                >
+                  <span className="font-semibold">Reason bank: </span>
+                  <span>
+                    {q.proof_line_prompt.allowed_reason_bank.join(" · ")}
+                  </span>
+                </div>
+              )}
+          </div>
+        )}
+      </>
+    );
+  };
+
   const renderBoardPresenterContent = (fullscreen: boolean) => {
     const darkBoard = presenterDarkBoard;
     const totalSteps = presenterSteps.length;
     const we = pack?.worked_example ?? null;
-    const isWorkedExample = presenterSource === "WORKED_EXAMPLE" && Boolean(we);
+    const isWorkedExample =
+      effectivePresenterSource === "WORKED_EXAMPLE" && Boolean(we);
     const activeDiagram = isWorkedExample
       ? we?.diagram_spec ?? null
       : currentPresenterQuestion?.diagram_spec ?? null;
@@ -355,7 +610,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                     setRevealedStepCount(0);
                   }}
                   className={`rounded-md px-2.5 py-1 font-semibold transition cursor-pointer ${
-                    presenterSource === "WORKED_EXAMPLE"
+                    effectivePresenterSource === "WORKED_EXAMPLE"
                       ? "bg-indigo-600 text-white"
                       : "opacity-75 hover:opacity-100"
                   }`}
@@ -369,7 +624,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                     setRevealedStepCount(0);
                   }}
                   className={`rounded-md px-2.5 py-1 font-semibold transition cursor-pointer ${
-                    presenterSource === "QUESTIONS"
+                    effectivePresenterSource === "QUESTIONS"
                       ? "bg-indigo-600 text-white"
                       : "opacity-75 hover:opacity-100"
                   }`}
@@ -435,12 +690,12 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
             </>
           ) : currentPresenterQuestion ? (
             <div className="space-y-4">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-sm font-bold text-indigo-600 dark:text-indigo-400">
                   Question {presenterQuestionIdx + 1} of{" "}
                   {pack?.questions.length ?? 0}
                 </span>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     disabled={presenterQuestionIdx <= 0}
@@ -450,7 +705,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                     }}
                     className="rounded-lg border border-current/20 px-3 py-1 text-xs font-semibold disabled:opacity-35 cursor-pointer"
                   >
-                    &larr; Previous
+                    &larr; Previous Question
                   </button>
                   <button
                     type="button"
@@ -463,7 +718,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                     }}
                     className="rounded-lg border border-current/20 px-3 py-1 text-xs font-semibold disabled:opacity-35 cursor-pointer"
                   >
-                    Next &rarr;
+                    Next Question &rarr;
                   </button>
                 </div>
               </div>
@@ -474,6 +729,11 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                   dark={darkBoard}
                 />
               </div>
+
+              {renderQuestionStructuredPrompt(currentPresenterQuestion, {
+                dark: darkBoard,
+                presenter: true,
+              })}
             </div>
           ) : (
             <p className="text-sm opacity-70">
@@ -543,7 +803,6 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                   <div className="overflow-x-auto">
                     <SaLatexMath
                       content={sanitizeLatexForSaMath(step.latex)}
-                      displayMode
                     />
                   </div>
                 </li>
@@ -559,16 +818,16 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
     <div className="space-y-5">
       {/* Studio Configuration Toolbar (Hidden on Print) */}
       <div
-        className={`no-print rounded-2xl border p-4 sm:p-5 shadow-2xs space-y-4 ${cardSurface}`}
+        className={`no-print rounded-2xl border p-4 sm:p-5 shadow-2xs space-y-4 min-w-0 ${cardSurface}`}
       >
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+        <div className="flex flex-wrap items-end gap-3 min-w-0">
           {/* Blueprint Node Selector Grouped by CAPS Topic / Term */}
-          <label className="md:col-span-5 block space-y-1 text-xs font-semibold">
+          <label className="min-w-0 flex-1 basis-[260px] block space-y-1 text-xs font-semibold">
             <span className={mutedText}>CAPS Topic (Grade 9 Spine)</span>
             <select
               value={selectedNodeId}
               onChange={(e) => handleNodeChange(e.target.value)}
-              className={`w-full rounded-lg border px-2.5 py-2 text-xs font-medium focus:border-indigo-500 focus:outline-hidden ${
+              className={`w-full min-w-0 truncate rounded-lg border px-2.5 py-2 text-xs font-medium focus:border-indigo-500 focus:outline-hidden ${
                 isSlate
                   ? "border-slate-700 bg-slate-800 text-slate-100"
                   : "border-slate-300 bg-white text-slate-900"
@@ -601,12 +860,12 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
           </label>
 
           {/* KP Selector */}
-          <label className="md:col-span-3 block space-y-1 text-xs font-semibold">
+          <label className="min-w-0 flex-1 basis-[210px] sm:max-w-[280px] block space-y-1 text-xs font-semibold">
             <span className={mutedText}>Knowledge Point (KP 1–4)</span>
             <select
               value={selectedKp}
               onChange={(e) => handleKpChange(Number(e.target.value))}
-              className={`w-full rounded-lg border px-2.5 py-2 text-xs font-medium focus:border-indigo-500 focus:outline-hidden ${
+              className={`w-full min-w-0 truncate rounded-lg border px-2.5 py-2 text-xs font-medium focus:border-indigo-500 focus:outline-hidden ${
                 isSlate
                   ? "border-slate-700 bg-slate-800 text-slate-100"
                   : "border-slate-300 bg-white text-slate-900"
@@ -621,7 +880,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
           </label>
 
           {/* Question Count (1-12) */}
-          <label className="md:col-span-1 block space-y-1 text-xs font-semibold">
+          <label className="w-24 shrink-0 block space-y-1 text-xs font-semibold">
             <span className={mutedText}>Count</span>
             <input
               type="number"
@@ -641,7 +900,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
           </label>
 
           {/* Seed Input */}
-          <label className="md:col-span-1 block space-y-1 text-xs font-semibold">
+          <label className="w-24 shrink-0 block space-y-1 text-xs font-semibold">
             <span className={mutedText}>Seed</span>
             <input
               type="number"
@@ -657,11 +916,11 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
           </label>
 
           {/* Regenerate Variants Button */}
-          <div className="md:col-span-2">
+          <div className="shrink-0">
             <button
               type="button"
               onClick={handleRegenerateVariants}
-              className="w-full rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 cursor-pointer"
+              className="whitespace-nowrap rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 cursor-pointer"
             >
               Regenerate Variants
             </button>
@@ -669,9 +928,9 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
         </div>
 
         {/* Mode Switcher + Print Actions */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-current/10 pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-current/10 pt-3 min-w-0">
           <div
-            className={`inline-flex flex-wrap rounded-xl border p-0.5 ${
+            className={`flex flex-wrap items-center gap-1 rounded-xl border p-1 min-w-0 max-w-full ${
               isSlate
                 ? "border-slate-700 bg-slate-800"
                 : "border-slate-200 bg-slate-100"
@@ -682,7 +941,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
             {(
               [
                 ["NOTES", "Classroom Notes (A4 Print)"],
-                ["WORKSHEET_MEMO", "Worksheet & Educator Memo (A4 Print)"],
+                ["WORKSHEET_MEMO", "Worksheet & Teacher Memo (A4 Print)"],
                 ["PRESENTER", "Board Presenter Mode (“I Do”)"],
               ] as const
             ).map(([mode, label]) => (
@@ -692,7 +951,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                 role="tab"
                 aria-selected={studioMode === mode}
                 onClick={() => setStudioMode(mode)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                className={`whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-semibold transition cursor-pointer ${
                   studioMode === mode
                     ? "bg-indigo-600 text-white shadow-2xs"
                     : isSlate
@@ -706,19 +965,21 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
           </div>
 
           {studioMode === "NOTES" && (
-            <button
-              type="button"
-              disabled={!pack?.lesson_markdown}
-              onClick={() => window.print()}
-              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 cursor-pointer disabled:opacity-40"
-            >
-              Print Notes
-            </button>
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <button
+                type="button"
+                disabled={!pack?.lesson_markdown}
+                onClick={() => window.print()}
+                className="whitespace-nowrap rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 cursor-pointer disabled:opacity-40"
+              >
+                Print Notes
+              </button>
+            </div>
           )}
 
           {studioMode === "WORKSHEET_MEMO" && (
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer mr-1">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer whitespace-nowrap mr-1">
                 <input
                   type="checkbox"
                   checked={showMemoPreview}
@@ -732,7 +993,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                 type="button"
                 disabled={!pack || pack.questions.length === 0}
                 onClick={() => triggerScopedPrint("WORKSHEET")}
-                className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition cursor-pointer disabled:opacity-40 ${
+                className={`whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition cursor-pointer disabled:opacity-40 ${
                   isSlate
                     ? "border-slate-700 bg-slate-800 text-slate-100 hover:border-indigo-400"
                     : "border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
@@ -744,7 +1005,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                 type="button"
                 disabled={!pack || pack.questions.length === 0}
                 onClick={() => triggerScopedPrint("MEMO")}
-                className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition cursor-pointer disabled:opacity-40 ${
+                className={`whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition cursor-pointer disabled:opacity-40 ${
                   isSlate
                     ? "border-slate-700 bg-slate-800 text-slate-100 hover:border-indigo-400"
                     : "border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
@@ -756,7 +1017,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                 type="button"
                 disabled={!pack || pack.questions.length === 0}
                 onClick={() => triggerScopedPrint("BOTH")}
-                className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 cursor-pointer disabled:opacity-40"
+                className="whitespace-nowrap rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 cursor-pointer disabled:opacity-40"
               >
                 Print Both
               </button>
@@ -816,13 +1077,13 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
           ) : (
             <div className="rounded-xl border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500">
               Full lesson notes are not yet compiled for this topic. Use
-              Worksheet &amp; Educator Memo or Board Presenter Mode instead.
+              Worksheet &amp; Teacher Memo or Board Presenter Mode instead.
             </div>
           )}
         </article>
       ) : studioMode === "WORKSHEET_MEMO" ? (
         /* ===================================================================
-           MODE 2: WORKSHEET & EDUCATOR MEMO (A4 PRINT)
+           MODE 2: WORKSHEET & TEACHER MEMO (A4 PRINT)
            =================================================================== */
         <div className="space-y-6">
           {/* Classroom Worksheet (Answer-Free) */}
@@ -888,37 +1149,28 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
 
                     {renderQuestionDiagram(q)}
 
-                    {q.mc_options && q.mc_options.length > 0 && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pl-8 pt-1 text-sm">
-                        {q.mc_options.map((opt) => (
-                          <div
-                            key={opt.option_id}
-                            className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-1.5"
-                          >
-                            <span className="font-bold">{opt.option_id}.</span>
-                            <SaLatexMath
-                              content={sanitizeLatexForSaMath(
-                                opt.label_sa_latex
-                              )}
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    )}
+                    {renderQuestionStructuredPrompt(q, {
+                      dark: false,
+                      presenter: false,
+                    })}
 
                     {/* Bookwork space */}
-                    <div className="pl-8 pt-2 space-y-4" aria-hidden="true">
-                      <div className="border-b border-dashed border-slate-300 h-5" />
-                      <div className="border-b border-dashed border-slate-300 h-5" />
-                      <div className="border-b border-dashed border-slate-300 h-5" />
-                    </div>
+                    {!q.statement_reason_spec && (
+                      <div className="pl-8 pt-2 space-y-4" aria-hidden="true">
+                        <div className="border-b border-dashed border-slate-300 h-5" />
+                        <div className="border-b border-dashed border-slate-300 h-5" />
+                        {!(q.mc_options && q.mc_options.length > 0) && (
+                          <div className="border-b border-dashed border-slate-300 h-5" />
+                        )}
+                      </div>
+                    )}
                   </li>
                 ))}
               </ol>
             )}
           </article>
 
-          {/* Educator Memo / Worked Solutions (New Printed Page) */}
+          {/* Teacher Memo / Worked Solutions (New Printed Page) */}
           {(showMemoPreview || printScope === "MEMO") && (
             <article
               className={`${
@@ -932,7 +1184,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
               <header className="border-b-2 border-slate-900 pb-3.5 space-y-1">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
                   <span className="font-bold text-slate-950">
-                    Harvest Combined School · Educator Memo / Worked Solutions
+                    Harvest Combined School · Teacher Memo / Worked Solutions
                   </span>
                   <span>
                     Grade {pack.grade} · KP {pack.kp} · Seed{" "}
@@ -943,63 +1195,78 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                   Memorandum: {resolvedTitle}
                 </h1>
                 <p className="text-xs text-slate-600">
-                  For educator use only. Steps follow South African CAPS
+                  For teacher use only. Steps follow South African CAPS
                   formatting (single equals sign per line, decimal commas, and
                   same-line geometric reasons).
                 </p>
               </header>
 
               <ol className="space-y-4">
-                {pack.questions.map((q, idx) => (
-                  <li
-                    key={`memo-${q.seed}-${idx}`}
-                    className="print-question-item print-avoid-break rounded-xl border border-slate-200 p-4 space-y-2.5"
-                  >
-                    <div className="flex items-start gap-2.5">
-                      <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-900 text-xs font-bold text-white">
-                        {idx + 1}
-                      </span>
-                      <div className="min-w-0 flex-1 space-y-2">
-                        <div className="text-xs text-slate-600">
-                          <RichMarkdownPrompt
-                            content={q.prompt_sa_latex}
-                            dark={false}
-                          />
-                        </div>
+                {pack.questions.map((q, idx) => {
+                  const reasonDisplay =
+                    q.expected_reason_sa || q.expected_reason_code || null;
+                  const finalAnswerDisplay =
+                    q.canonical_answer_sa_latex ||
+                    q.correct_option_label ||
+                    q.correct_option_id ||
+                    null;
 
-                        {q.solution_steps_sa_latex.length > 0 && (
-                          <div className="space-y-1 rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-sm">
-                            {q.solution_steps_sa_latex.map((step, sIdx) => (
-                              <div key={sIdx} className="leading-relaxed">
-                                <SaLatexMath
-                                  content={sanitizeLatexForSaMath(
-                                    wrapIfLatex(step)
-                                  )}
-                                />
-                              </div>
-                            ))}
-                          </div>
-                        )}
-
-                        {q.canonical_answer_sa_latex && (
-                          <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-slate-950 pt-0.5">
-                            <span>Final Answer:</span>
-                            <SaLatexMath
-                              content={sanitizeLatexForSaMath(
-                                wrapIfLatex(q.canonical_answer_sa_latex)
-                              )}
+                  return (
+                    <li
+                      key={`memo-${q.seed}-${idx}`}
+                      className="print-question-item print-avoid-break rounded-xl border border-slate-200 p-4 space-y-2.5"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-900 text-xs font-bold text-white">
+                          {idx + 1}
+                        </span>
+                        <div className="min-w-0 flex-1 space-y-2">
+                          <div className="text-xs text-slate-600">
+                            <RichMarkdownPrompt
+                              content={q.prompt_sa_latex}
+                              dark={false}
                             />
-                            {q.expected_reason_code && (
-                              <span className="font-normal text-xs text-slate-700">
-                                ({q.expected_reason_code})
-                              </span>
-                            )}
                           </div>
-                        )}
+
+                          {q.solution_steps_sa_latex.length > 0 && (
+                            <div className="space-y-1 rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-sm">
+                              {q.solution_steps_sa_latex.map((step, sIdx) => (
+                                <div key={sIdx} className="leading-relaxed">
+                                  <SaLatexMath
+                                    content={sanitizeLatexForSaMath(
+                                      wrapIfLatex(step)
+                                    )}
+                                  />
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {finalAnswerDisplay && (
+                            <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-slate-950 pt-0.5">
+                              <span>Final Answer:</span>
+                              {q.correct_option_id && (
+                                <span className="rounded bg-slate-100 border border-slate-300 px-1.5 py-0.5 text-xs font-bold">
+                                  Option {q.correct_option_id}
+                                </span>
+                              )}
+                              <SaLatexMath
+                                content={sanitizeLatexForSaMath(
+                                  wrapIfLatex(finalAnswerDisplay)
+                                )}
+                              />
+                              {reasonDisplay && (
+                                <span className="font-normal text-xs text-slate-700">
+                                  ({reasonDisplay})
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  </li>
-                ))}
+                    </li>
+                  );
+                })}
               </ol>
             </article>
           )}

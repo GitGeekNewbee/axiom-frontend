@@ -143,7 +143,7 @@ export default function TeacherDashboardPage() {
     if (!isEducator || resetBusy) return;
     if (
       !window.confirm(
-        "Reset only your own educator sandbox progress? No learner progress will be affected."
+        "Reset only your own teacher sandbox progress? No learner progress will be affected."
       )
     ) {
       return;
@@ -153,14 +153,14 @@ export default function TeacherDashboardPage() {
     try {
       const res = await resetTeacherGodModeSelf();
       setResetNotice(
-        res.message || "Your educator sandbox progress has been reset."
+        res.message || "Your teacher sandbox progress has been reset."
       );
       setTimeout(() => setResetNotice(null), 4500);
     } catch (err) {
       setResetNotice(
         err instanceof Error
           ? err.message
-          : "Could not reset educator sandbox progress."
+          : "Could not reset teacher sandbox progress."
       );
     } finally {
       setResetBusy(false);
@@ -183,7 +183,7 @@ export default function TeacherDashboardPage() {
             : "bg-[#FAFAFA] text-slate-500"
         }`}
       >
-        Verifying your Harvest Combined School educator credentials...
+        Verifying your Harvest Combined School teacher credentials...
       </div>
     );
   }
@@ -222,8 +222,8 @@ export default function TeacherDashboardPage() {
                 isSlate ? "text-slate-300" : "text-slate-600"
               }`}
             >
-              The Axiom Educator Dashboard is restricted to authenticated
-              Harvest Combined School educators and administrators. Redirecting
+              The Axiom Teacher Dashboard is restricted to authenticated
+              Harvest Combined School teachers and administrators. Redirecting
               you back to the practice workspace...
             </p>
           </div>
@@ -248,7 +248,7 @@ export default function TeacherDashboardPage() {
           : "flex-1 bg-[#FAFAFA] text-slate-900"
       }
     >
-      {/* Top Educator Header (Hidden in A4 Print) */}
+      {/* Top Teacher Header (Hidden in A4 Print) */}
       <header className="no-print border-b border-slate-800 bg-slate-900 text-slate-100">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 py-3 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -261,7 +261,7 @@ export default function TeacherDashboardPage() {
                   </span>
                   <span className="text-slate-600">·</span>
                   <h1 className="text-sm sm:text-base font-bold text-white truncate">
-                    Harvest Combined School — Educator Dashboard
+                    Harvest Combined School — Teacher Dashboard
                   </h1>
                 </div>
                 <p className="text-[11px] text-slate-400">
@@ -295,7 +295,7 @@ export default function TeacherDashboardPage() {
                 type="button"
                 disabled={resetBusy}
                 onClick={handleTeacherResetSelf}
-                title="Reset only your own educator sandbox progress for testing"
+                title="Reset only your own teacher sandbox progress for testing"
                 className="rounded-lg border border-rose-500/60 bg-rose-950/70 px-2.5 py-1 font-semibold text-rose-200 transition hover:bg-rose-900/80 hover:text-white cursor-pointer disabled:opacity-50"
               >
                 {resetBusy ? "Resetting..." : "Reset My Sandbox"}
@@ -355,7 +355,7 @@ export default function TeacherDashboardPage() {
 
           {/* 5-Tab Navigation */}
           <nav
-            aria-label="Educator dashboard sections"
+            aria-label="Teacher dashboard sections"
             className="flex flex-wrap items-center gap-1.5 pt-1"
             role="tablist"
           >

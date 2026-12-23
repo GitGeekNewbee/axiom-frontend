@@ -9,6 +9,7 @@ import {
   sortBlueprintsCanonical,
 } from "../components/LearnerDashboard";
 import type {
+  EuclideanProofLinePrompt,
   InteractiveWorkedExample,
   MultipleChoiceOption,
   StatementReasonSpec,
@@ -184,7 +185,7 @@ async function teacherFetchJson<T>(
       typeof errBody?.detail === "string" && errBody.detail.trim()
         ? errBody.detail.trim()
         : res.status === 403
-        ? "Access restricted to authorised Harvest Combined School educators."
+        ? "Access restricted to authorised Harvest Combined School teachers."
         : `Request failed (HTTP ${res.status}).`;
     throw new TeacherApiError(detail, res.status);
   }
@@ -378,11 +379,11 @@ export interface TeacherActivityResponse {
 // 4. Leaderboard Types
 // ---------------------------------------------------------------------------
 
-export type LeaderboardWindow = "weekly" | "term";
+export type LeaderboardWindow = "week" | "term";
 export type LeaderboardSortBy =
   | "mastered_nodes"
   | "socratic_recoveries"
-  | "daily_streak"
+  | "streak_days"
   | "xp";
 
 export interface LeaderboardRow {
@@ -392,6 +393,7 @@ export interface LeaderboardRow {
   mastered_nodes: number;
   socratic_recoveries: number;
   daily_streak: number;
+  streak_days: number;
   xp: number;
   accuracy_pct?: number | null;
   active_minutes?: number | null;
@@ -399,6 +401,7 @@ export interface LeaderboardRow {
 
 export interface TeacherLeaderboardResponse {
   window: LeaderboardWindow | string;
+  window_days?: number;
   sort_by: LeaderboardSortBy | string;
   grade: number;
   roster_label?: string;
@@ -408,6 +411,44 @@ export interface TeacherLeaderboardResponse {
 // ---------------------------------------------------------------------------
 // 5. Learner Detail & Grade-Ceiling Override Types
 // ---------------------------------------------------------------------------
+
+export type GradeOverrideMacroStrand =
+  | "NUMBERS_ALGEBRA"
+  | "FUNCTIONS_PATTERNS_CALCULUS"
+  | "EUCLIDEAN_GEOMETRY_MEASUREMENT"
+  | "TRIGONOMETRY_ANALYTICAL"
+  | "FINANCE"
+  | "DATA_STATISTICS_PROBABILITY";
+
+export const GRADE_OVERRIDE_STRAND_OPTIONS: {
+  value: GradeOverrideMacroStrand;
+  label: string;
+}[] = [
+  { value: "NUMBERS_ALGEBRA", label: "Numbers & Algebra" },
+  {
+    value: "FUNCTIONS_PATTERNS_CALCULUS",
+    label: "Functions, Patterns & Calculus",
+  },
+  {
+    value: "EUCLIDEAN_GEOMETRY_MEASUREMENT",
+    label: "Euclidean Geometry & Measurement",
+  },
+  {
+    value: "TRIGONOMETRY_ANALYTICAL",
+    label: "Trigonometry & Analytical Geometry",
+  },
+  { value: "FINANCE", label: "Financial Mathematics" },
+  {
+    value: "DATA_STATISTICS_PROBABILITY",
+    label: "Data, Statistics & Probability",
+  },
+];
+
+export interface LearnerStrandOverride {
+  macro_strand: GradeOverrideMacroStrand | string;
+  override_max_grade: number;
+  updated_at?: string | null;
+}
 
 export interface LearnerAttemptTimelineItem {
   attempt_id?: string;
@@ -447,6 +488,7 @@ export interface TeacherLearnerDetailResponse {
   enrolled_grade: number;
   grade_ceiling_override: number | null;
   grade_override_reason?: string | null;
+  strand_overrides: LearnerStrandOverride[];
   days: number;
   summary: {
     mastered_nodes_count: number;
@@ -470,14 +512,15 @@ export interface TeacherLearnerDetailResponse {
 }
 
 export interface GradeOverridePayload {
-  grade_ceiling: number | null;
-  reason?: string | null;
+  macro_strand: GradeOverrideMacroStrand;
+  override_max_grade: number;
 }
 
 export interface GradeOverrideResponse {
   learner_id: string;
-  grade_ceiling_override: number | null;
-  reason?: string | null;
+  macro_strand: GradeOverrideMacroStrand | string;
+  effective_grade_ceiling: number;
+  newly_unlocked_node_ids: string[];
   message?: string;
 }
 
@@ -491,16 +534,22 @@ export interface PackQuestionItem {
   problem_instance_id?: string | null;
   cognitive_level: number;
   prompt_sa_latex: string;
+  ui_input_type?: string | null;
   diagram_spec?: DiagramSpec | null;
   visual_payload?: VisualPayload | null;
   mc_options?: MultipleChoiceOption[] | null;
   statement_reason_spec?: StatementReasonSpec | null;
+  proof_line_prompt?: EuclideanProofLinePrompt | null;
   canonical_answers: string[];
   canonical_answer_sa_latex?: string | null;
   solution_steps_sa_latex: string[];
+  socratic_steps?: string[];
   worked_example?: InteractiveWorkedExample | null;
   calculator_policy?: string | null;
   expected_reason_code?: string | null;
+  expected_reason_sa?: string | null;
+  correct_option_id?: string | null;
+  correct_option_label?: string | null;
 }
 
 export interface CurriculumNodePackResponse {
@@ -513,6 +562,7 @@ export interface CurriculumNodePackResponse {
   kp: number;
   seed: number;
   count: number;
+  working_mode?: string | null;
   calculator_policy?: string | null;
   lesson_markdown: string | null;
   worked_example?: InteractiveWorkedExample | null;
@@ -538,7 +588,12 @@ export interface TeacherGodModeResetResponse {
   status?: string;
   message: string;
   learner_id?: string;
+  educator_id?: string;
   cleared_records?: number;
+  cleared_active_sessions?: number;
+  cleared_review_events?: number;
+  cleared_node_states?: number;
+  total_xp?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -641,19 +696,38 @@ function normaliseOverview(raw: unknown, fallbackDate: string, grade: number): T
     const b = asRecord(rawBottleneck);
     const nodeId = asString(b.node_id);
     if (nodeId) {
+      const rawBlockedDownstream = asArray(b.blocked_downstream_nodes);
+      const blockedDownstreamTitles = rawBlockedDownstream
+        .map((item) => {
+          if (typeof item === "string") return item.trim();
+          const dr = asRecord(item);
+          return asString(dr.title ?? dr.topic_title ?? dr.node_id).trim();
+        })
+        .filter(Boolean);
+      const explicitDownstreamTitles = asStringArray(
+        b.downstream_titles ?? b.downstream_node_titles
+      );
+      const downstream_titles =
+        explicitDownstreamTitles.length > 0
+          ? explicitDownstreamTitles
+          : blockedDownstreamTitles;
+
       top_bottleneck = {
         node_id: nodeId,
         title: asString(b.title ?? b.topic_title, nodeId),
         macro_strand: asString(b.macro_strand) || null,
         blocked_learner_count: asNumber(
-          b.blocked_learner_count ?? b.blocked_learners ?? b.learners_blocked ?? b.learner_count,
+          b.blocked_learner_count ??
+            b.blocked_learners ??
+            b.learners_blocked ??
+            b.learner_count,
           0
         ),
         downstream_node_count: asNumber(
           b.downstream_node_count ?? b.downstream_nodes ?? b.unlocks_count,
-          0
+          rawBlockedDownstream.length
         ),
-        downstream_titles: asStringArray(b.downstream_titles ?? b.downstream_node_titles),
+        downstream_titles,
         recommended_action: asString(b.recommended_action ?? b.summary) || null,
       };
     }
@@ -677,7 +751,7 @@ function normaliseOverview(raw: unknown, fallbackDate: string, grade: number): T
   );
 
   return {
-    date: asString(rec.date, fallbackDate),
+    date: asString(rec.target_date ?? rec.date, fallbackDate),
     grade: asNumber(rec.grade, grade),
     summary: { completed, partial, not_started, class_size },
     top_bottleneck,
@@ -746,7 +820,7 @@ function normaliseMastery(raw: unknown, grade: number): TeacherMasteryResponse {
       macro_strand: asString(t.macro_strand) || null,
       exam_paper: asString(t.exam_paper ?? t.paper) || null,
       stuck_learner_count: asNumber(
-        t.stuck_learner_count ?? t.learner_count,
+        t.stuck_learners_count ?? t.stuck_learner_count ?? t.learner_count,
         stuck_learners.length
       ),
       stuck_learners,
@@ -898,26 +972,73 @@ function normaliseLeaderboard(
   );
   const entries: LeaderboardRow[] = rawEntries.map((item, idx) => {
     const r = asRecord(item);
+    const streakDays = asNumber(r.streak_days ?? r.daily_streak, 0);
     return {
       rank: asNumber(r.rank, idx + 1),
       learner_id: asString(r.learner_id ?? r.id),
       display_name: asString(r.display_name ?? r.name, "Unnamed Learner"),
       mastered_nodes: asNumber(r.mastered_nodes ?? r.mastered_count, 0),
       socratic_recoveries: asNumber(r.socratic_recoveries ?? r.recoveries, 0),
-      daily_streak: asNumber(r.daily_streak ?? r.streak_days, 0),
+      daily_streak: streakDays,
+      streak_days: streakDays,
       xp: asNumber(r.xp ?? r.total_xp ?? r.window_xp, 0),
       accuracy_pct: asNullableNumber(r.accuracy_pct),
       active_minutes: asNullableNumber(r.active_minutes),
     };
   });
 
+  const windowDays = asNullableNumber(rec.window_days);
+
   return {
     window: asString(rec.window, window),
+    ...(windowDays !== null ? { window_days: windowDays } : {}),
     sort_by: asString(rec.sort_by, sortBy),
     grade: asNumber(rec.grade, grade),
-    roster_label: asString(rec.roster_label, "Educator Roster View"),
+    roster_label: asString(rec.roster_label, "Teacher Roster View"),
     entries,
   };
+}
+
+function normaliseStrandOverrides(raw: unknown): LearnerStrandOverride[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => {
+        const o = asRecord(item);
+        const macro_strand = asString(o.macro_strand ?? o.strand).trim();
+        const override_max_grade = asNullableNumber(
+          o.override_max_grade ?? o.effective_grade_ceiling ?? o.grade_ceiling
+        );
+        if (!macro_strand || override_max_grade === null) return null;
+        return {
+          macro_strand,
+          override_max_grade,
+          updated_at: asString(o.updated_at) || null,
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+  }
+  if (raw && typeof raw === "object") {
+    return Object.entries(raw as UnknownRecord)
+      .map(([macro_strand, val]) => {
+        if (typeof val === "number" || typeof val === "string") {
+          const gradeVal = asNullableNumber(val);
+          if (gradeVal === null) return null;
+          return { macro_strand, override_max_grade: gradeVal, updated_at: null };
+        }
+        const o = asRecord(val);
+        const gradeVal = asNullableNumber(
+          o.override_max_grade ?? o.effective_grade_ceiling ?? o.grade_ceiling
+        );
+        if (gradeVal === null) return null;
+        return {
+          macro_strand,
+          override_max_grade: gradeVal,
+          updated_at: asString(o.updated_at) || null,
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+  }
+  return [];
 }
 
 function normaliseLearnerDetail(
@@ -926,8 +1047,12 @@ function normaliseLearnerDetail(
   days: number
 ): TeacherLearnerDetailResponse {
   const rec = asRecord(raw);
-  const learnerRec = asRecord(rec.learner ?? rec);
+  const learnerRec = asRecord(rec.profile ?? rec.learner ?? rec);
   const summaryRec = asRecord(rec.summary ?? rec.stats ?? rec);
+
+  const strand_overrides = normaliseStrandOverrides(
+    rec.strand_overrides ?? learnerRec.strand_overrides
+  );
 
   const mastered_nodes: LearnerMasteredNodeItem[] = asArray(
     rec.mastered_nodes
@@ -948,7 +1073,10 @@ function normaliseLearnerDetail(
   });
 
   const attempts: LearnerAttemptTimelineItem[] = asArray(
-    rec.attempts ?? rec.attempt_timeline ?? rec.recent_attempts
+    rec.recent_timeline ??
+      rec.attempts ??
+      rec.attempt_timeline ??
+      rec.recent_attempts
   ).map((item) => {
     const a = asRecord(item);
     return {
@@ -1019,6 +1147,7 @@ function normaliseLearnerDetail(
       asString(
         learnerRec.grade_override_reason ?? rec.grade_override_reason
       ) || null,
+    strand_overrides,
     days: asNumber(rec.days, days),
     summary: {
       mastered_nodes_count: asNumber(
@@ -1053,6 +1182,101 @@ function normaliseLearnerDetail(
   };
 }
 
+function normaliseSocraticSteps(raw: unknown): string[] {
+  return asArray(raw)
+    .map((item) => {
+      if (typeof item === "string") return item.trim();
+      const r = asRecord(item);
+      return asString(
+        r.prompt_sa_latex ?? r.step_latex ?? r.prompt ?? r.text ?? r.hint
+      ).trim();
+    })
+    .filter(Boolean);
+}
+
+function normalisePackQuestion(
+  ws: UnknownRecord,
+  memo: UnknownRecord,
+  idx: number,
+  kp: number,
+  seed: number
+): PackQuestionItem {
+  const canonArr = asStringArray(
+    memo.canonical_answers_sa ??
+      memo.canonical_answers ??
+      ws.canonical_answers_sa ??
+      ws.canonical_answers
+  );
+  const singleCanon = asString(
+    memo.final_answer_sa ??
+      memo.canonical_answer_sa_latex ??
+      memo.canonical_answer ??
+      ws.final_answer_sa ??
+      ws.canonical_answer_sa_latex ??
+      ws.canonical_answer ??
+      ws.raw_input
+  );
+  const mergedCanon =
+    canonArr.length > 0 ? canonArr : singleCanon ? [singleCanon] : [];
+
+  const solutionSteps = asStringArray(
+    memo.worked_steps_sa ??
+      memo.solution_steps_sa_latex ??
+      memo.solution_steps ??
+      memo.worked_steps ??
+      ws.worked_steps_sa ??
+      ws.solution_steps_sa_latex ??
+      ws.solution_steps ??
+      ws.worked_steps
+  );
+
+  const socraticSteps = normaliseSocraticSteps(
+    memo.socratic_steps ?? ws.socratic_steps
+  );
+
+  return {
+    index: asNumber(ws.item_number ?? ws.index ?? memo.item_number, idx + 1),
+    seed: asNumber(ws.seed ?? memo.seed, seed + idx),
+    problem_instance_id:
+      asString(ws.problem_instance_id ?? memo.problem_instance_id) || null,
+    cognitive_level: asNumber(
+      ws.cognitive_level ?? ws.kp ?? memo.cognitive_level ?? memo.kp,
+      kp
+    ),
+    prompt_sa_latex: asString(ws.prompt_sa_latex ?? ws.prompt),
+    ui_input_type: asString(ws.ui_input_type ?? memo.ui_input_type) || null,
+    diagram_spec: (ws.diagram_spec as DiagramSpec | null | undefined) ?? null,
+    visual_payload:
+      (ws.visual_payload as VisualPayload | null | undefined) ?? null,
+    mc_options:
+      (ws.mc_options as MultipleChoiceOption[] | null | undefined) ?? null,
+    statement_reason_spec:
+      (ws.statement_reason_spec as StatementReasonSpec | null | undefined) ??
+      null,
+    proof_line_prompt:
+      (ws.proof_line_prompt as EuclideanProofLinePrompt | null | undefined) ??
+      null,
+    canonical_answers: mergedCanon,
+    canonical_answer_sa_latex: singleCanon || mergedCanon.join("; ") || null,
+    solution_steps_sa_latex: solutionSteps,
+    socratic_steps: socraticSteps,
+    worked_example:
+      (ws.worked_example as InteractiveWorkedExample | null | undefined) ??
+      (memo.worked_example as InteractiveWorkedExample | null | undefined) ??
+      null,
+    calculator_policy:
+      asString(ws.calculator_policy ?? memo.calculator_policy) || null,
+    expected_reason_code:
+      asString(memo.expected_reason_code ?? ws.expected_reason_code) || null,
+    expected_reason_sa:
+      asString(memo.expected_reason_sa ?? ws.expected_reason_sa) || null,
+    correct_option_id:
+      asString(memo.correct_option_id ?? ws.correct_option_id) || null,
+    correct_option_label:
+      asString(memo.correct_option_label ?? ws.correct_option_label) || null,
+  };
+}
+
 function normaliseNodePack(
   raw: unknown,
   nodeId: string,
@@ -1061,44 +1285,37 @@ function normaliseNodePack(
   seed: number
 ): CurriculumNodePackResponse {
   const rec = asRecord(raw);
-  const rawQuestions = asArray(rec.questions ?? rec.items ?? rec.problems);
+  const worksheetItems = asArray(rec.worksheet_items);
+  const memoItems = asArray(rec.memo_items);
 
-  const questions: PackQuestionItem[] = rawQuestions.map((item, idx) => {
-    const q = asRecord(item);
-    const canonArr = asStringArray(q.canonical_answers);
-    const singleCanon = asString(
-      q.canonical_answer_sa_latex ?? q.canonical_answer ?? q.raw_input
-    );
-    const mergedCanon =
-      canonArr.length > 0 ? canonArr : singleCanon ? [singleCanon] : [];
+  let questions: PackQuestionItem[] = [];
 
-    return {
-      index: asNumber(q.index, idx + 1),
-      seed: asNumber(q.seed, seed + idx),
-      problem_instance_id: asString(q.problem_instance_id) || null,
-      cognitive_level: asNumber(q.cognitive_level ?? q.kp, kp),
-      prompt_sa_latex: asString(q.prompt_sa_latex ?? q.prompt),
-      diagram_spec: (q.diagram_spec as DiagramSpec | null | undefined) ?? null,
-      visual_payload:
-        (q.visual_payload as VisualPayload | null | undefined) ?? null,
-      mc_options:
-        (q.mc_options as MultipleChoiceOption[] | null | undefined) ?? null,
-      statement_reason_spec:
-        (q.statement_reason_spec as StatementReasonSpec | null | undefined) ??
-        null,
-      canonical_answers: mergedCanon,
-      canonical_answer_sa_latex:
-        singleCanon || mergedCanon.join("; ") || null,
-      solution_steps_sa_latex: asStringArray(
-        q.solution_steps_sa_latex ?? q.solution_steps ?? q.worked_steps
-      ),
-      worked_example:
-        (q.worked_example as InteractiveWorkedExample | null | undefined) ??
-        null,
-      calculator_policy: asString(q.calculator_policy) || null,
-      expected_reason_code: asString(q.expected_reason_code) || null,
-    };
-  });
+  if (worksheetItems.length > 0 || memoItems.length > 0) {
+    const memoByItemNumber = new Map<number, UnknownRecord>();
+    for (const mRaw of memoItems) {
+      const m = asRecord(mRaw);
+      const itemNum = asNullableNumber(m.item_number ?? m.index);
+      if (itemNum !== null) {
+        memoByItemNumber.set(itemNum, m);
+      }
+    }
+
+    const totalItems = Math.max(worksheetItems.length, memoItems.length);
+    for (let idx = 0; idx < totalItems; idx += 1) {
+      const ws = asRecord(worksheetItems[idx]);
+      const wsItemNum = asNullableNumber(ws.item_number ?? ws.index);
+      const memo =
+        (wsItemNum !== null ? memoByItemNumber.get(wsItemNum) : undefined) ??
+        asRecord(memoItems[idx]);
+      questions.push(normalisePackQuestion(ws, memo, idx, kp, seed));
+    }
+  } else {
+    const rawQuestions = asArray(rec.questions ?? rec.items ?? rec.problems);
+    questions = rawQuestions.map((item, idx) => {
+      const q = asRecord(item);
+      return normalisePackQuestion(q, q, idx, kp, seed);
+    });
+  }
 
   return {
     node_id: asString(rec.node_id, nodeId),
@@ -1110,6 +1327,7 @@ function normaliseNodePack(
     kp: asNumber(rec.kp ?? rec.cognitive_level, kp),
     seed: asNumber(rec.seed, seed),
     count: asNumber(rec.count, questions.length || count),
+    working_mode: asString(rec.working_mode) || null,
     calculator_policy: asString(rec.calculator_policy) || null,
     lesson_markdown: asString(rec.lesson_markdown) || null,
     worked_example:
@@ -1180,7 +1398,7 @@ export async function fetchTeacherLeaderboard(params: {
   grade?: number;
   signal?: AbortSignal;
 } = {}): Promise<TeacherLeaderboardResponse> {
-  const window = params.window ?? "weekly";
+  const window = params.window ?? "week";
   const sortBy = params.sort_by ?? "mastered_nodes";
   const grade = params.grade ?? 9;
   const qs = new URLSearchParams({
@@ -1215,24 +1433,33 @@ export async function updateLearnerGradeOverride(params: {
   learnerId: string;
   payload: GradeOverridePayload;
 }): Promise<GradeOverrideResponse> {
+  const overrideMaxGrade = Math.min(
+    12,
+    Math.max(4, Math.round(params.payload.override_max_grade))
+  );
   const raw = await teacherFetchJson<unknown>(
     `/v1/teacher/learners/${encodeURIComponent(params.learnerId)}/grade-override`,
     {
       method: "PUT",
       body: {
-        grade_ceiling: params.payload.grade_ceiling,
-        reason: params.payload.reason?.trim() || null,
+        macro_strand: params.payload.macro_strand,
+        override_max_grade: overrideMaxGrade,
       },
     }
   );
   const rec = asRecord(raw);
+  const effectiveGradeCeiling = asNumber(
+    rec.effective_grade_ceiling ?? rec.override_max_grade ?? rec.grade_ceiling,
+    overrideMaxGrade
+  );
+  const macroStrand = asString(rec.macro_strand, params.payload.macro_strand);
+  const newlyUnlockedNodeIds = asStringArray(rec.newly_unlocked_node_ids);
   return {
     learner_id: asString(rec.learner_id, params.learnerId),
-    grade_ceiling_override: asNullableNumber(
-      rec.grade_ceiling_override ?? rec.grade_ceiling
-    ),
-    reason: asString(rec.reason) || null,
-    message: asString(rec.message, "Grade ceiling override updated."),
+    macro_strand: macroStrand,
+    effective_grade_ceiling: effectiveGradeCeiling,
+    newly_unlocked_node_ids: newlyUnlockedNodeIds,
+    message: asString(rec.message) || undefined,
   };
 }
 
@@ -1297,14 +1524,61 @@ export async function resetTeacherGodModeSelf(): Promise<TeacherGodModeResetResp
     { method: "POST" }
   );
   const rec = asRecord(raw);
+  const educatorId = asString(rec.educator_id) || undefined;
+  const clearedActiveSessions = asNullableNumber(rec.cleared_active_sessions);
+  const clearedReviewEvents = asNullableNumber(rec.cleared_review_events);
+  const clearedNodeStates = asNullableNumber(rec.cleared_node_states);
+  const totalXp = asNullableNumber(rec.total_xp);
+  const hasBreakdown =
+    clearedActiveSessions !== null ||
+    clearedReviewEvents !== null ||
+    clearedNodeStates !== null ||
+    totalXp !== null;
+
+  let message = asString(rec.message);
+  if (!message && hasBreakdown) {
+    const parts: string[] = [];
+    if (clearedActiveSessions !== null) {
+      parts.push(
+        `${formatSaNumber(clearedActiveSessions)} active session${
+          clearedActiveSessions === 1 ? "" : "s"
+        }`
+      );
+    }
+    if (clearedReviewEvents !== null) {
+      parts.push(
+        `${formatSaNumber(clearedReviewEvents)} review event${
+          clearedReviewEvents === 1 ? "" : "s"
+        }`
+      );
+    }
+    if (clearedNodeStates !== null) {
+      parts.push(
+        `${formatSaNumber(clearedNodeStates)} node state${
+          clearedNodeStates === 1 ? "" : "s"
+        }`
+      );
+    }
+    const clearedText =
+      parts.length > 0 ? `cleared ${parts.join(", ")}` : "sandbox cleared";
+    const xpText =
+      totalXp !== null ? `; total XP: ${formatSaNumber(totalXp)}` : "";
+    message = `Your teacher sandbox has been reset (${clearedText}${xpText}).`;
+  }
+  if (!message) {
+    message = "Your teacher sandbox progress has been reset.";
+  }
+
   return {
     status: asString(rec.status, "ok"),
-    message: asString(
-      rec.message,
-      "Your educator sandbox progress has been reset."
-    ),
-    learner_id: asString(rec.learner_id) || undefined,
+    message,
+    learner_id: asString(rec.learner_id) || educatorId,
+    educator_id: educatorId,
     cleared_records: asNullableNumber(rec.cleared_records) ?? undefined,
+    cleared_active_sessions: clearedActiveSessions ?? undefined,
+    cleared_review_events: clearedReviewEvents ?? undefined,
+    cleared_node_states: clearedNodeStates ?? undefined,
+    total_xp: totalXp ?? undefined,
   };
 }
 
