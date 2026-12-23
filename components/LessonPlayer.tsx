@@ -48,6 +48,7 @@ export interface InteractiveWorkedExample {
   modelled_steps: WorkedExampleStep[];
   faded_step_prompt_latex: string;
   faded_step_canonical_answer: string;
+  faded_step_choices?: string[] | null;
   /** Optional rich notebook metadata (falls back to modelled_steps). */
   notebook_title?: string | null;
   notebook_steps?: NotebookStep[] | null;
@@ -806,11 +807,18 @@ export function rawInputToPreviewLatex(raw: string): string {
     .join(" \\; ; \\; ");
 }
 
+function escapeLatexTextContent(raw: string): string {
+  return raw
+    .replace(/\\/g, "\\textbackslash ")
+    .replace(/([#%&_{}])/g, "\\$1");
+}
+
 function buildDynamicFadedPromptLatex(
   templateLatex: string,
   studentInput: string,
   fadedStatus: "IDLE" | "CORRECT" | "INCORRECT",
-  canonicalAnswer: string
+  canonicalAnswer: string,
+  isChoiceSelection: boolean = false
 ): string {
   let effectiveRaw = (
     fadedStatus === "CORRECT" ? studentInput || canonicalAnswer : studentInput
@@ -820,6 +828,34 @@ function buildDynamicFadedPromptLatex(
   }
 
   const colorHex = fadedStatus === "CORRECT" ? "#047857" : "#4f46e5";
+
+  if (isChoiceSelection) {
+    let previewTex: string;
+    if (/^\$[^$]+\$$/.test(effectiveRaw)) {
+      previewTex = effectiveRaw.slice(1, -1).trim();
+    } else if (effectiveRaw.includes("$")) {
+      previewTex = effectiveRaw
+        .split(/(\$[^$]+\$)/g)
+        .filter((seg) => seg.length > 0)
+        .map((seg) =>
+          seg.startsWith("$") && seg.endsWith("$") && seg.length > 2
+            ? seg.slice(1, -1).trim()
+            : `\\textbf{${escapeLatexTextContent(seg)}}`
+        )
+        .join("");
+    } else if (/\\[a-zA-Z]+/.test(effectiveRaw)) {
+      previewTex = effectiveRaw;
+    } else {
+      previewTex = `\\textbf{${escapeLatexTextContent(effectiveRaw)}}`;
+    }
+    if (!previewTex) {
+      return templateLatex;
+    }
+    return templateLatex.replace(
+      /\\square/g,
+      `\\textcolor{${colorHex}}{${previewTex}}`
+    );
+  }
   const squareMatches = templateLatex.match(/\\square/g) || [];
   const stripVarAssign = (raw: string) => {
     const cleaned = raw
@@ -2473,11 +2509,18 @@ function extractDualRootTokens(raw: string): [string, string] | null {
 export function isFadedStepAnswerCorrect(
   studentInput: string,
   canonicalAnswer: string,
-  opts?: { gradingMode?: string | null; uiInputType?: string | null }
+  opts?: {
+    gradingMode?: string | null;
+    uiInputType?: string | null;
+    hasChoices?: boolean;
+  }
 ): boolean {
   const sTrim = studentInput.trim();
   const cTrim = canonicalAnswer.trim();
   if (!sTrim || !cTrim) return false;
+  if (opts?.hasChoices) {
+    return sTrim.toLowerCase() === cTrim.toLowerCase();
+  }
   if (sTrim === cTrim) return true;
 
   const mode = (opts?.gradingMode || "").toLowerCase();
@@ -5064,6 +5107,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const activeDisplayedWorkedExample: InteractiveWorkedExample | null =
     activeTabWorkedExample ?? activeTabTwinExample ?? null;
 
+  const hasFadedChoices =
+    Array.isArray(activeDisplayedWorkedExample?.faded_step_choices) &&
+    activeDisplayedWorkedExample.faded_step_choices.length >= 2;
+
   const isLoadingActiveExample =
     !isViewingBundleKp && loadingExampleKey === activeExampleCacheKey;
   const activeExampleError = !isViewingBundleKp ? exampleTabError : null;
@@ -5158,7 +5205,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       stage === "STAGE_2_FADED_STEP" &&
       fadedStatus === "IDLE" &&
       !isLoadingActiveExample &&
-      Boolean(activeDisplayedWorkedExample)
+      Boolean(activeDisplayedWorkedExample) &&
+      !hasFadedChoices
     ) {
       timerId = setTimeout(() => {
         fadedInputRef.current?.focus();
@@ -5194,6 +5242,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     activeExampleKp,
     isLoadingActiveExample,
     activeDisplayedWorkedExample,
+    hasFadedChoices,
   ]);
 
   const insertIntoInput = (
@@ -5396,6 +5445,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   }, [activeDisplayedWorkedExample, activeFadedUiInputType]);
 
   const getSerializedFadedInput = (): string => {
+    if (hasFadedChoices) {
+      return fadedInput.trim();
+    }
     if (activeFadedUiInputType === "multi_select_chips") {
       return NUMBER_SET_CHIPS.map((c) => c.value)
         .filter((v) => fadedChips.includes(v))
@@ -5444,6 +5496,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       {
         gradingMode: activeFadedGradingMode,
         uiInputType: activeFadedUiInputType,
+        hasChoices: hasFadedChoices,
       }
     );
 
@@ -5476,6 +5529,20 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       activeDisplayedWorkedExample &&
       fadedStatus !== "CORRECT"
     ) {
+      if (hasFadedChoices) {
+        const choices = activeDisplayedWorkedExample.faded_step_choices ?? [];
+        const rawCanon = (
+          activeDisplayedWorkedExample.faded_step_canonical_answer || ""
+        ).trim();
+        const matchedChoice =
+          choices.find(
+            (c) => c.trim().toLowerCase() === rawCanon.toLowerCase()
+          ) ?? rawCanon;
+        setFadedInput(matchedChoice);
+        setFadedStatus("IDLE");
+        setGodModeNotice("Auto-filled Worked Example step.");
+        return;
+      }
       const canon = formatSaDecimalInput(
         activeDisplayedWorkedExample.faded_step_canonical_answer
       );
@@ -5985,7 +6052,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           activeDisplayedWorkedExample.faded_step_prompt_latex,
           fadedInput,
           fadedStatus,
-          activeDisplayedWorkedExample.faded_step_canonical_answer
+          activeDisplayedWorkedExample.faded_step_canonical_answer,
+          hasFadedChoices
         )
       : "";
 
@@ -6561,7 +6629,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
             {/* Right: Interactive "Your Turn" Faded Step Box */}
             <div
-              className={`rounded-2xl border p-4 sm:p-5 transition-all shadow-xs ${
+              className={`min-w-0 rounded-2xl border p-4 sm:p-5 transition-all shadow-xs ${
                 fadedStatus === "CORRECT"
                   ? isSlate
                     ? "bg-emerald-950/40 border-emerald-700"
@@ -6658,7 +6726,94 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
               {fadedStatus !== "CORRECT" ? (
                 <form onSubmit={handleFadedStepSubmit} className="space-y-2.5">
-                  {activeFadedUiInputType === "multi_select_chips" ? (
+                  {hasFadedChoices ? (
+                    <div
+                      className="space-y-2.5"
+                      data-testid="faded-widget-choices"
+                    >
+                      <p
+                        className={`text-xs font-medium ${
+                          isSlate ? "text-slate-400" : "text-slate-500"
+                        }`}
+                      >
+                        Select the matching classification:
+                      </p>
+                      <div
+                        role="radiogroup"
+                        aria-label="Worked example final step choices"
+                        className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+                      >
+                        {(activeDisplayedWorkedExample.faded_step_choices ?? []).map(
+                          (choice, idx) => {
+                            const isSelected =
+                              fadedInput.trim().toLowerCase() ===
+                              choice.trim().toLowerCase();
+                            return (
+                              <button
+                                key={`${idx}-${choice}`}
+                                type="button"
+                                role="radio"
+                                aria-checked={isSelected}
+                                data-testid="faded-step-choice-btn"
+                                onClick={() => {
+                                  setFadedInput(choice);
+                                  if (fadedStatus === "INCORRECT") {
+                                    setFadedStatus("IDLE");
+                                  }
+                                }}
+                                className={`flex w-full min-w-0 min-h-[44px] items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left text-sm font-medium leading-snug break-words whitespace-normal transition cursor-pointer ${
+                                  isSelected
+                                    ? isSlate
+                                      ? "border-indigo-400 bg-indigo-600/30 text-white ring-2 ring-indigo-400/60"
+                                      : "border-indigo-600 bg-indigo-50 text-indigo-950 ring-2 ring-indigo-300"
+                                    : isSlate
+                                    ? "border-slate-700 bg-slate-800/80 text-slate-100 hover:border-indigo-500/70 hover:bg-slate-800"
+                                    : "border-slate-200 bg-white text-slate-900 hover:border-indigo-300 hover:bg-indigo-50/40"
+                                }`}
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition ${
+                                    isSelected
+                                      ? "border-indigo-600 bg-indigo-600"
+                                      : isSlate
+                                      ? "border-slate-500 bg-slate-900"
+                                      : "border-slate-300 bg-white"
+                                  }`}
+                                >
+                                  {isSelected && (
+                                    <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                                  )}
+                                </span>
+                                <span className="min-w-0 flex-1 break-words not-italic">
+                                  {choice.includes("$") ? (
+                                    <SaLatexMath
+                                      content={sanitizeLatexForSaMath(choice)}
+                                    />
+                                  ) : /\\[a-zA-Z]+/.test(choice) ? (
+                                    <SaLatexMath
+                                      content={sanitizeLatexForSaMath(
+                                        "$" + choice + "$"
+                                      )}
+                                    />
+                                  ) : (
+                                    choice
+                                  )}
+                                </span>
+                              </button>
+                            );
+                          }
+                        )}
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={!getSerializedFadedInput()}
+                        className="w-full inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                      >
+                        Check Step
+                      </button>
+                    </div>
+                  ) : activeFadedUiInputType === "multi_select_chips" ? (
                     <div
                       className="space-y-2.5"
                       data-testid="faded-widget-multi-select-chips"
@@ -6959,8 +7114,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       }`}
                     >
                       <p className="font-medium">
-                        Not quite. Check the modelled steps on the left and
-                        apply the rule to complete the equation.
+                        {hasFadedChoices
+                          ? "Not quite. Check the modelled step on the left, then select the matching classification."
+                          : "Not quite. Check the modelled steps on the left and apply the rule to complete the equation."}
                       </p>
                     </div>
                   )}
