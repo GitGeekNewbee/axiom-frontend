@@ -22,6 +22,7 @@ import {
   formatSaDateLabel,
   formatSaNumber,
   getTodaySastIso,
+  type KpCountMap,
   type PackQuestionItem,
   toSaDecimalText,
 } from "../../lib/teacherApi";
@@ -35,6 +36,9 @@ interface PrintStudioTabProps {
 
 type StudioMode = "NOTES" | "WORKSHEET_MEMO" | "PRESENTER";
 type PrintScope = "BOTH" | "WORKSHEET" | "MEMO";
+type KpLevel = 1 | 2 | 3 | 4;
+
+const KP_LEVELS: readonly KpLevel[] = [1, 2, 3, 4];
 
 const KP_LABELS: Record<number, string> = {
   1: "KP 1 — Foundational / Numerical",
@@ -42,6 +46,36 @@ const KP_LABELS: Record<number, string> = {
   3: "KP 3 — Signed Coefficients / Scope",
   4: "KP 4 — Multi-Step Synthesis",
 };
+
+const KP_SECTION_TITLES: Record<number, string> = {
+  1: "KP 1: Foundational / Numerical",
+  2: "KP 2: Symbolic / Algebraic",
+  3: "KP 3: Signed Coefficients / Scope",
+  4: "KP 4: Multi-Step Synthesis",
+};
+
+const KP_INPUT_META: { level: KpLevel; shortLabel: string }[] = [
+  { level: 1, shortLabel: "Foundational" },
+  { level: 2, shortLabel: "Symbolic" },
+  { level: 3, shortLabel: "Signed / Scope" },
+  { level: 4, shortLabel: "Synthesis" },
+];
+
+const KP_PRESETS: { label: string; counts: KpCountMap }[] = [
+  { label: "Levelled Mix (2-2-2-2)", counts: { 1: 2, 2: 2, 3: 2, 4: 2 } },
+  { label: "Test Pack (4-4-4-4)", counts: { 1: 4, 2: 4, 3: 4, 4: 4 } },
+  { label: "Reset to KP 1 (6)", counts: { 1: 6, 2: 0, 3: 0, 4: 0 } },
+];
+
+function buildDefaultKpCounts(kp: number): KpCountMap {
+  const clamped = kp >= 1 && kp <= 4 ? Math.round(kp) : 1;
+  return {
+    1: clamped === 1 ? 6 : 0,
+    2: clamped === 2 ? 6 : 0,
+    3: clamped === 3 ? 6 : 0,
+    4: clamped === 4 ? 6 : 0,
+  };
+}
 
 function formatCalculatorPolicy(policy?: string | null): string {
   if (!policy) return "Teacher Discretion";
@@ -55,24 +89,69 @@ function formatCalculatorPolicy(policy?: string | null): string {
   return policy;
 }
 
+const MATH_OR_LATEX_SYMBOL_RE = /[\\^_{}=+*/<>√△∠≡°$]/;
+const TRAILING_GEOMETRIC_REASON_RE =
+  /\s+(?:\([^()]*[A-Za-z∠△≡∥⊥][^()]*\)|\[[^[\]]*[A-Za-z∠△≡∥⊥][^[\]]*\])$/;
+
+function isRawJsonAnswer(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    trimmed.startsWith("[{") ||
+    trimmed.includes('"row_id":') ||
+    /"row_id"\s*:/.test(trimmed)
+  );
+}
+
+function isPlainTextAnswer(text: string): boolean {
+  const cleaned = text.trim();
+  if (!cleaned) return true;
+  if (MATH_OR_LATEX_SYMBOL_RE.test(cleaned)) return false;
+  if (/\d/.test(cleaned)) return false;
+  // Distinguish algebraic subtraction/negation ("a - b", "-x") from hyphenated words ("Non-Real")
+  if (/(?:^|\s)-\s*[A-Za-z]|\s-\s/.test(cleaned)) return false;
+  return true;
+}
+
+function isMcqQuestion(q: PackQuestionItem): boolean {
+  return (
+    q.ui_input_type === "single_select_mcq" &&
+    Boolean(q.mc_options && q.mc_options.length > 0)
+  );
+}
+
+function shouldShowMcqOptionBadge(q: PackQuestionItem): boolean {
+  return (
+    q.ui_input_type === "single_select_mcq" &&
+    Boolean(q.correct_option_id && q.correct_option_id.trim())
+  );
+}
+
 function wrapIfLatex(text: string): string {
   const cleaned = toSaDecimalText(text.trim());
   if (!cleaned) return "";
   if (cleaned.includes("$")) return cleaned;
 
-  // Plain English text without LaTeX commands or math tokens
-  if (!cleaned.includes("\\") && !/[=<>^_{}\d+\-*/°]/.test(cleaned)) {
+  // Plain-English answers without LaTeX commands or math symbols stay upright plain text
+  if (isPlainTextAnswer(cleaned)) {
     return cleaned;
   }
 
   // Keep trailing same-line geometric reason outside KaTeX so spaces are preserved
   const trailingReasonMatch = cleaned.match(
-    /^(.+?)\s+(\([^()\\]*[A-Za-z]{3,}[^()\\]*\))$/
+    /^(.+?)\s+(\([^()\\+=*/]*[A-Za-z∠△≡∥⊥][^()\\+=*/]*\)|\[[^[\]\\+=*/]*[A-Za-z∠△≡∥⊥][^[\]\\+=*/]*\])$/
   );
   if (trailingReasonMatch && !cleaned.includes("\\text")) {
     const mathPart = trailingReasonMatch[1].trim();
     const reasonPart = trailingReasonMatch[2].trim();
-    if (mathPart && /[=<>^_{}\d\\°]/.test(mathPart)) {
+    const reasonInner = reasonPart.slice(1, -1).trim();
+    const looksLikeReason =
+      /[∠△≡∥⊥]/.test(reasonInner) || /[A-Za-z]{2,}/.test(reasonInner);
+    if (
+      mathPart &&
+      looksLikeReason &&
+      !/[+\-*/=<>]$/.test(mathPart) &&
+      /[=<>^_{}\d\\°]/.test(mathPart)
+    ) {
       return `$${mathPart}$ ${reasonPart}`;
     }
   }
@@ -87,6 +166,98 @@ function wrapIfLatex(text: string): string {
   }
 
   return `$${cleaned}$`;
+}
+
+interface PreparedMemoAnswer {
+  isFallbackNote: boolean;
+  answerText: string;
+  isPlainText: boolean;
+  reasonText: string | null;
+  showOptionBadge: boolean;
+  optionId: string | null;
+}
+
+function prepareMemoFinalAnswer(
+  q: PackQuestionItem
+): PreparedMemoAnswer | null {
+  const showOptionBadge = shouldShowMcqOptionBadge(q);
+  const rawAnswer = (
+    q.canonical_answer_sa_latex ||
+    (q.ui_input_type === "single_select_mcq"
+      ? q.correct_option_label || q.correct_option_id
+      : q.canonical_answers[0]) ||
+    ""
+  ).trim();
+
+  if (!rawAnswer) return null;
+
+  if (isRawJsonAnswer(rawAnswer)) {
+    return {
+      isFallbackNote: true,
+      answerText: "See worked steps above.",
+      isPlainText: true,
+      reasonText: null,
+      showOptionBadge: false,
+      optionId: null,
+    };
+  }
+
+  let answerText = toSaDecimalText(rawAnswer);
+  let pipeReason: string | null = null;
+  const pipeParts = answerText.split("|").map((p) => p.trim());
+  if (pipeParts.length === 2 && pipeParts[0] && pipeParts[1]) {
+    answerText = pipeParts[0];
+    const strippedPipeReason = pipeParts[1]
+      .replace(/^\((.+)\)$/, "$1")
+      .replace(/^\[(.+)\]$/, "$1")
+      .trim();
+    pipeReason = strippedPipeReason || null;
+  }
+
+  const candidateReason = (
+    pipeReason ||
+    q.expected_reason_sa ||
+    q.expected_reason_code ||
+    ""
+  )
+    .trim()
+    .replace(/^\((.+)\)$/, "$1")
+    .replace(/^\[(.+)\]$/, "$1")
+    .trim();
+
+  let reasonText: string | null = candidateReason || null;
+  if (reasonText) {
+    const normAnswer = answerText.replace(/\s+/g, " ").toLowerCase();
+    const normReason = reasonText.replace(/\s+/g, " ").toLowerCase();
+    const alreadyContainsReason =
+      normReason.length > 0 && normAnswer.includes(normReason);
+    const endsWithGeometricReason =
+      TRAILING_GEOMETRIC_REASON_RE.test(answerText);
+    if (alreadyContainsReason || endsWithGeometricReason) {
+      reasonText = null;
+    }
+  }
+
+  return {
+    isFallbackNote: false,
+    answerText,
+    isPlainText: isPlainTextAnswer(answerText),
+    reasonText,
+    showOptionBadge,
+    optionId: showOptionBadge ? q.correct_option_id?.trim() || null : null,
+  };
+}
+
+interface NumberedPackQuestion {
+  question: PackQuestionItem;
+  displayNumber: number;
+}
+
+interface KpQuestionSection {
+  kp: number;
+  letter: string;
+  title: string;
+  items: NumberedPackQuestion[];
 }
 
 function normaliseComparableMath(raw: string): string {
@@ -117,7 +288,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
   const [selectionState, setSelectionState] = useState<{
     forTargetKey: string;
     nodeId: string;
-    kp: number;
+    kpCounts: KpCountMap;
   } | null>(null);
 
   const fallbackNodeId =
@@ -132,12 +303,22 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
     !initialNodeId
       ? blueprints[0].node_id
       : rawNodeId;
-  const selectedKp =
-    selectionState && selectionState.forTargetKey === initialTargetKey
-      ? selectionState.kp
-      : initialKp;
+  const kpCounts: KpCountMap = useMemo(
+    () =>
+      selectionState && selectionState.forTargetKey === initialTargetKey
+        ? selectionState.kpCounts
+        : buildDefaultKpCounts(initialKp),
+    [selectionState, initialTargetKey, initialKp]
+  );
 
-  const [questionCount, setQuestionCount] = useState<number>(6);
+  const kp1Count = kpCounts[1];
+  const kp2Count = kpCounts[2];
+  const kp3Count = kpCounts[3];
+  const kp4Count = kpCounts[4];
+  const totalSelectedQuestions = kp1Count + kp2Count + kp3Count + kp4Count;
+  const isInvalidTotal =
+    totalSelectedQuestions <= 0 || totalSelectedQuestions > 40;
+
   const [seed, setSeed] = useState<number>(1);
   const [studioMode, setStudioMode] = useState<StudioMode>("WORKSHEET_MEMO");
   const [showMemoPreview, setShowMemoPreview] = useState<boolean>(true);
@@ -160,24 +341,41 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
     setSelectionState({
       forTargetKey: initialTargetKey,
       nodeId: nextNodeId,
-      kp: selectedKp,
+      kpCounts,
     });
     setPresenterQuestionIdx(0);
     setRevealedStepCount(0);
   };
 
-  const handleKpChange = (nextKp: number) => {
+  const handleKpCountChange = (kpLevel: KpLevel, rawValue: string) => {
+    const parsed = rawValue === "" ? 0 : Math.floor(Number(rawValue));
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(20, Math.max(0, parsed))
+      : 0;
     setSelectionState({
       forTargetKey: initialTargetKey,
       nodeId: selectedNodeId,
-      kp: nextKp,
+      kpCounts: {
+        ...kpCounts,
+        [kpLevel]: clamped,
+      },
+    });
+    setPresenterQuestionIdx(0);
+    setRevealedStepCount(0);
+  };
+
+  const handleApplyPreset = (presetCounts: KpCountMap) => {
+    setSelectionState({
+      forTargetKey: initialTargetKey,
+      nodeId: selectedNodeId,
+      kpCounts: { ...presetCounts },
     });
     setPresenterQuestionIdx(0);
     setRevealedStepCount(0);
   };
 
   useEffect(() => {
-    if (!selectedNodeId) return;
+    if (!selectedNodeId || isInvalidTotal) return;
     const controller = new AbortController();
     let cancelled = false;
 
@@ -187,8 +385,12 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
       try {
         const res = await fetchTeacherCurriculumNodePack({
           nodeId: selectedNodeId,
-          kp: selectedKp,
-          count: questionCount,
+          kpCounts: {
+            1: kp1Count,
+            2: kp2Count,
+            3: kp3Count,
+            4: kp4Count,
+          },
           seed,
           signal: controller.signal,
         });
@@ -223,7 +425,15 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
       cancelled = true;
       controller.abort();
     };
-  }, [selectedNodeId, selectedKp, questionCount, seed]);
+  }, [
+    selectedNodeId,
+    kp1Count,
+    kp2Count,
+    kp3Count,
+    kp4Count,
+    isInvalidTotal,
+    seed,
+  ]);
 
   // Restore print scope after printing
   useEffect(() => {
@@ -266,6 +476,8 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
 
   const handleRegenerateVariants = () => {
     setSeed((prev) => prev + 17);
+    setPresenterQuestionIdx(0);
+    setRevealedStepCount(0);
   };
 
   const triggerScopedPrint = useCallback((scope: PrintScope) => {
@@ -278,8 +490,84 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
     }, 60);
   }, []);
 
+  const { kpSections, orderedQuestions } = useMemo<{
+    kpSections: KpQuestionSection[];
+    orderedQuestions: NumberedPackQuestion[];
+  }>(() => {
+    const rawQuestions = pack?.questions ?? [];
+    if (rawQuestions.length === 0) {
+      return { kpSections: [], orderedQuestions: [] };
+    }
+
+    const grouped = new Map<number, PackQuestionItem[]>();
+    for (const q of rawQuestions) {
+      const level = Number.isFinite(q.cognitive_level)
+        ? q.cognitive_level
+        : pack?.kp ?? 1;
+      const bucket = grouped.get(level);
+      if (bucket) {
+        bucket.push(q);
+      } else {
+        grouped.set(level, [q]);
+      }
+    }
+
+    const orderedLevels = [
+      ...KP_LEVELS.filter((lvl) => grouped.has(lvl)),
+      ...Array.from(grouped.keys())
+        .filter((lvl) => !KP_LEVELS.includes(lvl as KpLevel))
+        .sort((a, b) => a - b),
+    ];
+
+    const sections: KpQuestionSection[] = [];
+    const flat: NumberedPackQuestion[] = [];
+    let runningNumber = 1;
+
+    orderedLevels.forEach((lvl, sectionIdx) => {
+      const bucket = grouped.get(lvl) ?? [];
+      if (bucket.length === 0) return;
+      const items: NumberedPackQuestion[] = bucket.map((question) => {
+        const entry = { question, displayNumber: runningNumber };
+        runningNumber += 1;
+        flat.push(entry);
+        return entry;
+      });
+      sections.push({
+        kp: lvl,
+        letter: String.fromCharCode(65 + sectionIdx),
+        title: KP_SECTION_TITLES[lvl] ?? `KP ${lvl}`,
+        items,
+      });
+    });
+
+    return { kpSections: sections, orderedQuestions: flat };
+  }, [pack]);
+
+  const activeKpSummary = useMemo(() => {
+    if (kpSections.length > 1) {
+      const parts = kpSections.map(
+        (sec) => `KP ${sec.kp} (${sec.items.length})`
+      );
+      const total = orderedQuestions.length;
+      return `${parts.join(" · ")} — ${total} ${
+        total === 1 ? "Question" : "Questions"
+      }`;
+    }
+    if (kpSections.length === 1) {
+      const onlyKp = kpSections[0].kp;
+      return KP_LABELS[onlyKp] || `KP ${onlyKp}`;
+    }
+    const fallbackKp = pack?.kp ?? 1;
+    return KP_LABELS[fallbackKp] || `KP ${fallbackKp}`;
+  }, [kpSections, orderedQuestions.length, pack?.kp]);
+
+  const safePresenterIdx =
+    orderedQuestions.length > 0
+      ? Math.min(presenterQuestionIdx, orderedQuestions.length - 1)
+      : 0;
+
   const currentPresenterQuestion: PackQuestionItem | null =
-    pack?.questions[presenterQuestionIdx] ?? pack?.questions[0] ?? null;
+    orderedQuestions[safePresenterIdx]?.question ?? null;
 
   const effectivePresenterSource: "WORKED_EXAMPLE" | "QUESTIONS" =
     presenterSource === "WORKED_EXAMPLE" && Boolean(pack?.worked_example)
@@ -291,11 +579,14 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
       const we = pack.worked_example;
       const list = we.modelled_steps.map((s) => ({
         latex: wrapIfLatex(s.step_latex),
+        isPlainText: isPlainTextAnswer(s.step_latex),
         explanation: s.explanation_short,
       }));
       if (we.faded_step_canonical_answer) {
+        const ans = toSaDecimalText(we.faded_step_canonical_answer.trim());
         list.push({
-          latex: wrapIfLatex(we.faded_step_canonical_answer),
+          latex: isPlainTextAnswer(ans) ? ans : wrapIfLatex(ans),
+          isPlainText: isPlainTextAnswer(ans),
           explanation: "Final Answer",
         });
       }
@@ -303,42 +594,58 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
     }
     if (!currentPresenterQuestion) return [];
     const rawSteps = currentPresenterQuestion.solution_steps_sa_latex;
-    const steps = rawSteps.map((stepTex, idx) => ({
-      latex: wrapIfLatex(stepTex),
-      explanation: `Step ${idx + 1}`,
-    }));
+    const steps = rawSteps.map((stepTex, idx) => {
+      const trimmed = toSaDecimalText(stepTex.trim());
+      const plain = isPlainTextAnswer(trimmed);
+      return {
+        latex: plain ? trimmed : wrapIfLatex(trimmed),
+        isPlainText: plain,
+        explanation: `Step ${idx + 1}`,
+      };
+    });
 
-    const finalRaw = (
-      currentPresenterQuestion.canonical_answer_sa_latex ||
-      currentPresenterQuestion.correct_option_label ||
-      currentPresenterQuestion.correct_option_id ||
-      ""
-    ).trim();
+    const preparedAnswer = prepareMemoFinalAnswer(currentPresenterQuestion);
+    if (!preparedAnswer) return steps;
+
+    if (preparedAnswer.isFallbackNote) {
+      if (rawSteps.length === 0) {
+        steps.push({
+          latex: preparedAnswer.answerText,
+          isPlainText: true,
+          explanation: "Final Answer",
+        });
+      }
+      return steps;
+    }
+
     const lastStepNorm =
       rawSteps.length > 0
         ? normaliseComparableMath(rawSteps[rawSteps.length - 1] || "")
         : "";
-    const finalNorm = normaliseComparableMath(finalRaw);
+    const finalNorm = normaliseComparableMath(preparedAnswer.answerText);
     const alreadyLastStep =
       Boolean(finalNorm) &&
       Boolean(lastStepNorm) &&
       (lastStepNorm === finalNorm || lastStepNorm.endsWith(`=${finalNorm}`));
 
-    if (finalRaw && !alreadyLastStep) {
+    if (!alreadyLastStep) {
       const optionPrefix =
-        currentPresenterQuestion.correct_option_id &&
-        !finalRaw
+        preparedAnswer.showOptionBadge &&
+        preparedAnswer.optionId &&
+        !preparedAnswer.answerText
           .toLowerCase()
-          .startsWith(`option ${currentPresenterQuestion.correct_option_id.toLowerCase()}`)
-          ? `Option ${currentPresenterQuestion.correct_option_id}: `
+          .startsWith(`option ${preparedAnswer.optionId.toLowerCase()}`)
+          ? `Option ${preparedAnswer.optionId}: `
           : "";
-      const reasonText =
-        currentPresenterQuestion.expected_reason_sa ||
-        currentPresenterQuestion.expected_reason_code ||
-        "";
-      const reasonSuffix = reasonText ? ` (${reasonText})` : "";
+      const reasonSuffix = preparedAnswer.reasonText
+        ? ` (${preparedAnswer.reasonText})`
+        : "";
+      const formattedBody = preparedAnswer.isPlainText
+        ? preparedAnswer.answerText
+        : wrapIfLatex(preparedAnswer.answerText);
       steps.push({
-        latex: `${optionPrefix}${wrapIfLatex(finalRaw)}${reasonSuffix}`,
+        latex: `${optionPrefix}${formattedBody}${reasonSuffix}`,
+        isPlainText: preparedAnswer.isPlainText && !formattedBody.includes("$"),
         explanation: "Final Answer",
       });
     }
@@ -384,7 +691,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
 
     return (
       <>
-        {q.mc_options && q.mc_options.length > 0 && (
+        {isMcqQuestion(q) && q.mc_options && (
           <div
             className={`grid grid-cols-1 sm:grid-cols-2 gap-2 ${
               presenter ? "pt-1 text-base sm:text-xl" : "pl-8 pt-1 text-sm"
@@ -593,8 +900,8 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                 Board Presenter Mode (“I Do”)
               </span>
               <span className="text-xs font-semibold opacity-75">
-                Grade {pack?.grade ?? 9} · KP {selectedKp} · Seed{" "}
-                {formatSaNumber(seed)}
+                Grade {pack?.grade ?? 9} · {activeKpSummary} · Seed{" "}
+                {formatSaNumber(pack?.seed ?? seed)}
               </span>
             </div>
             <h2 className="text-lg sm:text-xl font-bold">{resolvedTitle}</h2>
@@ -629,7 +936,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                       : "opacity-75 hover:opacity-100"
                   }`}
                 >
-                  Questions ({pack?.questions.length ?? 0})
+                  Questions ({orderedQuestions.length})
                 </button>
               </div>
             )}
@@ -691,14 +998,24 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
           ) : currentPresenterQuestion ? (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-bold text-indigo-600 dark:text-indigo-400">
-                  Question {presenterQuestionIdx + 1} of{" "}
-                  {pack?.questions.length ?? 0}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-bold text-indigo-600 dark:text-indigo-400">
+                    Question {safePresenterIdx + 1} of {orderedQuestions.length}
+                  </span>
+                  <span
+                    className={`rounded-full border px-2.5 py-0.5 text-xs font-bold ${
+                      darkBoard
+                        ? "border-indigo-700 bg-indigo-900/70 text-indigo-200"
+                        : "border-indigo-200 bg-indigo-100 text-indigo-800"
+                    }`}
+                  >
+                    KP {currentPresenterQuestion.cognitive_level}
+                  </span>
+                </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={presenterQuestionIdx <= 0}
+                    disabled={safePresenterIdx <= 0}
                     onClick={() => {
                       setPresenterQuestionIdx((i) => Math.max(0, i - 1));
                       setRevealedStepCount(0);
@@ -709,11 +1026,11 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={
-                      !pack || presenterQuestionIdx >= pack.questions.length - 1
-                    }
+                    disabled={safePresenterIdx >= orderedQuestions.length - 1}
                     onClick={() => {
-                      setPresenterQuestionIdx((i) => i + 1);
+                      setPresenterQuestionIdx((i) =>
+                        Math.min(orderedQuestions.length - 1, i + 1)
+                      );
                       setRevealedStepCount(0);
                     }}
                     className="rounded-lg border border-current/20 px-3 py-1 text-xs font-semibold disabled:opacity-35 cursor-pointer"
@@ -801,9 +1118,15 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                     </p>
                   )}
                   <div className="overflow-x-auto">
-                    <SaLatexMath
-                      content={sanitizeLatexForSaMath(step.latex)}
-                    />
+                    {step.isPlainText ? (
+                      <span className="font-semibold not-italic">
+                        {step.latex}
+                      </span>
+                    ) : (
+                      <SaLatexMath
+                        content={sanitizeLatexForSaMath(step.latex)}
+                      />
+                    )}
                   </div>
                 </li>
               ))}
@@ -818,11 +1141,12 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
     <div className="space-y-5">
       {/* Studio Configuration Toolbar (Hidden on Print) */}
       <div
-        className={`no-print rounded-2xl border p-4 sm:p-5 shadow-2xs space-y-4 min-w-0 ${cardSurface}`}
+        className={`no-print rounded-2xl border p-4 sm:p-5 shadow-2xs space-y-4 min-w-0 max-w-full ${cardSurface}`}
       >
-        <div className="flex flex-wrap items-end gap-3 min-w-0">
+        {/* Row 1: Topic + Seed + Regenerate Variants */}
+        <div className="flex flex-wrap items-end gap-3 min-w-0 max-w-full">
           {/* Blueprint Node Selector Grouped by CAPS Topic / Term */}
-          <label className="min-w-0 flex-1 basis-[260px] block space-y-1 text-xs font-semibold">
+          <label className="min-w-0 flex-1 basis-[280px] block space-y-1 text-xs font-semibold">
             <span className={mutedText}>CAPS Topic (Grade 9 Spine)</span>
             <select
               value={selectedNodeId}
@@ -859,46 +1183,6 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
             </select>
           </label>
 
-          {/* KP Selector */}
-          <label className="min-w-0 flex-1 basis-[210px] sm:max-w-[280px] block space-y-1 text-xs font-semibold">
-            <span className={mutedText}>Knowledge Point (KP 1–4)</span>
-            <select
-              value={selectedKp}
-              onChange={(e) => handleKpChange(Number(e.target.value))}
-              className={`w-full min-w-0 truncate rounded-lg border px-2.5 py-2 text-xs font-medium focus:border-indigo-500 focus:outline-hidden ${
-                isSlate
-                  ? "border-slate-700 bg-slate-800 text-slate-100"
-                  : "border-slate-300 bg-white text-slate-900"
-              }`}
-            >
-              {[1, 2, 3, 4].map((kp) => (
-                <option key={kp} value={kp}>
-                  {KP_LABELS[kp]}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          {/* Question Count (1-12) */}
-          <label className="w-24 shrink-0 block space-y-1 text-xs font-semibold">
-            <span className={mutedText}>Count</span>
-            <input
-              type="number"
-              min={1}
-              max={12}
-              value={questionCount}
-              onChange={(e) => {
-                const val = Math.min(12, Math.max(1, Number(e.target.value) || 1));
-                setQuestionCount(val);
-              }}
-              className={`w-full rounded-lg border px-2.5 py-2 text-xs font-mono focus:border-indigo-500 focus:outline-hidden ${
-                isSlate
-                  ? "border-slate-700 bg-slate-800 text-slate-100"
-                  : "border-slate-300 bg-white text-slate-900"
-              }`}
-            />
-          </label>
-
           {/* Seed Input */}
           <label className="w-24 shrink-0 block space-y-1 text-xs font-semibold">
             <span className={mutedText}>Seed</span>
@@ -906,7 +1190,11 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
               type="number"
               min={1}
               value={seed}
-              onChange={(e) => setSeed(Math.max(1, Number(e.target.value) || 1))}
+              onChange={(e) => {
+                setSeed(Math.max(1, Number(e.target.value) || 1));
+                setPresenterQuestionIdx(0);
+                setRevealedStepCount(0);
+              }}
               className={`w-full rounded-lg border px-2.5 py-2 text-xs font-mono focus:border-indigo-500 focus:outline-hidden ${
                 isSlate
                   ? "border-slate-700 bg-slate-800 text-slate-100"
@@ -927,8 +1215,103 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
           </div>
         </div>
 
+        {/* Row 2: Multi-KP Question Mix Controls */}
+        <div
+          className={`rounded-xl border p-3 space-y-2.5 min-w-0 max-w-full ${
+            isSlate
+              ? "border-slate-700/80 bg-slate-800/60"
+              : "border-slate-200 bg-slate-50/80"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0 max-w-full">
+            <span className="text-xs font-bold">
+              Question Mix by KP (Max 40)
+            </span>
+            <span
+              className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap ${
+                totalSelectedQuestions === 0
+                  ? isSlate
+                    ? "border-amber-700 bg-amber-950/60 text-amber-200"
+                    : "border-amber-300 bg-amber-50 text-amber-800"
+                  : totalSelectedQuestions > 40
+                  ? isSlate
+                    ? "border-rose-700 bg-rose-950/60 text-rose-200"
+                    : "border-rose-300 bg-rose-50 text-rose-800"
+                  : isSlate
+                  ? "border-indigo-700 bg-indigo-950/60 text-indigo-200"
+                  : "border-indigo-200 bg-indigo-50 text-indigo-800"
+              }`}
+            >
+              Total: {totalSelectedQuestions} / 40 questions
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-end gap-2.5 min-w-0 max-w-full">
+            {KP_INPUT_META.map(({ level, shortLabel }) => (
+              <label
+                key={level}
+                className="min-w-0 flex-1 basis-[120px] max-w-[170px] block space-y-1 text-xs font-semibold"
+              >
+                <span className="block truncate">
+                  <span>KP {level}</span>{" "}
+                  <span className={`font-normal ${mutedText}`}>
+                    ({shortLabel})
+                  </span>
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={20}
+                  value={kpCounts[level]}
+                  onChange={(e) => handleKpCountChange(level, e.target.value)}
+                  className={`w-full rounded-lg border px-2.5 py-1.5 text-xs font-mono focus:border-indigo-500 focus:outline-hidden ${
+                    isSlate
+                      ? "border-slate-700 bg-slate-900 text-slate-100"
+                      : "border-slate-300 bg-white text-slate-900"
+                  }`}
+                />
+              </label>
+            ))}
+
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full pt-1">
+              {KP_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => handleApplyPreset(preset.counts)}
+                  className={`whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                    isSlate
+                      ? "border-slate-600 bg-slate-900 text-slate-200 hover:border-indigo-400 hover:text-white"
+                      : "border-slate-300 bg-white text-slate-700 hover:border-indigo-400 hover:bg-indigo-50/50 hover:text-slate-950"
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {isInvalidTotal && (
+            <p
+              className={`text-xs font-medium ${
+                totalSelectedQuestions > 40
+                  ? isSlate
+                    ? "text-rose-300"
+                    : "text-rose-700"
+                  : isSlate
+                  ? "text-amber-300"
+                  : "text-amber-800"
+              }`}
+            >
+              {totalSelectedQuestions === 0
+                ? "Please choose between 1 and 40 questions total to generate a worksheet and teacher memo."
+                : `You have selected ${totalSelectedQuestions} questions. Please choose between 1 and 40 questions total to generate a worksheet and teacher memo.`}
+            </p>
+          )}
+        </div>
+
         {/* Mode Switcher + Print Actions */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-current/10 pt-3 min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-current/10 pt-3 min-w-0 max-w-full">
           <div
             className={`flex flex-wrap items-center gap-1 rounded-xl border p-1 min-w-0 max-w-full ${
               isSlate
@@ -978,7 +1361,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
           )}
 
           {studioMode === "WORKSHEET_MEMO" && (
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
               <label className="inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer whitespace-nowrap mr-1">
                 <input
                   type="checkbox"
@@ -991,7 +1374,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
 
               <button
                 type="button"
-                disabled={!pack || pack.questions.length === 0}
+                disabled={isInvalidTotal || !pack || orderedQuestions.length === 0}
                 onClick={() => triggerScopedPrint("WORKSHEET")}
                 className={`whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition cursor-pointer disabled:opacity-40 ${
                   isSlate
@@ -1003,7 +1386,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
               </button>
               <button
                 type="button"
-                disabled={!pack || pack.questions.length === 0}
+                disabled={isInvalidTotal || !pack || orderedQuestions.length === 0}
                 onClick={() => triggerScopedPrint("MEMO")}
                 className={`whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition cursor-pointer disabled:opacity-40 ${
                   isSlate
@@ -1015,7 +1398,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
               </button>
               <button
                 type="button"
-                disabled={!pack || pack.questions.length === 0}
+                disabled={isInvalidTotal || !pack || orderedQuestions.length === 0}
                 onClick={() => triggerScopedPrint("BOTH")}
                 className="whitespace-nowrap rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 cursor-pointer disabled:opacity-40"
               >
@@ -1026,7 +1409,19 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
         </div>
       </div>
 
-      {loading ? (
+      {isInvalidTotal && studioMode !== "NOTES" ? (
+        <div
+          className={`no-print rounded-2xl border p-8 text-center text-sm space-y-2 ${cardSurface}`}
+        >
+          <p className="font-semibold">
+            Choose between 1 and 40 questions total
+          </p>
+          <p className={`text-xs ${mutedText}`}>
+            Adjust the KP 1–4 question counts above or pick a quick preset to
+            load your worksheet, teacher memo, and board presenter questions.
+          </p>
+        </div>
+      ) : !isInvalidTotal && loading ? (
         <div
           className={`no-print rounded-2xl border p-12 text-center text-sm ${cardSurface} ${mutedText}`}
         >
@@ -1108,10 +1503,12 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                   Classroom Worksheet: {resolvedTitle}
                 </h1>
                 <p className="mt-0.5 text-xs text-slate-600">
-                  {KP_LABELS[pack.kp] || `KP ${pack.kp}`} · Show all working
-                  clearly with one equals sign per line. Use decimal commas
-                  (e.g. 3,5) and state geometric reasons on the same line where
-                  applicable.
+                  <span className="font-semibold text-slate-800">
+                    {activeKpSummary}
+                  </span>{" "}
+                  · Show all working clearly with one equals sign per line. Use
+                  decimal commas (e.g. 3,5) and state geometric reasons on the
+                  same line where applicable.
                 </p>
               </div>
 
@@ -1124,49 +1521,69 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
               </div>
             </header>
 
-            {pack.questions.length === 0 ? (
+            {orderedQuestions.length === 0 ? (
               <p className="text-sm text-slate-500 py-6 text-center">
-                No worksheet questions generated for this topic and KP.
+                No worksheet questions generated for this topic and KP mix.
               </p>
             ) : (
-              <ol className="space-y-6">
-                {pack.questions.map((q, idx) => (
-                  <li
-                    key={`ws-${q.seed}-${idx}`}
-                    className="print-question-item print-avoid-break rounded-xl border border-slate-200 p-4 space-y-3"
-                  >
-                    <div className="flex items-start gap-2.5">
-                      <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-slate-400 text-xs font-bold text-slate-900">
-                        {idx + 1}
-                      </span>
-                      <div className="min-w-0 flex-1 text-sm sm:text-base text-slate-950">
-                        <RichMarkdownPrompt
-                          content={q.prompt_sa_latex}
-                          dark={false}
-                        />
-                      </div>
-                    </div>
-
-                    {renderQuestionDiagram(q)}
-
-                    {renderQuestionStructuredPrompt(q, {
-                      dark: false,
-                      presenter: false,
-                    })}
-
-                    {/* Bookwork space */}
-                    {!q.statement_reason_spec && (
-                      <div className="pl-8 pt-2 space-y-4" aria-hidden="true">
-                        <div className="border-b border-dashed border-slate-300 h-5" />
-                        <div className="border-b border-dashed border-slate-300 h-5" />
-                        {!(q.mc_options && q.mc_options.length > 0) && (
-                          <div className="border-b border-dashed border-slate-300 h-5" />
-                        )}
-                      </div>
+              <div className="space-y-6">
+                {kpSections.map((section) => (
+                  <div key={`ws-section-${section.kp}`} className="space-y-4">
+                    {kpSections.length > 1 && (
+                      <h2
+                        style={{
+                          breakAfter: "avoid",
+                          pageBreakAfter: "avoid",
+                        }}
+                        className="break-after-avoid border-b border-slate-300 pb-1.5 pt-1 text-sm font-bold text-slate-800"
+                      >
+                        Section {section.letter} — {section.title}
+                      </h2>
                     )}
-                  </li>
+                    <ol className="space-y-6">
+                      {section.items.map(({ question: q, displayNumber }) => (
+                        <li
+                          key={`ws-${q.cognitive_level}-${q.seed}-${displayNumber}`}
+                          className="print-question-item print-avoid-break rounded-xl border border-slate-200 p-4 space-y-3"
+                        >
+                          <div className="flex items-start gap-2.5">
+                            <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-slate-400 text-xs font-bold text-slate-900">
+                              {displayNumber}
+                            </span>
+                            <div className="min-w-0 flex-1 text-sm sm:text-base text-slate-950">
+                              <RichMarkdownPrompt
+                                content={q.prompt_sa_latex}
+                                dark={false}
+                              />
+                            </div>
+                          </div>
+
+                          {renderQuestionDiagram(q)}
+
+                          {renderQuestionStructuredPrompt(q, {
+                            dark: false,
+                            presenter: false,
+                          })}
+
+                          {/* Bookwork / working space */}
+                          {!q.statement_reason_spec && (
+                            <div
+                              className="pl-8 pt-2 space-y-4"
+                              aria-hidden="true"
+                            >
+                              <div className="border-b border-dashed border-slate-300 h-5" />
+                              <div className="border-b border-dashed border-slate-300 h-5" />
+                              {!isMcqQuestion(q) && (
+                                <div className="border-b border-dashed border-slate-300 h-5" />
+                              )}
+                            </div>
+                          )}
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
                 ))}
-              </ol>
+              </div>
             )}
           </article>
 
@@ -1187,87 +1604,126 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                     Harvest Combined School · Teacher Memo / Worked Solutions
                   </span>
                   <span>
-                    Grade {pack.grade} · KP {pack.kp} · Seed{" "}
-                    {formatSaNumber(pack.seed)}
+                    Grade {pack.grade} · Seed {formatSaNumber(pack.seed)}
                   </span>
                 </div>
                 <h1 className="text-xl sm:text-2xl font-bold text-slate-950">
                   Memorandum: {resolvedTitle}
                 </h1>
                 <p className="text-xs text-slate-600">
-                  For teacher use only. Steps follow South African CAPS
+                  <span className="font-semibold text-slate-800">
+                    {activeKpSummary}
+                  </span>{" "}
+                  · For teacher use only. Steps follow South African CAPS
                   formatting (single equals sign per line, decimal commas, and
                   same-line geometric reasons).
                 </p>
               </header>
 
-              <ol className="space-y-4">
-                {pack.questions.map((q, idx) => {
-                  const reasonDisplay =
-                    q.expected_reason_sa || q.expected_reason_code || null;
-                  const finalAnswerDisplay =
-                    q.canonical_answer_sa_latex ||
-                    q.correct_option_label ||
-                    q.correct_option_id ||
-                    null;
+              <div className="space-y-5">
+                {kpSections.map((section) => (
+                  <div key={`memo-section-${section.kp}`} className="space-y-3.5">
+                    {kpSections.length > 1 && (
+                      <h2
+                        style={{
+                          breakAfter: "avoid",
+                          pageBreakAfter: "avoid",
+                        }}
+                        className="break-after-avoid border-b border-slate-300 pb-1.5 pt-1 text-sm font-bold text-slate-800"
+                      >
+                        Section {section.letter} — {section.title}
+                      </h2>
+                    )}
+                    <ol className="space-y-4">
+                      {section.items.map(({ question: q, displayNumber }) => {
+                        const preparedAnswer = prepareMemoFinalAnswer(q);
 
-                  return (
-                    <li
-                      key={`memo-${q.seed}-${idx}`}
-                      className="print-question-item print-avoid-break rounded-xl border border-slate-200 p-4 space-y-2.5"
-                    >
-                      <div className="flex items-start gap-2.5">
-                        <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-900 text-xs font-bold text-white">
-                          {idx + 1}
-                        </span>
-                        <div className="min-w-0 flex-1 space-y-2">
-                          <div className="text-xs text-slate-600">
-                            <RichMarkdownPrompt
-                              content={q.prompt_sa_latex}
-                              dark={false}
-                            />
-                          </div>
-
-                          {q.solution_steps_sa_latex.length > 0 && (
-                            <div className="space-y-1 rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-sm">
-                              {q.solution_steps_sa_latex.map((step, sIdx) => (
-                                <div key={sIdx} className="leading-relaxed">
-                                  <SaLatexMath
-                                    content={sanitizeLatexForSaMath(
-                                      wrapIfLatex(step)
-                                    )}
+                        return (
+                          <li
+                            key={`memo-${q.cognitive_level}-${q.seed}-${displayNumber}`}
+                            className="print-question-item print-avoid-break rounded-xl border border-slate-200 p-4 space-y-2.5"
+                          >
+                            <div className="flex items-start gap-2.5">
+                              <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-900 text-xs font-bold text-white">
+                                {displayNumber}
+                              </span>
+                              <div className="min-w-0 flex-1 space-y-2">
+                                <div className="text-xs text-slate-600">
+                                  <RichMarkdownPrompt
+                                    content={q.prompt_sa_latex}
+                                    dark={false}
                                   />
                                 </div>
-                              ))}
-                            </div>
-                          )}
 
-                          {finalAnswerDisplay && (
-                            <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-slate-950 pt-0.5">
-                              <span>Final Answer:</span>
-                              {q.correct_option_id && (
-                                <span className="rounded bg-slate-100 border border-slate-300 px-1.5 py-0.5 text-xs font-bold">
-                                  Option {q.correct_option_id}
-                                </span>
-                              )}
-                              <SaLatexMath
-                                content={sanitizeLatexForSaMath(
-                                  wrapIfLatex(finalAnswerDisplay)
+                                {q.solution_steps_sa_latex.length > 0 && (
+                                  <div className="space-y-1 rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-sm">
+                                    {q.solution_steps_sa_latex.map(
+                                      (step, sIdx) => {
+                                        const cleanedStep = toSaDecimalText(
+                                          step.trim()
+                                        );
+                                        const plainStep =
+                                          isPlainTextAnswer(cleanedStep);
+                                        return (
+                                          <div
+                                            key={sIdx}
+                                            className="leading-relaxed"
+                                          >
+                                            {plainStep ? (
+                                              <span className="font-medium not-italic">
+                                                {cleanedStep}
+                                              </span>
+                                            ) : (
+                                              <SaLatexMath
+                                                content={sanitizeLatexForSaMath(
+                                                  wrapIfLatex(cleanedStep)
+                                                )}
+                                              />
+                                            )}
+                                          </div>
+                                        );
+                                      }
+                                    )}
+                                  </div>
                                 )}
-                              />
-                              {reasonDisplay && (
-                                <span className="font-normal text-xs text-slate-700">
-                                  ({reasonDisplay})
-                                </span>
-                              )}
+
+                                {preparedAnswer && (
+                                  <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-slate-950 pt-0.5">
+                                    <span>Final Answer:</span>
+                                    {preparedAnswer.showOptionBadge &&
+                                      preparedAnswer.optionId && (
+                                        <span className="rounded bg-slate-100 border border-slate-300 px-1.5 py-0.5 text-xs font-bold">
+                                          Option {preparedAnswer.optionId}
+                                        </span>
+                                      )}
+                                    {preparedAnswer.isFallbackNote ||
+                                    preparedAnswer.isPlainText ? (
+                                      <span className="font-semibold not-italic text-slate-950">
+                                        {preparedAnswer.answerText}
+                                      </span>
+                                    ) : (
+                                      <SaLatexMath
+                                        content={sanitizeLatexForSaMath(
+                                          wrapIfLatex(preparedAnswer.answerText)
+                                        )}
+                                      />
+                                    )}
+                                    {preparedAnswer.reasonText && (
+                                      <span className="font-normal text-xs text-slate-700">
+                                        ({preparedAnswer.reasonText})
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
                             </div>
-                          )}
-                        </div>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ol>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  </div>
+                ))}
+              </div>
             </article>
           )}
         </div>

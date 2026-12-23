@@ -528,6 +528,8 @@ export interface GradeOverrideResponse {
 // 6. Print Studio & Board Presenter Pack Types
 // ---------------------------------------------------------------------------
 
+export type KpCountMap = { 1: number; 2: number; 3: number; 4: number };
+
 export interface PackQuestionItem {
   index: number;
   seed: number;
@@ -560,6 +562,7 @@ export interface CurriculumNodePackResponse {
   topic?: string | null;
   macro_strand?: string | null;
   kp: number;
+  kp_counts?: Record<string, number>;
   seed: number;
   count: number;
   working_mode?: string | null;
@@ -1240,7 +1243,7 @@ function normalisePackQuestion(
     problem_instance_id:
       asString(ws.problem_instance_id ?? memo.problem_instance_id) || null,
     cognitive_level: asNumber(
-      ws.cognitive_level ?? ws.kp ?? memo.cognitive_level ?? memo.kp,
+      ws.kp ?? memo.kp ?? ws.cognitive_level ?? memo.cognitive_level,
       kp
     ),
     prompt_sa_latex: asString(ws.prompt_sa_latex ?? ws.prompt),
@@ -1317,6 +1320,32 @@ function normaliseNodePack(
     });
   }
 
+  let kp_counts: Record<string, number> | undefined;
+  if (
+    rec.kp_counts &&
+    typeof rec.kp_counts === "object" &&
+    !Array.isArray(rec.kp_counts)
+  ) {
+    const parsedCounts: Record<string, number> = {};
+    for (const [key, val] of Object.entries(rec.kp_counts as UnknownRecord)) {
+      const n = asNullableNumber(val);
+      if (n !== null) {
+        parsedCounts[key] = n;
+      }
+    }
+    if (Object.keys(parsedCounts).length > 0) {
+      kp_counts = parsedCounts;
+    }
+  }
+  if (!kp_counts) {
+    const derivedCounts: Record<string, number> = {};
+    for (const q of questions) {
+      const key = String(q.cognitive_level);
+      derivedCounts[key] = (derivedCounts[key] ?? 0) + 1;
+    }
+    kp_counts = derivedCounts;
+  }
+
   return {
     node_id: asString(rec.node_id, nodeId),
     title: asString(rec.title ?? rec.topic_title, nodeId),
@@ -1325,6 +1354,7 @@ function normaliseNodePack(
     topic: asString(rec.topic) || null,
     macro_strand: asString(rec.macro_strand) || null,
     kp: asNumber(rec.kp ?? rec.cognitive_level, kp),
+    kp_counts,
     seed: asNumber(rec.seed, seed),
     count: asNumber(rec.count, questions.length || count),
     working_mode: asString(rec.working_mode) || null,
@@ -1463,27 +1493,48 @@ export async function updateLearnerGradeOverride(params: {
   };
 }
 
-/** 7. GET /v1/teacher/curriculum/nodes/{node_id}/pack?kp=&count=&seed= */
+/** 7. GET /v1/teacher/curriculum/nodes/{node_id}/pack?kp=&count=&seed= (or ?kp1=&kp2=&kp3=&kp4=&seed=) */
 export async function fetchTeacherCurriculumNodePack(params: {
   nodeId: string;
   kp?: number;
   count?: number;
+  kpCounts?: KpCountMap;
   seed?: number;
   signal?: AbortSignal;
 }): Promise<CurriculumNodePackResponse> {
-  const kp = Math.min(4, Math.max(1, params.kp ?? 1));
-  const count = Math.min(12, Math.max(1, params.count ?? 6));
   const seed = params.seed ?? 1;
-  const qs = new URLSearchParams({
-    kp: String(kp),
-    count: String(count),
-    seed: String(seed),
-  });
+  let kpFallback = Math.min(4, Math.max(1, params.kp ?? 1));
+  let countFallback = Math.min(12, Math.max(1, params.count ?? 6));
+  let qs: URLSearchParams;
+
+  if (params.kpCounts) {
+    const kp1 = Math.min(20, Math.max(0, Math.floor(params.kpCounts[1] || 0)));
+    const kp2 = Math.min(20, Math.max(0, Math.floor(params.kpCounts[2] || 0)));
+    const kp3 = Math.min(20, Math.max(0, Math.floor(params.kpCounts[3] || 0)));
+    const kp4 = Math.min(20, Math.max(0, Math.floor(params.kpCounts[4] || 0)));
+    const clampedCounts: KpCountMap = { 1: kp1, 2: kp2, 3: kp3, 4: kp4 };
+    kpFallback = ([1, 2, 3, 4] as const).find((k) => clampedCounts[k] > 0) ?? 1;
+    countFallback = kp1 + kp2 + kp3 + kp4;
+    qs = new URLSearchParams({
+      kp1: String(kp1),
+      kp2: String(kp2),
+      kp3: String(kp3),
+      kp4: String(kp4),
+      seed: String(seed),
+    });
+  } else {
+    qs = new URLSearchParams({
+      kp: String(kpFallback),
+      count: String(countFallback),
+      seed: String(seed),
+    });
+  }
+
   const raw = await teacherFetchJson<unknown>(
     `/v1/teacher/curriculum/nodes/${encodeURIComponent(params.nodeId)}/pack?${qs.toString()}`,
     { signal: params.signal }
   );
-  const pack = normaliseNodePack(raw, params.nodeId, kp, count, seed);
+  const pack = normaliseNodePack(raw, params.nodeId, kpFallback, countFallback, seed);
 
   // Fallback to /v1/curriculum/nodes/{node_id}/lesson if pack omitted lesson_markdown
   if (!pack.lesson_markdown) {
