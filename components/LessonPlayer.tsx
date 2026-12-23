@@ -12,6 +12,7 @@ import { EalPrompt } from "./notebook/EalToken";
 import type { WorkspaceTheme } from "./notebook/theme";
 import { getApiBaseUrl } from "../lib/api";
 import { getAuthHeaders, handleUnauthorizedResponse } from "../lib/auth";
+import { fetchTeacherGodModeAnswer } from "../lib/teacherApi";
 import type { DiagramSpec } from "../lib/geometryTypes";
 import { GeometryDiagram } from "./geometry/GeometryDiagram";
 import StatementReasonPicker, {
@@ -4709,6 +4710,8 @@ export interface LessonPlayerProps {
   ) => void;
   /** Inspector On shows node IDs, seeds and KP taxonomy; Off shows learner-friendly stages. */
   inspector?: boolean;
+  /** Production-safe Teacher God Mode (strictly authenticated teacher/admin only). */
+  teacherGodMode?: boolean;
   seed?: number;
   /** Underlined notebook heading, e.g. "Scientific Notation — Large Numbers". */
   topicTitle?: string;
@@ -4718,10 +4721,11 @@ export interface LessonPlayerProps {
   streakResetPolicy?: string | null;
   /** True if this node has a compiled blueprint lesson.md available via /v1/curriculum/nodes/{id}/lesson. */
   hasBlueprintLesson?: boolean;
-  /** Inspector God Mode actions (only surfaced when inspector=true). */
+  /** Inspector / Teacher God Mode actions (only surfaced when inspector or teacherGodMode is true). */
   onSkipQuestion?: () => void;
   onJumpToStage?: (kp: number) => void;
   onInstantMasterNode?: () => Promise<void> | void;
+  onTeacherResetSelf?: () => Promise<void> | void;
 }
 
 // Persist seen lesson intros & completed KP worked examples across transient
@@ -4762,6 +4766,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   onProblemCompleted,
   onSubmissionEvaluated,
   inspector = false,
+  teacherGodMode = false,
   seed,
   topicTitle: topicTitleProp,
   calculatorPolicy: calculatorPolicyProp,
@@ -4770,6 +4775,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   onSkipQuestion,
   onJumpToStage,
   onInstantMasterNode,
+  onTeacherResetSelf,
 }) => {
   const isSlate = theme === "slate";
   const effectiveKpTarget =
@@ -4856,7 +4862,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   >(hasWorkedExample && kpQuestionsCompleted > 0 ? "CORRECT" : "IDLE");
 
   const [isAutoFilling, setIsAutoFilling] = useState(false);
+  const [isRevealingAnswer, setIsRevealingAnswer] = useState(false);
   const [isMasteringNode, setIsMasteringNode] = useState(false);
+  const [isResettingSandbox, setIsResettingSandbox] = useState(false);
   const [godModeNotice, setGodModeNotice] = useState<string | null>(null);
 
   const [practiceInput, setPracticeInput] = useState("");
@@ -5568,31 +5576,38 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     if (!bundle.problem_instance_id) return;
     setIsAutoFilling(true);
     try {
-      const resolvedApiBase = apiBaseUrl || getApiBaseUrl();
-      const res = await fetch(
-        `${resolvedApiBase}/v1/practice/inspector/answer?problem_instance_id=${encodeURIComponent(
-          bundle.problem_instance_id
-        )}`,
-        {
-          method: "GET",
-          headers: getAuthHeaders({ Accept: "application/json" }),
-          cache: "no-store",
-        }
-      );
-      if (handleUnauthorizedResponse(res.status)) {
-        return;
-      }
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
-      const data: {
+      let data: {
         ui_input_type?: string;
         canonical_answers: string[];
         raw_input: string;
         correct_option_id?: string | null;
         correct_option_label?: string | null;
         expected_reason_code?: string | null;
-      } = await res.json();
+      };
+      if (teacherGodMode) {
+        data = await fetchTeacherGodModeAnswer({
+          problemInstanceId: bundle.problem_instance_id,
+        });
+      } else {
+        const resolvedApiBase = apiBaseUrl || getApiBaseUrl();
+        const res = await fetch(
+          `${resolvedApiBase}/v1/practice/inspector/answer?problem_instance_id=${encodeURIComponent(
+            bundle.problem_instance_id
+          )}`,
+          {
+            method: "GET",
+            headers: getAuthHeaders({ Accept: "application/json" }),
+            cache: "no-store",
+          }
+        );
+        if (handleUnauthorizedResponse(res.status)) {
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        data = await res.json();
+      }
 
       let filledDisplay = formatSaDecimalInput(data.raw_input || "");
       if (uiInputType === "multi_select_chips") {
@@ -5731,6 +5746,71 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       setGodModeNotice("Could not fetch canonical answer from backend.");
     } finally {
       setIsAutoFilling(false);
+    }
+  };
+
+  const handleRevealCanonicalAnswer = async () => {
+    if (isRevealingAnswer) return;
+    setGodModeNotice(null);
+
+    if (
+      !isPracticeStage &&
+      !isLoadingActiveExample &&
+      activeDisplayedWorkedExample
+    ) {
+      const canon = formatSaDecimalInput(
+        activeDisplayedWorkedExample.faded_step_canonical_answer
+      );
+      setGodModeNotice(`Canonical answer: ${canon}`);
+      return;
+    }
+
+    if (!bundle.problem_instance_id) {
+      setGodModeNotice("No problem instance is available for answer reveal.");
+      return;
+    }
+
+    setIsRevealingAnswer(true);
+    try {
+      const data = await fetchTeacherGodModeAnswer({
+        problemInstanceId: bundle.problem_instance_id,
+      });
+      const display =
+        data.correct_option_label ||
+        formatSaDecimalInput(
+          data.raw_input || (data.canonical_answers || []).join("; ")
+        );
+      setGodModeNotice(
+        display
+          ? `Canonical answer: ${display}`
+          : "Canonical answer returned empty."
+      );
+    } catch (err) {
+      setGodModeNotice(
+        err instanceof Error && err.message
+          ? `Could not reveal answer (${err.message}).`
+          : "Could not reveal canonical answer."
+      );
+    } finally {
+      setIsRevealingAnswer(false);
+    }
+  };
+
+  const handleTeacherResetSelfClick = async () => {
+    if (!onTeacherResetSelf || isResettingSandbox) return;
+    setIsResettingSandbox(true);
+    setGodModeNotice(null);
+    try {
+      await onTeacherResetSelf();
+      setGodModeNotice("Your educator sandbox progress has been reset.");
+    } catch (err) {
+      setGodModeNotice(
+        err instanceof Error && err.message
+          ? `Could not reset sandbox (${err.message}).`
+          : "Could not reset educator sandbox."
+      );
+    } finally {
+      setIsResettingSandbox(false);
     }
   };
 
@@ -6462,10 +6542,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           dark={isSlate}
         />
 
-        {inspector && (
+        {(inspector || teacherGodMode) && (
           <div
             data-testid="inspector-god-mode-bar"
-            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+            className={`no-print flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
               isSlate
                 ? "border-indigo-700/60 bg-slate-900/90 text-slate-200"
                 : "border-indigo-200/80 bg-indigo-50/55 text-slate-800"
@@ -6473,18 +6553,33 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           >
             <div className="flex flex-wrap items-center gap-1.5">
               <span
-                className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold tracking-wider ${
-                  isSlate
-                    ? "bg-indigo-600 text-white"
+                className={`rounded px-1.5 py-0.5 text-[10px] font-bold tracking-wide ${
+                  teacherGodMode
+                    ? "bg-amber-600 text-white"
                     : "bg-indigo-600 text-white"
                 }`}
               >
-                God Mode
+                {teacherGodMode ? "Teacher God Mode" : "God Mode"}
               </span>
               {showInspectorBar && (
                 <span className="text-[11px] font-mono text-slate-400 mr-1">
                   Seed: {seed}
                 </span>
+              )}
+
+              {teacherGodMode && (
+                <button
+                  type="button"
+                  disabled={isRevealingAnswer || isSubmitting}
+                  onClick={handleRevealCanonicalAnswer}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 ${
+                    isSlate
+                      ? "border-indigo-600 bg-indigo-950/70 text-indigo-200 hover:bg-indigo-900/80"
+                      : "border-indigo-300 bg-white text-indigo-900 hover:bg-indigo-50"
+                  }`}
+                >
+                  {isRevealingAnswer ? "Revealing..." : "Reveal Answer"}
+                </button>
               )}
 
               <button
@@ -6556,6 +6651,21 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   }`}
                 >
                   {isMasteringNode ? "Mastering..." : "Instant Master Node"}
+                </button>
+              )}
+
+              {onTeacherResetSelf && (
+                <button
+                  type="button"
+                  disabled={isResettingSandbox}
+                  onClick={handleTeacherResetSelfClick}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 ${
+                    isSlate
+                      ? "border-rose-700 bg-rose-950/70 text-rose-200 hover:bg-rose-900/80"
+                      : "border-rose-300 bg-rose-50 text-rose-900 hover:bg-rose-100"
+                  }`}
+                >
+                  {isResettingSandbox ? "Resetting..." : "Reset My Sandbox"}
                 </button>
               )}
             </div>

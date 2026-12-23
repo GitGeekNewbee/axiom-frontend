@@ -8,6 +8,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import LessonPlayer, {
   GeneratedProblemBundle,
@@ -36,6 +37,10 @@ import {
   isAuthRequired,
   isInspectorEnvEnabled,
 } from "../lib/auth";
+import {
+  isEducatorUser,
+  resetTeacherGodModeSelf,
+} from "../lib/teacherApi";
 
 function computeNextUnlockedLesson(params: {
   activeNodeId: string;
@@ -325,17 +330,23 @@ function AxiomPracticeContent() {
   const [error, setError] = useState<string | null>(null);
 
   const [inspectorMode, setInspectorMode] = useState<boolean>(false);
+  const [teacherGodMode, setTeacherGodMode] = useState<boolean>(false);
+  const [teacherResetBusy, setTeacherResetBusy] = useState<boolean>(false);
+  const [teacherResetNotice, setTeacherResetNotice] = useState<string | null>(
+    null
+  );
   const [selectedNodeId, setSelectedNodeId] = useState<string>("gr9_num_001");
   const [selectedKp, setSelectedKp] = useState<number>(1);
   const [seedInput, setSeedInput] = useState<number>(1);
 
   const learnerId = authUser ? authUser.learner_id : devLearnerId;
+  const isAuthenticatedEducator = isEducatorUser(authUser);
   const canUseInspector =
     inspectorEnvEnabled &&
-    (authUser
-      ? authUser.role === "teacher" || authUser.role === "admin"
-      : !authRequired);
-  const effectiveInspectorMode = canUseInspector && inspectorMode;
+    (authUser ? isAuthenticatedEducator : !authRequired);
+  const effectiveTeacherGodMode = isAuthenticatedEducator && teacherGodMode;
+  const effectiveInspectorMode =
+    (canUseInspector && inspectorMode) || effectiveTeacherGodMode;
   const canFetchAppData = authHydrated && (!authRequired || Boolean(authUser));
 
   const [kpMasteryProgress, setKpMasteryProgress] = useState<
@@ -444,6 +455,8 @@ function AxiomPracticeContent() {
       }
       setAuthUser(null);
       setInspectorMode(false);
+      setTeacherGodMode(false);
+      setTeacherResetNotice(null);
       setAuthNotice(
         "Your session has expired. Please sign in again with your @harvestschools.org.za Google account."
       );
@@ -1044,6 +1057,48 @@ function AxiomPracticeContent() {
     await fetchDashboard();
   };
 
+  const handleTeacherResetSelf = async () => {
+    if (!isAuthenticatedEducator || teacherResetBusy) return;
+    setTeacherResetBusy(true);
+    setTeacherResetNotice(null);
+    try {
+      const res = await resetTeacherGodModeSelf();
+      pendingCorrectKeyRef.current = null;
+      pendingResetKeyRef.current = null;
+      setKpMasteryProgress((prev) => {
+        const next: Record<string, number> = {};
+        const prefix = `${learnerId}__`;
+        for (const [k, v] of Object.entries(prev)) {
+          if (!k.startsWith(prefix)) next[k] = v;
+        }
+        return next;
+      });
+      setHighestKpByNode((prev) => {
+        const next: Record<string, number> = {};
+        const prefix = `${learnerId}__`;
+        for (const [k, v] of Object.entries(prev)) {
+          if (!k.startsWith(prefix)) next[k] = v;
+        }
+        return next;
+      });
+      setReviewReturnKp(null);
+      await fetchDashboard(learnerId);
+      setTeacherResetNotice(
+        res.message || "Your educator sandbox progress has been reset."
+      );
+      setTimeout(() => setTeacherResetNotice(null), 4000);
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : "Could not reset educator sandbox.";
+      setTeacherResetNotice(msg);
+      throw err;
+    } finally {
+      setTeacherResetBusy(false);
+    }
+  };
+
   const handleAutoRoutePractice = () => {
     setReviewReturnKp(null);
     setActiveView("LESSON");
@@ -1056,6 +1111,8 @@ function AxiomPracticeContent() {
     setAuthNotice(null);
     setShowOptionalSignIn(false);
     setInspectorMode(false);
+    setTeacherGodMode(false);
+    setTeacherResetNotice(null);
     setBundle(null);
     setDashboardData(null);
     setDashboardLoading(true);
@@ -1072,6 +1129,8 @@ function AxiomPracticeContent() {
     }
     setAuthUser(null);
     setInspectorMode(false);
+    setTeacherGodMode(false);
+    setTeacherResetNotice(null);
     setBundle(null);
     setDashboardData(null);
     setReviewReturnKp(null);
@@ -1235,7 +1294,32 @@ function AxiomPracticeContent() {
               </button>
             </div>
 
-            {canUseInspector && (
+            {isAuthenticatedEducator && (
+              <Link
+                href="/teacher"
+                className="rounded-lg border border-emerald-500/60 bg-emerald-950/70 px-2.5 py-1 font-semibold text-emerald-200 transition hover:bg-emerald-900/80 hover:text-white"
+              >
+                Educator Dashboard
+              </Link>
+            )}
+
+            {isAuthenticatedEducator && (
+              <button
+                type="button"
+                onClick={() => setTeacherGodMode((prev) => !prev)}
+                className={`rounded px-2.5 py-1 font-semibold transition cursor-pointer ${
+                  effectiveTeacherGodMode
+                    ? "bg-amber-600 text-white shadow-2xs"
+                    : "bg-slate-800 border border-slate-700 text-slate-300 hover:border-amber-500/60 hover:text-amber-200"
+                }`}
+              >
+                {effectiveTeacherGodMode
+                  ? "Teacher God Mode: On"
+                  : "Teacher God Mode: Off"}
+              </button>
+            )}
+
+            {canUseInspector && !isAuthenticatedEducator && (
               <button
                 type="button"
                 onClick={() => setInspectorMode(!inspectorMode)}
@@ -1462,18 +1546,44 @@ function AxiomPracticeContent() {
                   Load Problem
                 </button>
 
-                <button
-                  type="button"
-                  onClick={handleCopyBugSnapshot}
-                  title="Copy current problem state to clipboard for debugging"
-                  className="rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 font-medium text-slate-200 transition cursor-pointer"
-                >
-                  {copiedSnapshot ? "Copied!" : "Copy Snapshot"}
-                </button>
+                {effectiveTeacherGodMode && (
+                  <button
+                    type="button"
+                    disabled={teacherResetBusy}
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          "Reset only your own educator sandbox progress? Learner records are never affected."
+                        )
+                      ) {
+                        handleTeacherResetSelf().catch(() => {});
+                      }
+                    }}
+                    className="rounded bg-rose-700/90 hover:bg-rose-600 border border-rose-500/60 px-2.5 py-1 font-semibold text-white transition cursor-pointer disabled:opacity-50"
+                  >
+                    {teacherResetBusy ? "Resetting..." : "Reset My Sandbox"}
+                  </button>
+                )}
+
+                {canUseInspector && (
+                  <button
+                    type="button"
+                    onClick={handleCopyBugSnapshot}
+                    title="Copy current problem state to clipboard for debugging"
+                    className="rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 font-medium text-slate-200 transition cursor-pointer"
+                  >
+                    {copiedSnapshot ? "Copied!" : "Copy Snapshot"}
+                  </button>
+                )}
               </form>
             )}
           </div>
         </div>
+        {teacherResetNotice && (
+          <div className="max-w-7xl mx-auto mt-1.5 rounded-md border border-emerald-700/60 bg-emerald-950/70 px-3 py-1 text-[11px] font-medium text-emerald-200">
+            {teacherResetNotice}
+          </div>
+        )}
       </div>
 
       {activeView === "DASHBOARD" ? (
@@ -1576,10 +1686,16 @@ function AxiomPracticeContent() {
           onProblemCompleted={handleProblemCompleted}
           onSubmissionEvaluated={handleSubmissionEvaluated}
           inspector={effectiveInspectorMode}
+          teacherGodMode={effectiveTeacherGodMode}
           seed={seedInput}
           onSkipQuestion={handleInspectorSkipQuestion}
           onJumpToStage={handleInspectorJumpToStage}
-          onInstantMasterNode={handleInspectorInstantMasterNode}
+          onInstantMasterNode={
+            canUseInspector ? handleInspectorInstantMasterNode : undefined
+          }
+          onTeacherResetSelf={
+            effectiveTeacherGodMode ? handleTeacherResetSelf : undefined
+          }
           calculatorPolicy={
             bundle.calculator_policy ?? activeBlueprint?.calculator_policy
           }

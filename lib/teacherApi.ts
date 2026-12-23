@@ -1,0 +1,1320 @@
+import { getApiBaseUrl } from "./api";
+import {
+  type AuthUser,
+  getAuthHeaders,
+  handleUnauthorizedResponse,
+} from "./auth";
+import {
+  type CompiledBlueprintSummary,
+  sortBlueprintsCanonical,
+} from "../components/LearnerDashboard";
+import type {
+  InteractiveWorkedExample,
+  MultipleChoiceOption,
+  StatementReasonSpec,
+  VisualPayload,
+} from "../components/LessonPlayer";
+import type { DiagramSpec } from "./geometryTypes";
+
+// ---------------------------------------------------------------------------
+// Role Guard Helpers
+// ---------------------------------------------------------------------------
+
+export function isEducatorRole(role?: string | null): boolean {
+  return role === "teacher" || role === "admin";
+}
+
+export function isEducatorUser(user?: AuthUser | null): boolean {
+  return Boolean(user && isEducatorRole(user.role));
+}
+
+// ---------------------------------------------------------------------------
+// South African CAPS Formatting & SAST Date Helpers
+// ---------------------------------------------------------------------------
+
+/** Returns yesterday's date in South African Standard Time (UTC+2) as YYYY-MM-DD. */
+export function getYesterdaySastIso(): string {
+  const now = new Date();
+  const sastYesterdayMs =
+    now.getTime() + 2 * 60 * 60 * 1000 - 24 * 60 * 60 * 1000;
+  const d = new Date(sastYesterdayMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function getTodaySastIso(): string {
+  const now = new Date();
+  const sastMs = now.getTime() + 2 * 60 * 60 * 1000;
+  const d = new Date(sastMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * Format numbers using South African CAPS conventions:
+ * space thousands separators (12 500) and decimal commas (3,5).
+ */
+export function formatSaNumber(
+  value: number | null | undefined,
+  decimals?: number
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return "—";
+  }
+  const fixed =
+    decimals !== undefined
+      ? value.toFixed(decimals)
+      : Number.isInteger(value)
+      ? String(value)
+      : String(Math.round(value * 10) / 10);
+  const [intPart, decPart] = fixed.split(".");
+  const neg = intPart.startsWith("-");
+  const digits = neg ? intPart.slice(1) : intPart;
+  const grouped = digits.replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+  const signed = neg ? `-${grouped}` : grouped;
+  return decPart !== undefined ? `${signed},${decPart}` : signed;
+}
+
+export function formatSaPercent(
+  value: number | null | undefined,
+  decimals = 0
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return "—";
+  }
+  const normalised = value > 0 && value <= 1 && decimals === 0 ? value * 100 : value;
+  return `${formatSaNumber(normalised, decimals)}%`;
+}
+
+export function formatSaDurationSeconds(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) {
+    return "—";
+  }
+  if (seconds < 60) {
+    return `${formatSaNumber(Math.round(seconds))} s`;
+  }
+  const mins = Math.floor(seconds / 60);
+  const rem = Math.round(seconds % 60);
+  return rem > 0 ? `${formatSaNumber(mins)} min ${rem} s` : `${formatSaNumber(mins)} min`;
+}
+
+export function formatSaDateLabel(isoDate?: string | null): string {
+  if (!isoDate) return "—";
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(isoDate)
+    ? new Date(`${isoDate}T12:00:00+02:00`)
+    : new Date(isoDate);
+  if (Number.isNaN(dateOnly.getTime())) return isoDate;
+  return dateOnly.toLocaleDateString("en-ZA", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    timeZone: "Africa/Johannesburg",
+  });
+}
+
+export function formatSaDateTimeLabel(isoTs?: string | null): string {
+  if (!isoTs) return "—";
+  const dt = new Date(isoTs);
+  if (Number.isNaN(dt.getTime())) return isoTs;
+  return dt.toLocaleString("en-ZA", {
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: "Africa/Johannesburg",
+  });
+}
+
+/** Convert decimal points inside numeric tokens to SA decimal commas for printed text. */
+export function toSaDecimalText(raw: string): string {
+  if (!raw) return "";
+  return raw.replace(/(\d)\.(\d)/g, "$1,$2");
+}
+
+// ---------------------------------------------------------------------------
+// Core Authenticated Request Wrapper
+// ---------------------------------------------------------------------------
+
+export class TeacherApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "TeacherApiError";
+    this.status = status;
+  }
+}
+
+async function teacherFetchJson<T>(
+  path: string,
+  options: {
+    method?: "GET" | "POST" | "PUT";
+    body?: unknown;
+    signal?: AbortSignal;
+  } = {}
+): Promise<T> {
+  const apiBase = getApiBaseUrl();
+  const method = options.method ?? "GET";
+  const extraHeaders: Record<string, string> = { Accept: "application/json" };
+  if (options.body !== undefined) {
+    extraHeaders["Content-Type"] = "application/json";
+  }
+
+  const res = await fetch(`${apiBase}${path}`, {
+    method,
+    headers: getAuthHeaders(extraHeaders),
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    cache: "no-store",
+    signal: options.signal,
+  });
+
+  if (handleUnauthorizedResponse(res.status)) {
+    throw new TeacherApiError(
+      "Your session has expired. Please sign in again.",
+      401
+    );
+  }
+
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    const detail =
+      typeof errBody?.detail === "string" && errBody.detail.trim()
+        ? errBody.detail.trim()
+        : res.status === 403
+        ? "Access restricted to authorised Harvest Combined School educators."
+        : `Request failed (HTTP ${res.status}).`;
+    throw new TeacherApiError(detail, res.status);
+  }
+
+  return (await res.json()) as T;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Morning Check / Overview Types
+// ---------------------------------------------------------------------------
+
+export type DoorCheckStatus = "COMPLETED" | "PARTIAL" | "NOT_STARTED" | string;
+export type TriagePriority = "HIGH" | "MEDIUM" | "LOW" | string;
+
+export interface MorningCheckLearnerRow {
+  learner_id: string;
+  display_name: string;
+  email?: string | null;
+  status: DoorCheckStatus;
+  questions_answered: number;
+  accuracy_pct: number | null;
+  active_minutes: number;
+  xp_earned: number;
+  streak_days?: number;
+  last_active_at?: string | null;
+  triage_priority?: TriagePriority | null;
+  triage_reasons?: string[];
+}
+
+export interface TriageQueueItem {
+  learner_id: string;
+  display_name: string;
+  priority: TriagePriority;
+  reasons: string[];
+  reason_codes?: string[];
+  days_inactive?: number | null;
+  overdue_reviews?: number | null;
+  stuck_node_id?: string | null;
+  stuck_node_title?: string | null;
+  hint_rate_pct?: number | null;
+}
+
+export interface BottleneckSummary {
+  node_id: string;
+  title: string;
+  macro_strand?: string | null;
+  blocked_learner_count: number;
+  downstream_node_count?: number;
+  downstream_titles?: string[];
+  recommended_action?: string | null;
+}
+
+export interface TeacherOverviewResponse {
+  date: string;
+  grade: number;
+  summary: {
+    completed: number;
+    partial: number;
+    not_started: number;
+    class_size: number;
+  };
+  top_bottleneck: BottleneckSummary | null;
+  door_check: MorningCheckLearnerRow[];
+  triage_queue: TriageQueueItem[];
+}
+
+// ---------------------------------------------------------------------------
+// 2. Mastery & Trouble Spots Types
+// ---------------------------------------------------------------------------
+
+export interface StrandProgressItem {
+  macro_strand: string;
+  label: string;
+  exam_paper?: "Paper 1" | "Paper 2" | string | null;
+  total_nodes: number;
+  avg_mastery_pct: number;
+  mastered_learner_nodes?: number;
+  expected_atp_pct?: number | null;
+}
+
+export interface CommonWrongAnswer {
+  raw_input: string;
+  count: number;
+  error_category?: string | null;
+  diagnostic_code?: string | null;
+}
+
+export interface TroubleSpotItem {
+  node_id: string;
+  title: string;
+  macro_strand?: string | null;
+  exam_paper?: string | null;
+  stuck_learner_count: number;
+  stuck_learners: { learner_id: string; display_name: string; failed_attempts?: number }[];
+  accuracy_pct: number | null;
+  common_wrong_answers: CommonWrongAnswer[];
+  recommended_kp?: number;
+}
+
+export type HeatmapCellStatus =
+  | "MASTERED"
+  | "DUE_REVIEW"
+  | "IN_PROGRESS"
+  | "STRUGGLING"
+  | "UNLOCKED"
+  | "LOCKED"
+  | string;
+
+export interface MasteryHeatmapNode {
+  node_id: string;
+  title: string;
+  topic?: string | null;
+  macro_strand?: string | null;
+  term?: number | null;
+  exam_paper?: string | null;
+}
+
+export interface MasteryHeatmapRow {
+  learner_id: string;
+  display_name: string;
+  mastered_count: number;
+  cells: Record<
+    string,
+    {
+      status: HeatmapCellStatus;
+      progress_pct?: number;
+      accuracy_pct?: number | null;
+    }
+  >;
+}
+
+export interface TeacherMasteryResponse {
+  grade: number;
+  strands: StrandProgressItem[];
+  trouble_spots: TroubleSpotItem[];
+  nodes: MasteryHeatmapNode[];
+  matrix: MasteryHeatmapRow[];
+}
+
+// ---------------------------------------------------------------------------
+// 3. Activity & Integrity Types
+// ---------------------------------------------------------------------------
+
+export type TimeAccuracyQuadrant =
+  | "FLUENT"
+  | "METHODICAL"
+  | "RUSHING"
+  | "STRUGGLING"
+  | "INSUFFICIENT_DATA"
+  | string;
+
+export interface BookworkSpotCheckItem {
+  attempt_id?: string | null;
+  node_id: string;
+  node_title?: string | null;
+  cognitive_level?: number | null;
+  prompt_sa_latex?: string | null;
+  raw_input?: string | null;
+  response_time_ms?: number | null;
+  occurred_at?: string | null;
+  reason?: string | null;
+}
+
+export interface ActivityLearnerRow {
+  learner_id: string;
+  display_name: string;
+  active_minutes: number;
+  active_days: number;
+  daily_streak: number;
+  questions_answered: number;
+  accuracy_pct: number | null;
+  hints_used: number;
+  socratic_retries: number;
+  socratic_recoveries: number;
+  median_time_seconds: number | null;
+  benchmark_time_seconds: number | null;
+  quadrant: TimeAccuracyQuadrant;
+  soft_integrity_review: boolean;
+  integrity_context?: string | null;
+  integrity_signals?: string[];
+  bookwork_spot_checks: BookworkSpotCheckItem[];
+}
+
+export interface TeacherActivityResponse {
+  days: number;
+  grade: number;
+  learners: ActivityLearnerRow[];
+}
+
+// ---------------------------------------------------------------------------
+// 4. Leaderboard Types
+// ---------------------------------------------------------------------------
+
+export type LeaderboardWindow = "weekly" | "term";
+export type LeaderboardSortBy =
+  | "mastered_nodes"
+  | "socratic_recoveries"
+  | "daily_streak"
+  | "xp";
+
+export interface LeaderboardRow {
+  rank: number;
+  learner_id: string;
+  display_name: string;
+  mastered_nodes: number;
+  socratic_recoveries: number;
+  daily_streak: number;
+  xp: number;
+  accuracy_pct?: number | null;
+  active_minutes?: number | null;
+}
+
+export interface TeacherLeaderboardResponse {
+  window: LeaderboardWindow | string;
+  sort_by: LeaderboardSortBy | string;
+  grade: number;
+  roster_label?: string;
+  entries: LeaderboardRow[];
+}
+
+// ---------------------------------------------------------------------------
+// 5. Learner Detail & Grade-Ceiling Override Types
+// ---------------------------------------------------------------------------
+
+export interface LearnerAttemptTimelineItem {
+  attempt_id?: string;
+  occurred_at: string;
+  node_id: string;
+  node_title?: string | null;
+  cognitive_level: number;
+  evaluation_status: "CORRECT" | "INCORRECT" | "FORMAT_INTERCEPT" | string;
+  raw_input?: string | null;
+  response_time_ms?: number | null;
+  hints_used?: number;
+  socratic_recovered?: boolean;
+  error_category?: string | null;
+  diagnostic_code?: string | null;
+  prompt_sa_latex?: string | null;
+}
+
+export interface LearnerMasteredNodeItem {
+  node_id: string;
+  title: string;
+  macro_strand?: string | null;
+  mastered_at?: string | null;
+  review_due?: boolean;
+  accuracy_pct?: number | null;
+}
+
+export interface ParentEmailSummary {
+  subject: string;
+  body: string;
+  guardian_email?: string | null;
+}
+
+export interface TeacherLearnerDetailResponse {
+  learner_id: string;
+  display_name: string;
+  email?: string | null;
+  enrolled_grade: number;
+  grade_ceiling_override: number | null;
+  grade_override_reason?: string | null;
+  days: number;
+  summary: {
+    mastered_nodes_count: number;
+    questions_answered: number;
+    accuracy_pct: number | null;
+    active_minutes: number;
+    active_days: number;
+    daily_streak: number;
+    total_xp: number;
+    socratic_recoveries: number;
+    due_reviews_count: number;
+    quadrant?: TimeAccuracyQuadrant;
+  };
+  mastered_nodes: LearnerMasteredNodeItem[];
+  focus_nodes?: { node_id: string; title: string; reason?: string }[];
+  attempts: LearnerAttemptTimelineItem[];
+  soft_integrity_review?: boolean;
+  integrity_context?: string | null;
+  bookwork_spot_checks?: BookworkSpotCheckItem[];
+  parent_email?: ParentEmailSummary | null;
+}
+
+export interface GradeOverridePayload {
+  grade_ceiling: number | null;
+  reason?: string | null;
+}
+
+export interface GradeOverrideResponse {
+  learner_id: string;
+  grade_ceiling_override: number | null;
+  reason?: string | null;
+  message?: string;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Print Studio & Board Presenter Pack Types
+// ---------------------------------------------------------------------------
+
+export interface PackQuestionItem {
+  index: number;
+  seed: number;
+  problem_instance_id?: string | null;
+  cognitive_level: number;
+  prompt_sa_latex: string;
+  diagram_spec?: DiagramSpec | null;
+  visual_payload?: VisualPayload | null;
+  mc_options?: MultipleChoiceOption[] | null;
+  statement_reason_spec?: StatementReasonSpec | null;
+  canonical_answers: string[];
+  canonical_answer_sa_latex?: string | null;
+  solution_steps_sa_latex: string[];
+  worked_example?: InteractiveWorkedExample | null;
+  calculator_policy?: string | null;
+  expected_reason_code?: string | null;
+}
+
+export interface CurriculumNodePackResponse {
+  node_id: string;
+  title: string;
+  grade: number;
+  term?: number | null;
+  topic?: string | null;
+  macro_strand?: string | null;
+  kp: number;
+  seed: number;
+  count: number;
+  calculator_policy?: string | null;
+  lesson_markdown: string | null;
+  worked_example?: InteractiveWorkedExample | null;
+  questions: PackQuestionItem[];
+}
+
+// ---------------------------------------------------------------------------
+// 7. Teacher God Mode Types
+// ---------------------------------------------------------------------------
+
+export interface TeacherGodModeAnswerResponse {
+  problem_instance_id?: string | null;
+  ui_input_type?: string;
+  canonical_answers: string[];
+  raw_input: string;
+  correct_option_id?: string | null;
+  correct_option_label?: string | null;
+  expected_reason_code?: string | null;
+  solution_steps_sa_latex?: string[] | null;
+}
+
+export interface TeacherGodModeResetResponse {
+  status?: string;
+  message: string;
+  learner_id?: string;
+  cleared_records?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Defensive Response Normalisers
+// ---------------------------------------------------------------------------
+
+type UnknownRecord = Record<string, unknown>;
+
+function asRecord(v: unknown): UnknownRecord {
+  return v && typeof v === "object" && !Array.isArray(v)
+    ? (v as UnknownRecord)
+    : {};
+}
+
+function asArray(v: unknown): unknown[] {
+  return Array.isArray(v) ? v : [];
+}
+
+function asString(v: unknown, fallback = ""): string {
+  return typeof v === "string" ? v : fallback;
+}
+
+function asNumber(v: unknown, fallback = 0): number {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim() !== "") {
+    const parsed = Number(v);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+function asNullableNumber(v: unknown): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function asStringArray(v: unknown): string[] {
+  return asArray(v)
+    .map((item) => (typeof item === "string" ? item.trim() : ""))
+    .filter(Boolean);
+}
+
+function normaliseOverview(raw: unknown, fallbackDate: string, grade: number): TeacherOverviewResponse {
+  const rec = asRecord(raw);
+  const summaryRec = asRecord(rec.summary ?? rec.counts ?? rec);
+  const rawRows = asArray(rec.door_check ?? rec.learners ?? rec.roll ?? rec.rows);
+
+  const door_check: MorningCheckLearnerRow[] = rawRows.map((item) => {
+    const r = asRecord(item);
+    return {
+      learner_id: asString(r.learner_id ?? r.id),
+      display_name: asString(r.display_name ?? r.name ?? r.email, "Unnamed Learner"),
+      email: asString(r.email) || null,
+      status: asString(r.status ?? r.completion_status, "NOT_STARTED").toUpperCase(),
+      questions_answered: asNumber(r.questions_answered ?? r.attempts ?? r.items_completed, 0),
+      accuracy_pct: asNullableNumber(r.accuracy_pct ?? r.accuracy),
+      active_minutes: asNumber(r.active_minutes ?? r.minutes_active, 0),
+      xp_earned: asNumber(r.xp_earned ?? r.xp, 0),
+      streak_days: asNumber(r.streak_days ?? r.daily_streak, 0),
+      last_active_at: asString(r.last_active_at) || null,
+      triage_priority: asString(r.triage_priority ?? r.priority) || null,
+      triage_reasons: asStringArray(r.triage_reasons ?? r.reasons),
+    };
+  });
+
+  const rawTriage = asArray(
+    rec.triage_queue ?? rec.needs_attention ?? rec.attention_queue ?? rec.triage
+  );
+  const triage_queue: TriageQueueItem[] = rawTriage.map((item) => {
+    const r = asRecord(item);
+    const rawReasons = r.reasons ?? r.reason_labels ?? r.flags;
+    const reasons = asArray(rawReasons).map((reasonItem) => {
+      if (typeof reasonItem === "string") return reasonItem;
+      const rr = asRecord(reasonItem);
+      return asString(rr.label ?? rr.message ?? rr.reason ?? rr.code);
+    }).filter(Boolean);
+    return {
+      learner_id: asString(r.learner_id ?? r.id),
+      display_name: asString(r.display_name ?? r.name, "Unnamed Learner"),
+      priority: asString(r.priority ?? r.severity, "MEDIUM").toUpperCase(),
+      reasons,
+      reason_codes: asStringArray(r.reason_codes),
+      days_inactive: asNullableNumber(r.days_inactive),
+      overdue_reviews: asNullableNumber(r.overdue_reviews ?? r.overdue_fire_reviews),
+      stuck_node_id: asString(r.stuck_node_id ?? r.node_id) || null,
+      stuck_node_title: asString(r.stuck_node_title ?? r.node_title) || null,
+      hint_rate_pct: asNullableNumber(r.hint_rate_pct),
+    };
+  });
+
+  const rawBottleneck =
+    rec.top_bottleneck ??
+    rec.prerequisite_bottleneck ??
+    rec.bottleneck ??
+    asArray(rec.bottlenecks)[0] ??
+    null;
+  let top_bottleneck: BottleneckSummary | null = null;
+  if (rawBottleneck && typeof rawBottleneck === "object") {
+    const b = asRecord(rawBottleneck);
+    const nodeId = asString(b.node_id);
+    if (nodeId) {
+      top_bottleneck = {
+        node_id: nodeId,
+        title: asString(b.title ?? b.topic_title, nodeId),
+        macro_strand: asString(b.macro_strand) || null,
+        blocked_learner_count: asNumber(
+          b.blocked_learner_count ?? b.blocked_learners ?? b.learners_blocked ?? b.learner_count,
+          0
+        ),
+        downstream_node_count: asNumber(
+          b.downstream_node_count ?? b.downstream_nodes ?? b.unlocks_count,
+          0
+        ),
+        downstream_titles: asStringArray(b.downstream_titles ?? b.downstream_node_titles),
+        recommended_action: asString(b.recommended_action ?? b.summary) || null,
+      };
+    }
+  }
+
+  const completed = asNumber(
+    summaryRec.completed ?? summaryRec.completed_count,
+    door_check.filter((r) => r.status === "COMPLETED").length
+  );
+  const partial = asNumber(
+    summaryRec.partial ?? summaryRec.partial_count,
+    door_check.filter((r) => r.status === "PARTIAL").length
+  );
+  const not_started = asNumber(
+    summaryRec.not_started ?? summaryRec.not_started_count,
+    door_check.filter((r) => r.status === "NOT_STARTED").length
+  );
+  const class_size = asNumber(
+    summaryRec.class_size ?? summaryRec.total_learners,
+    door_check.length || completed + partial + not_started
+  );
+
+  return {
+    date: asString(rec.date, fallbackDate),
+    grade: asNumber(rec.grade, grade),
+    summary: { completed, partial, not_started, class_size },
+    top_bottleneck,
+    door_check,
+    triage_queue,
+  };
+}
+
+function normaliseMastery(raw: unknown, grade: number): TeacherMasteryResponse {
+  const rec = asRecord(raw);
+  const strands: StrandProgressItem[] = asArray(
+    rec.strands ?? rec.strand_progress ?? rec.atp_strands
+  ).map((item) => {
+    const s = asRecord(item);
+    const macro = asString(s.macro_strand ?? s.strand ?? s.id, "CAPS");
+    return {
+      macro_strand: macro,
+      label: asString(s.label ?? s.title ?? s.name, macro),
+      exam_paper: asString(s.exam_paper ?? s.paper) || null,
+      total_nodes: asNumber(s.total_nodes ?? s.node_count, 0),
+      avg_mastery_pct: asNumber(
+        s.avg_mastery_pct ?? s.mastery_pct ?? s.completion_pct,
+        0
+      ),
+      mastered_learner_nodes: asNumber(s.mastered_learner_nodes, 0),
+      expected_atp_pct: asNullableNumber(s.expected_atp_pct ?? s.atp_target_pct),
+    };
+  });
+
+  const trouble_spots: TroubleSpotItem[] = asArray(
+    rec.trouble_spots ?? rec.stuck_nodes
+  ).map((item) => {
+    const t = asRecord(item);
+    const rawWrong = asArray(
+      t.common_wrong_answers ?? t.top_wrong_inputs ?? t.wrong_answers
+    );
+    const common_wrong_answers: CommonWrongAnswer[] = rawWrong.map((w) => {
+      if (typeof w === "string") {
+        return { raw_input: w, count: 1 };
+      }
+      const wr = asRecord(w);
+      return {
+        raw_input: asString(wr.raw_input ?? wr.input ?? wr.answer, ""),
+        count: asNumber(wr.count ?? wr.occurrences ?? wr.frequency, 1),
+        error_category: asString(wr.error_category) || null,
+        diagnostic_code: asString(wr.diagnostic_code) || null,
+      };
+    }).filter((w) => Boolean(w.raw_input));
+
+    const stuck_learners = asArray(t.stuck_learners ?? t.learners).map((l) => {
+      if (typeof l === "string") {
+        return { learner_id: l, display_name: l };
+      }
+      const lr = asRecord(l);
+      return {
+        learner_id: asString(lr.learner_id ?? lr.id),
+        display_name: asString(lr.display_name ?? lr.name, "Learner"),
+        failed_attempts: asNullableNumber(lr.failed_attempts ?? lr.failures) ?? undefined,
+      };
+    });
+
+    const nodeId = asString(t.node_id);
+    return {
+      node_id: nodeId,
+      title: asString(t.title ?? t.topic_title, nodeId),
+      macro_strand: asString(t.macro_strand) || null,
+      exam_paper: asString(t.exam_paper ?? t.paper) || null,
+      stuck_learner_count: asNumber(
+        t.stuck_learner_count ?? t.learner_count,
+        stuck_learners.length
+      ),
+      stuck_learners,
+      accuracy_pct: asNullableNumber(t.accuracy_pct ?? t.accuracy),
+      common_wrong_answers,
+      recommended_kp: asNumber(t.recommended_kp ?? t.kp, 1),
+    };
+  });
+
+  const nodes: MasteryHeatmapNode[] = asArray(
+    rec.nodes ?? rec.heatmap_nodes ?? rec.columns
+  ).map((item) => {
+    const n = asRecord(item);
+    const nodeId = asString(n.node_id ?? n.id);
+    return {
+      node_id: nodeId,
+      title: asString(n.title ?? n.topic_title, nodeId),
+      topic: asString(n.topic) || null,
+      macro_strand: asString(n.macro_strand) || null,
+      term: asNullableNumber(n.term),
+      exam_paper: asString(n.exam_paper ?? n.paper) || null,
+    };
+  });
+
+  const matrix: MasteryHeatmapRow[] = asArray(
+    rec.matrix ?? rec.heatmap ?? rec.learner_rows ?? rec.learners
+  ).map((item) => {
+    const row = asRecord(item);
+    const rawCells = row.cells ?? row.nodes ?? row.mastery_by_node;
+    const cells: MasteryHeatmapRow["cells"] = {};
+    if (Array.isArray(rawCells)) {
+      for (const c of rawCells) {
+        const cr = asRecord(c);
+        const nid = asString(cr.node_id);
+        if (nid) {
+          cells[nid] = {
+            status: asString(cr.status, "LOCKED").toUpperCase(),
+            progress_pct: asNumber(cr.progress_pct, 0),
+            accuracy_pct: asNullableNumber(cr.accuracy_pct),
+          };
+        }
+      }
+    } else if (rawCells && typeof rawCells === "object") {
+      for (const [nid, val] of Object.entries(rawCells as UnknownRecord)) {
+        if (typeof val === "string") {
+          cells[nid] = { status: val.toUpperCase() };
+        } else {
+          const cr = asRecord(val);
+          cells[nid] = {
+            status: asString(cr.status, "LOCKED").toUpperCase(),
+            progress_pct: asNumber(cr.progress_pct, 0),
+            accuracy_pct: asNullableNumber(cr.accuracy_pct),
+          };
+        }
+      }
+    }
+    const masteredFallback = Object.values(cells).filter(
+      (c) => c.status === "MASTERED" || c.status === "DUE_REVIEW"
+    ).length;
+
+    return {
+      learner_id: asString(row.learner_id ?? row.id),
+      display_name: asString(row.display_name ?? row.name, "Unnamed Learner"),
+      mastered_count: asNumber(row.mastered_count, masteredFallback),
+      cells,
+    };
+  });
+
+  return {
+    grade: asNumber(rec.grade, grade),
+    strands,
+    trouble_spots,
+    nodes,
+    matrix,
+  };
+}
+
+function normaliseSpotChecks(raw: unknown): BookworkSpotCheckItem[] {
+  return asArray(raw).map((item) => {
+    const r = asRecord(item);
+    return {
+      attempt_id: asString(r.attempt_id ?? r.event_id ?? r.id) || null,
+      node_id: asString(r.node_id),
+      node_title: asString(r.node_title ?? r.title) || null,
+      cognitive_level: asNullableNumber(r.cognitive_level ?? r.kp),
+      prompt_sa_latex: asString(r.prompt_sa_latex ?? r.prompt) || null,
+      raw_input: asString(r.raw_input ?? r.answer) || null,
+      response_time_ms: asNullableNumber(r.response_time_ms),
+      occurred_at: asString(r.occurred_at ?? r.timestamp ?? r.created_at) || null,
+      reason: asString(r.reason ?? r.context) || null,
+    };
+  });
+}
+
+function normaliseActivity(raw: unknown, days: number, grade: number): TeacherActivityResponse {
+  const rec = asRecord(raw);
+  const learners: ActivityLearnerRow[] = asArray(
+    rec.learners ?? rec.rows ?? rec.diagnostics
+  ).map((item) => {
+    const r = asRecord(item);
+    const medianMs = asNullableNumber(r.median_time_ms);
+    const benchmarkMs = asNullableNumber(r.benchmark_time_ms);
+    return {
+      learner_id: asString(r.learner_id ?? r.id),
+      display_name: asString(r.display_name ?? r.name, "Unnamed Learner"),
+      active_minutes: asNumber(r.active_minutes, 0),
+      active_days: asNumber(r.active_days, 0),
+      daily_streak: asNumber(r.daily_streak ?? r.streak_days, 0),
+      questions_answered: asNumber(r.questions_answered ?? r.attempts, 0),
+      accuracy_pct: asNullableNumber(r.accuracy_pct ?? r.accuracy),
+      hints_used: asNumber(r.hints_used ?? r.hints, 0),
+      socratic_retries: asNumber(r.socratic_retries ?? r.retries, 0),
+      socratic_recoveries: asNumber(r.socratic_recoveries ?? r.recoveries, 0),
+      median_time_seconds:
+        asNullableNumber(r.median_time_seconds ?? r.median_seconds) ??
+        (medianMs !== null ? medianMs / 1000 : null),
+      benchmark_time_seconds:
+        asNullableNumber(r.benchmark_time_seconds ?? r.benchmark_seconds) ??
+        (benchmarkMs !== null ? benchmarkMs / 1000 : null),
+      quadrant: asString(
+        r.quadrant ?? r.time_accuracy_quadrant,
+        "INSUFFICIENT_DATA"
+      ).toUpperCase(),
+      soft_integrity_review: Boolean(r.soft_integrity_review),
+      integrity_context: asString(r.integrity_context) || null,
+      integrity_signals: asStringArray(r.integrity_signals),
+      bookwork_spot_checks: normaliseSpotChecks(
+        r.bookwork_spot_checks ?? r.spot_check_items ?? r.spot_checks
+      ),
+    };
+  });
+
+  return {
+    days: asNumber(rec.days, days),
+    grade: asNumber(rec.grade, grade),
+    learners,
+  };
+}
+
+function normaliseLeaderboard(
+  raw: unknown,
+  window: LeaderboardWindow,
+  sortBy: LeaderboardSortBy,
+  grade: number
+): TeacherLeaderboardResponse {
+  const rec = asRecord(raw);
+  const rawEntries = asArray(
+    rec.entries ?? rec.leaderboard ?? rec.roster ?? rec.learners
+  );
+  const entries: LeaderboardRow[] = rawEntries.map((item, idx) => {
+    const r = asRecord(item);
+    return {
+      rank: asNumber(r.rank, idx + 1),
+      learner_id: asString(r.learner_id ?? r.id),
+      display_name: asString(r.display_name ?? r.name, "Unnamed Learner"),
+      mastered_nodes: asNumber(r.mastered_nodes ?? r.mastered_count, 0),
+      socratic_recoveries: asNumber(r.socratic_recoveries ?? r.recoveries, 0),
+      daily_streak: asNumber(r.daily_streak ?? r.streak_days, 0),
+      xp: asNumber(r.xp ?? r.total_xp ?? r.window_xp, 0),
+      accuracy_pct: asNullableNumber(r.accuracy_pct),
+      active_minutes: asNullableNumber(r.active_minutes),
+    };
+  });
+
+  return {
+    window: asString(rec.window, window),
+    sort_by: asString(rec.sort_by, sortBy),
+    grade: asNumber(rec.grade, grade),
+    roster_label: asString(rec.roster_label, "Educator Roster View"),
+    entries,
+  };
+}
+
+function normaliseLearnerDetail(
+  raw: unknown,
+  learnerId: string,
+  days: number
+): TeacherLearnerDetailResponse {
+  const rec = asRecord(raw);
+  const learnerRec = asRecord(rec.learner ?? rec);
+  const summaryRec = asRecord(rec.summary ?? rec.stats ?? rec);
+
+  const mastered_nodes: LearnerMasteredNodeItem[] = asArray(
+    rec.mastered_nodes
+  ).map((item) => {
+    if (typeof item === "string") {
+      return { node_id: item, title: item };
+    }
+    const m = asRecord(item);
+    const nid = asString(m.node_id ?? m.id);
+    return {
+      node_id: nid,
+      title: asString(m.title ?? m.topic_title, nid),
+      macro_strand: asString(m.macro_strand) || null,
+      mastered_at: asString(m.mastered_at) || null,
+      review_due: Boolean(m.review_due ?? m.is_review_due),
+      accuracy_pct: asNullableNumber(m.accuracy_pct),
+    };
+  });
+
+  const attempts: LearnerAttemptTimelineItem[] = asArray(
+    rec.attempts ?? rec.attempt_timeline ?? rec.recent_attempts
+  ).map((item) => {
+    const a = asRecord(item);
+    return {
+      attempt_id: asString(a.attempt_id ?? a.event_id ?? a.id) || undefined,
+      occurred_at: asString(a.occurred_at ?? a.timestamp ?? a.created_at),
+      node_id: asString(a.node_id),
+      node_title: asString(a.node_title ?? a.title) || null,
+      cognitive_level: asNumber(a.cognitive_level ?? a.kp, 1),
+      evaluation_status: asString(
+        a.evaluation_status ?? a.status,
+        "INCORRECT"
+      ).toUpperCase(),
+      raw_input: asString(a.raw_input) || null,
+      response_time_ms: asNullableNumber(a.response_time_ms),
+      hints_used: asNumber(a.hints_used, 0),
+      socratic_recovered: Boolean(a.socratic_recovered),
+      error_category: asString(a.error_category) || null,
+      diagnostic_code: asString(a.diagnostic_code) || null,
+      prompt_sa_latex: asString(a.prompt_sa_latex) || null,
+    };
+  });
+
+  const focus_nodes = asArray(rec.focus_nodes ?? rec.struggling_nodes).map((item) => {
+    const f = asRecord(item);
+    const nid = asString(f.node_id);
+    return {
+      node_id: nid,
+      title: asString(f.title ?? f.topic_title, nid),
+      reason: asString(f.reason) || undefined,
+    };
+  }).filter((f) => Boolean(f.node_id));
+
+  const rawParentEmail = rec.parent_email ?? rec.parent_summary;
+  let parent_email: ParentEmailSummary | null = null;
+  if (rawParentEmail && typeof rawParentEmail === "object") {
+    const pe = asRecord(rawParentEmail);
+    const subject = asString(pe.subject ?? pe.email_subject);
+    const body = asString(pe.body ?? pe.email_body ?? pe.text);
+    if (subject || body) {
+      parent_email = {
+        subject,
+        body,
+        guardian_email: asString(pe.guardian_email ?? pe.parent_email) || null,
+      };
+    }
+  } else if (typeof rawParentEmail === "string" && rawParentEmail.trim()) {
+    parent_email = {
+      subject: `Mathematics Progress Update — ${asString(learnerRec.display_name, "Learner")}`,
+      body: rawParentEmail.trim(),
+    };
+  }
+
+  return {
+    learner_id: asString(learnerRec.learner_id ?? learnerRec.id, learnerId),
+    display_name: asString(
+      learnerRec.display_name ?? learnerRec.name,
+      "Unnamed Learner"
+    ),
+    email: asString(learnerRec.email) || null,
+    enrolled_grade: asNumber(learnerRec.enrolled_grade, 9),
+    grade_ceiling_override: asNullableNumber(
+      learnerRec.grade_ceiling_override ??
+        rec.grade_ceiling_override ??
+        learnerRec.grade_override ??
+        rec.grade_override
+    ),
+    grade_override_reason:
+      asString(
+        learnerRec.grade_override_reason ?? rec.grade_override_reason
+      ) || null,
+    days: asNumber(rec.days, days),
+    summary: {
+      mastered_nodes_count: asNumber(
+        summaryRec.mastered_nodes_count ?? summaryRec.mastered_nodes,
+        mastered_nodes.length
+      ),
+      questions_answered: asNumber(
+        summaryRec.questions_answered ?? summaryRec.attempts_count,
+        attempts.length
+      ),
+      accuracy_pct: asNullableNumber(summaryRec.accuracy_pct ?? summaryRec.accuracy),
+      active_minutes: asNumber(summaryRec.active_minutes, 0),
+      active_days: asNumber(summaryRec.active_days, 0),
+      daily_streak: asNumber(
+        summaryRec.daily_streak ?? summaryRec.streak_days,
+        0
+      ),
+      total_xp: asNumber(summaryRec.total_xp ?? summaryRec.xp, 0),
+      socratic_recoveries: asNumber(summaryRec.socratic_recoveries, 0),
+      due_reviews_count: asNumber(summaryRec.due_reviews_count, 0),
+      quadrant: asString(summaryRec.quadrant) || undefined,
+    },
+    mastered_nodes,
+    focus_nodes,
+    attempts,
+    soft_integrity_review: Boolean(rec.soft_integrity_review),
+    integrity_context: asString(rec.integrity_context) || null,
+    bookwork_spot_checks: normaliseSpotChecks(
+      rec.bookwork_spot_checks ?? rec.spot_check_items
+    ),
+    parent_email,
+  };
+}
+
+function normaliseNodePack(
+  raw: unknown,
+  nodeId: string,
+  kp: number,
+  count: number,
+  seed: number
+): CurriculumNodePackResponse {
+  const rec = asRecord(raw);
+  const rawQuestions = asArray(rec.questions ?? rec.items ?? rec.problems);
+
+  const questions: PackQuestionItem[] = rawQuestions.map((item, idx) => {
+    const q = asRecord(item);
+    const canonArr = asStringArray(q.canonical_answers);
+    const singleCanon = asString(
+      q.canonical_answer_sa_latex ?? q.canonical_answer ?? q.raw_input
+    );
+    const mergedCanon =
+      canonArr.length > 0 ? canonArr : singleCanon ? [singleCanon] : [];
+
+    return {
+      index: asNumber(q.index, idx + 1),
+      seed: asNumber(q.seed, seed + idx),
+      problem_instance_id: asString(q.problem_instance_id) || null,
+      cognitive_level: asNumber(q.cognitive_level ?? q.kp, kp),
+      prompt_sa_latex: asString(q.prompt_sa_latex ?? q.prompt),
+      diagram_spec: (q.diagram_spec as DiagramSpec | null | undefined) ?? null,
+      visual_payload:
+        (q.visual_payload as VisualPayload | null | undefined) ?? null,
+      mc_options:
+        (q.mc_options as MultipleChoiceOption[] | null | undefined) ?? null,
+      statement_reason_spec:
+        (q.statement_reason_spec as StatementReasonSpec | null | undefined) ??
+        null,
+      canonical_answers: mergedCanon,
+      canonical_answer_sa_latex:
+        singleCanon || mergedCanon.join("; ") || null,
+      solution_steps_sa_latex: asStringArray(
+        q.solution_steps_sa_latex ?? q.solution_steps ?? q.worked_steps
+      ),
+      worked_example:
+        (q.worked_example as InteractiveWorkedExample | null | undefined) ??
+        null,
+      calculator_policy: asString(q.calculator_policy) || null,
+      expected_reason_code: asString(q.expected_reason_code) || null,
+    };
+  });
+
+  return {
+    node_id: asString(rec.node_id, nodeId),
+    title: asString(rec.title ?? rec.topic_title, nodeId),
+    grade: asNumber(rec.grade, 9),
+    term: asNullableNumber(rec.term),
+    topic: asString(rec.topic) || null,
+    macro_strand: asString(rec.macro_strand) || null,
+    kp: asNumber(rec.kp ?? rec.cognitive_level, kp),
+    seed: asNumber(rec.seed, seed),
+    count: asNumber(rec.count, questions.length || count),
+    calculator_policy: asString(rec.calculator_policy) || null,
+    lesson_markdown: asString(rec.lesson_markdown) || null,
+    worked_example:
+      (rec.worked_example as InteractiveWorkedExample | null | undefined) ??
+      questions[0]?.worked_example ??
+      null,
+    questions,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Public API Client Wrappers (All 10 Endpoints)
+// ---------------------------------------------------------------------------
+
+/** 1. GET /v1/teacher/overview?date=&grade=9 */
+export async function fetchTeacherOverview(params: {
+  date?: string;
+  grade?: number;
+  signal?: AbortSignal;
+}): Promise<TeacherOverviewResponse> {
+  const date = params.date || getYesterdaySastIso();
+  const grade = params.grade ?? 9;
+  const qs = new URLSearchParams({ date, grade: String(grade) });
+  const raw = await teacherFetchJson<unknown>(
+    `/v1/teacher/overview?${qs.toString()}`,
+    { signal: params.signal }
+  );
+  return normaliseOverview(raw, date, grade);
+}
+
+/** 2. GET /v1/teacher/mastery?grade=9 */
+export async function fetchTeacherMastery(params: {
+  grade?: number;
+  signal?: AbortSignal;
+} = {}): Promise<TeacherMasteryResponse> {
+  const grade = params.grade ?? 9;
+  const qs = new URLSearchParams({ grade: String(grade) });
+  const raw = await teacherFetchJson<unknown>(
+    `/v1/teacher/mastery?${qs.toString()}`,
+    { signal: params.signal }
+  );
+  return normaliseMastery(raw, grade);
+}
+
+/** 3. GET /v1/teacher/activity?days=&grade=9 */
+export async function fetchTeacherActivity(params: {
+  days?: number;
+  grade?: number;
+  signal?: AbortSignal;
+} = {}): Promise<TeacherActivityResponse> {
+  const days = params.days ?? 7;
+  const grade = params.grade ?? 9;
+  const qs = new URLSearchParams({
+    days: String(days),
+    grade: String(grade),
+  });
+  const raw = await teacherFetchJson<unknown>(
+    `/v1/teacher/activity?${qs.toString()}`,
+    { signal: params.signal }
+  );
+  return normaliseActivity(raw, days, grade);
+}
+
+/** 4. GET /v1/teacher/leaderboard?window=&sort_by=&grade=9 */
+export async function fetchTeacherLeaderboard(params: {
+  window?: LeaderboardWindow;
+  sort_by?: LeaderboardSortBy;
+  grade?: number;
+  signal?: AbortSignal;
+} = {}): Promise<TeacherLeaderboardResponse> {
+  const window = params.window ?? "weekly";
+  const sortBy = params.sort_by ?? "mastered_nodes";
+  const grade = params.grade ?? 9;
+  const qs = new URLSearchParams({
+    window,
+    sort_by: sortBy,
+    grade: String(grade),
+  });
+  const raw = await teacherFetchJson<unknown>(
+    `/v1/teacher/leaderboard?${qs.toString()}`,
+    { signal: params.signal }
+  );
+  return normaliseLeaderboard(raw, window, sortBy, grade);
+}
+
+/** 5. GET /v1/teacher/learners/{learner_id}?days= */
+export async function fetchTeacherLearnerDetail(params: {
+  learnerId: string;
+  days?: number;
+  signal?: AbortSignal;
+}): Promise<TeacherLearnerDetailResponse> {
+  const days = params.days ?? 30;
+  const qs = new URLSearchParams({ days: String(days) });
+  const raw = await teacherFetchJson<unknown>(
+    `/v1/teacher/learners/${encodeURIComponent(params.learnerId)}?${qs.toString()}`,
+    { signal: params.signal }
+  );
+  return normaliseLearnerDetail(raw, params.learnerId, days);
+}
+
+/** 6. PUT /v1/teacher/learners/{learner_id}/grade-override */
+export async function updateLearnerGradeOverride(params: {
+  learnerId: string;
+  payload: GradeOverridePayload;
+}): Promise<GradeOverrideResponse> {
+  const raw = await teacherFetchJson<unknown>(
+    `/v1/teacher/learners/${encodeURIComponent(params.learnerId)}/grade-override`,
+    {
+      method: "PUT",
+      body: {
+        grade_ceiling: params.payload.grade_ceiling,
+        reason: params.payload.reason?.trim() || null,
+      },
+    }
+  );
+  const rec = asRecord(raw);
+  return {
+    learner_id: asString(rec.learner_id, params.learnerId),
+    grade_ceiling_override: asNullableNumber(
+      rec.grade_ceiling_override ?? rec.grade_ceiling
+    ),
+    reason: asString(rec.reason) || null,
+    message: asString(rec.message, "Grade ceiling override updated."),
+  };
+}
+
+/** 7. GET /v1/teacher/curriculum/nodes/{node_id}/pack?kp=&count=&seed= */
+export async function fetchTeacherCurriculumNodePack(params: {
+  nodeId: string;
+  kp?: number;
+  count?: number;
+  seed?: number;
+  signal?: AbortSignal;
+}): Promise<CurriculumNodePackResponse> {
+  const kp = Math.min(4, Math.max(1, params.kp ?? 1));
+  const count = Math.min(12, Math.max(1, params.count ?? 6));
+  const seed = params.seed ?? 1;
+  const qs = new URLSearchParams({
+    kp: String(kp),
+    count: String(count),
+    seed: String(seed),
+  });
+  const raw = await teacherFetchJson<unknown>(
+    `/v1/teacher/curriculum/nodes/${encodeURIComponent(params.nodeId)}/pack?${qs.toString()}`,
+    { signal: params.signal }
+  );
+  const pack = normaliseNodePack(raw, params.nodeId, kp, count, seed);
+
+  // Fallback to /v1/curriculum/nodes/{node_id}/lesson if pack omitted lesson_markdown
+  if (!pack.lesson_markdown) {
+    try {
+      const lessonRaw = await teacherFetchJson<{ lesson_markdown?: string }>(
+        `/v1/curriculum/nodes/${encodeURIComponent(params.nodeId)}/lesson`,
+        { signal: params.signal }
+      );
+      if (lessonRaw?.lesson_markdown) {
+        pack.lesson_markdown = lessonRaw.lesson_markdown;
+      }
+    } catch {
+      /* ignore fallback error */
+    }
+  }
+
+  return pack;
+}
+
+/** 8. GET /v1/teacher/god-mode/answer?problem_instance_id= */
+export async function fetchTeacherGodModeAnswer(params: {
+  problemInstanceId: string;
+  signal?: AbortSignal;
+}): Promise<TeacherGodModeAnswerResponse> {
+  const qs = new URLSearchParams({
+    problem_instance_id: params.problemInstanceId,
+  });
+  return teacherFetchJson<TeacherGodModeAnswerResponse>(
+    `/v1/teacher/god-mode/answer?${qs.toString()}`,
+    { signal: params.signal }
+  );
+}
+
+/** 9. POST /v1/teacher/god-mode/reset-self */
+export async function resetTeacherGodModeSelf(): Promise<TeacherGodModeResetResponse> {
+  const raw = await teacherFetchJson<unknown>(
+    "/v1/teacher/god-mode/reset-self",
+    { method: "POST" }
+  );
+  const rec = asRecord(raw);
+  return {
+    status: asString(rec.status, "ok"),
+    message: asString(
+      rec.message,
+      "Your educator sandbox progress has been reset."
+    ),
+    learner_id: asString(rec.learner_id) || undefined,
+    cleared_records: asNullableNumber(rec.cleared_records) ?? undefined,
+  };
+}
+
+/** 10. GET /v1/curriculum/blueprints */
+export async function fetchCurriculumBlueprints(
+  signal?: AbortSignal
+): Promise<CompiledBlueprintSummary[]> {
+  const data = await teacherFetchJson<{
+    node_count?: number;
+    nodes?: CompiledBlueprintSummary[];
+  }>("/v1/curriculum/blueprints", { signal });
+  return sortBlueprintsCanonical(data.nodes || []);
+}

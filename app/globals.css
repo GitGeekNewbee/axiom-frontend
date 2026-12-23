@@ -293,3 +293,121 @@ body {
     display: none;
   }
 }
+
+/* ============================================================================
+   A4 Print Studio & Classroom Roll Stylesheet
+   ============================================================================ */
+
+.print-only {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 14mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    font-size: 11pt;
+    line-height: 1.45;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .no-print,
+  nav,
+  aside[data-no-print="true"] {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-sheet {
+    background: #ffffff !important;
+    color: #000000 !important;
+    border: none !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: 100% !important;
+    width: 100% !important;
+  }
+
+  .print-sheet h1,
+  .print-sheet h2,
+  .print-sheet h3,
+  .print-sheet h4,
+  .print-sheet p,
+  .print-sheet li,
+  .print-sheet td,
+  .print-sheet th,
+  .print-sheet span,
+  .print-sheet strong {
+    color: #000000 !important;
+  }
+
+  .print-sheet table {
+    border-collapse: collapse !important;
+    width: 100% !important;
+  }
+
+  .print-sheet th,
+  .print-sheet td {
+    border-color: #334155 !important;
+  }
+
+  .print-sheet .katex,
+  .print-sheet .katex-display,
+  .print-sheet .katex-html {
+    color: #000000 !important;
+    overflow: visible !important;
+  }
+
+  .print-sheet svg {
+    max-width: 100% !important;
+    height: auto !important;
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+
+  .print-avoid-break,
+  .print-question-item,
+  .print-sheet [data-print-avoid-break="true"],
+  .print-sheet [data-testid="lesson-blockquote"],
+  .print-sheet [data-testid="lesson-geometry-diagram"],
+  .print-sheet [data-testid="markdown-table"] {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .print-page-break {
+    break-before: page !important;
+    page-break-before: always !important;
+  }
+
+  /* Ensure Watch Out & worked example cards remain crisp in black-and-white printing */
+  .print-sheet section[data-section-tone="watchout"],
+  .print-sheet section[data-section-tone="example"],
+  .print-sheet section[data-section-tone="rules"],
+  .print-sheet section[data-section-tone="vocab"] {
+    background: #ffffff !important;
+    border: 1pt solid #1e293b !important;
+    border-radius: 6pt !important;
+    padding: 8pt 10pt !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .print-sheet section[data-section-tone="watchout"] {
+    border-left: 3.5pt solid #000000 !important;
+  }
+}

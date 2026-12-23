@@ -24,7 +24,7 @@ export const CopyrightFooter: React.FC = () => {
   return (
     <>
       <footer
-        className={`w-full border-t px-4 py-4 text-xs ${
+        className={`no-print w-full border-t px-4 py-4 text-xs ${
           isSlate
             ? "border-slate-800 bg-slate-950 text-slate-400"
             : "border-slate-200 bg-white text-slate-500"

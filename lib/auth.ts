@@ -146,14 +146,42 @@ export async function signInWithGoogleCredential(
   idToken: string
 ): Promise<AuthUser> {
   const apiBase = getApiBaseUrl();
-  const res = await fetch(`${apiBase}/v1/auth/google`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
-    body: JSON.stringify({ id_token: idToken }),
-  });
+  let res: Response | null = null;
+  let lastError: unknown = null;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    res = null;
+    try {
+      res = await fetch(`${apiBase}/v1/auth/google`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({ id_token: idToken }),
+      });
+
+      if (res.status !== 502 && res.status !== 503 && res.status !== 504) {
+        break;
+      }
+    } catch (err) {
+      lastError = err;
+    }
+
+    if (attempt === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
+  }
+
+  if (!res) {
+    throw new Error(
+      lastError instanceof Error &&
+        lastError.message &&
+        lastError.message !== "Failed to fetch"
+        ? lastError.message
+        : "Could not reach the Axiom server while it was waking up. Please try signing in again."
+    );
+  }
 
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));

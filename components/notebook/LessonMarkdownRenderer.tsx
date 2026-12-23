@@ -8,6 +8,8 @@ import type { DiagramSpec } from "../../lib/geometryTypes";
 interface LessonMarkdownRendererProps {
   markdown: string;
   dark?: boolean;
+  /** Render all sections expanded without Key Card tabs (ideal for A4 Print Studio). */
+  forceFullPage?: boolean;
 }
 
 /**
@@ -1322,6 +1324,7 @@ function buildKeyCardGroups(sections: MdSection[]): KeyCardGroup[] {
 export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
   markdown,
   dark = false,
+  forceFullPage = false,
 }) => {
   const sections = useMemo(() => parseMarkdownToSections(markdown), [markdown]);
   const keyCards = useMemo(() => buildKeyCardGroups(sections), [sections]);
@@ -1636,7 +1639,17 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
   const renderSection = (section: MdSection, sIdx: number) => (
     <section
       key={sIdx}
-      className={`min-w-0 ${sectionWrapperClass(section.tone)}`}
+      data-section-tone={section.tone}
+      data-print-avoid-break={
+        section.tone === "example" || section.tone === "watchout"
+          ? "true"
+          : undefined
+      }
+      className={`min-w-0 ${
+        section.tone === "example" || section.tone === "watchout"
+          ? "print-avoid-break "
+          : ""
+      }${sectionWrapperClass(section.tone)}`}
     >
       {section.heading && (
         <div className="flex items-center gap-2 border-b border-current/10 pb-1.5">
@@ -1662,13 +1675,13 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
     </section>
   );
 
-  const showKeyCardControls = keyCards.length > 1;
+  const showKeyCardControls = !forceFullPage && keyCards.length > 1;
   const activeCard = keyCards[activeCardIdx] ?? keyCards[0];
 
   return (
     <div className="space-y-3" data-testid="lesson-markdown-content">
       {showKeyCardControls && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="no-print flex flex-wrap items-center justify-between gap-2">
           {/* Stepped Key Card Pill Tabs */}
           <div
             className="flex flex-wrap items-center gap-1.5"
