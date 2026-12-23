@@ -87,10 +87,10 @@ export default function PrivacyPolicyPage() {
             </h2>
             <p className="mt-1">
               Personal information is processed in accordance with South
-              Africa's Protection of Personal Information Act (POPIA).
+              Africa&apos;s Protection of Personal Information Act (POPIA).
               Learners, parents, or educators who wish to request access to,
               correction of, or deletion of stored learning records may contact
-              the school's Information Officer at{" "}
+              the school&apos;s Information Officer at{" "}
               <a
                 href="mailto:principal@harvestschools.org.za"
                 className="font-medium text-indigo-700 underline"
