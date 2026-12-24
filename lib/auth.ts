@@ -37,21 +37,9 @@ export function getGoogleClientId(): string {
   return (process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || "").trim();
 }
 
-export function getStoredAccessToken(): string | null {
-  if (typeof window === "undefined") return null;
+function parseStoredAuthUser(raw: string | null): AuthUser | null {
+  if (!raw) return null;
   try {
-    const token = window.sessionStorage.getItem(ACCESS_TOKEN_KEY);
-    return token && token.trim() ? token.trim() : null;
-  } catch {
-    return null;
-  }
-}
-
-export function getStoredAuthUser(): AuthUser | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = window.sessionStorage.getItem(AUTH_USER_KEY);
-    if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<AuthUser>;
     if (
       typeof parsed.learner_id === "string" &&
@@ -73,23 +61,105 @@ export function getStoredAuthUser(): AuthUser | null {
   }
 }
 
-export function saveAuthSession(token: string, user: AuthUser): void {
-  if (typeof window === "undefined") return;
+function isStoredSessionRemembered(): boolean {
+  if (typeof window === "undefined") return true;
   try {
-    window.sessionStorage.setItem(ACCESS_TOKEN_KEY, token);
-    window.sessionStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
+    const localToken = window.localStorage.getItem(ACCESS_TOKEN_KEY);
+    if (localToken && localToken.trim()) return true;
   } catch {
-    /* ignore storage errors */
+    /* ignore localStorage errors */
+  }
+  try {
+    const sessionToken = window.sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (sessionToken && sessionToken.trim()) return false;
+  } catch {
+    /* ignore sessionStorage errors */
+  }
+  return true;
+}
+
+export function getStoredAccessToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const localToken = window.localStorage.getItem(ACCESS_TOKEN_KEY);
+    if (localToken && localToken.trim()) return localToken.trim();
+  } catch {
+    /* ignore localStorage errors */
+  }
+  try {
+    const sessionToken = window.sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    return sessionToken && sessionToken.trim() ? sessionToken.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getStoredAuthUser(): AuthUser | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const localUser = parseStoredAuthUser(
+      window.localStorage.getItem(AUTH_USER_KEY)
+    );
+    if (localUser) return localUser;
+  } catch {
+    /* ignore localStorage errors */
+  }
+  try {
+    return parseStoredAuthUser(window.sessionStorage.getItem(AUTH_USER_KEY));
+  } catch {
+    return null;
+  }
+}
+
+export function saveAuthSession(
+  token: string,
+  user: AuthUser,
+  rememberMe: boolean = true
+): void {
+  if (typeof window === "undefined") return;
+  const serializedUser = JSON.stringify(user);
+  if (rememberMe) {
+    try {
+      window.localStorage.setItem(ACCESS_TOKEN_KEY, token);
+      window.localStorage.setItem(AUTH_USER_KEY, serializedUser);
+    } catch {
+      /* ignore localStorage errors */
+    }
+    try {
+      window.sessionStorage.removeItem(ACCESS_TOKEN_KEY);
+      window.sessionStorage.removeItem(AUTH_USER_KEY);
+    } catch {
+      /* ignore sessionStorage errors */
+    }
+  } else {
+    try {
+      window.sessionStorage.setItem(ACCESS_TOKEN_KEY, token);
+      window.sessionStorage.setItem(AUTH_USER_KEY, serializedUser);
+    } catch {
+      /* ignore sessionStorage errors */
+    }
+    try {
+      window.localStorage.removeItem(ACCESS_TOKEN_KEY);
+      window.localStorage.removeItem(AUTH_USER_KEY);
+    } catch {
+      /* ignore localStorage errors */
+    }
   }
 }
 
 export function clearAuthSession(): void {
   if (typeof window === "undefined") return;
   try {
+    window.localStorage.removeItem(ACCESS_TOKEN_KEY);
+    window.localStorage.removeItem(AUTH_USER_KEY);
+  } catch {
+    /* ignore localStorage errors */
+  }
+  try {
     window.sessionStorage.removeItem(ACCESS_TOKEN_KEY);
     window.sessionStorage.removeItem(AUTH_USER_KEY);
   } catch {
-    /* ignore storage errors */
+    /* ignore sessionStorage errors */
   }
 }
 
@@ -143,7 +213,8 @@ function parseAuthUserPayload(payload: unknown): AuthUser | null {
 }
 
 export async function signInWithGoogleCredential(
-  idToken: string
+  idToken: string,
+  rememberMe: boolean = true
 ): Promise<AuthUser> {
   const apiBase = getApiBaseUrl();
   let res: Response | null = null;
@@ -158,7 +229,7 @@ export async function signInWithGoogleCredential(
           "Content-Type": "application/json",
           Accept: "application/json",
         },
-        body: JSON.stringify({ id_token: idToken }),
+        body: JSON.stringify({ id_token: idToken, remember_me: rememberMe }),
       });
 
       if (res.status !== 502 && res.status !== 503 && res.status !== 504) {
@@ -209,7 +280,7 @@ export async function signInWithGoogleCredential(
     throw new Error("Invalid authentication response received from server.");
   }
 
-  saveAuthSession(token, user);
+  saveAuthSession(token, user, rememberMe);
   return user;
 }
 
@@ -237,7 +308,7 @@ export async function fetchCurrentAuthUser(): Promise<AuthUser | null> {
     const data: unknown = await res.json();
     const user = parseAuthUserPayload(data);
     if (!user) return null;
-    saveAuthSession(token, user);
+    saveAuthSession(token, user, isStoredSessionRemembered());
     return user;
   } catch {
     return null;

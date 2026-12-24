@@ -62,6 +62,8 @@ export const GoogleSignInGate: React.FC<GoogleSignInGateProps> = ({
   const clientId = getGoogleClientId();
   const buttonContainerRef = useRef<HTMLDivElement | null>(null);
   const onSignedInRef = useRef(onSignedIn);
+  const [rememberMe, setRememberMe] = useState<boolean>(true);
+  const rememberMeRef = useRef<boolean>(true);
 
   const [scriptReady, setScriptReady] = useState<boolean>(false);
   const [scriptError, setScriptError] = useState<string | null>(null);
@@ -71,6 +73,10 @@ export const GoogleSignInGate: React.FC<GoogleSignInGateProps> = ({
   useEffect(() => {
     onSignedInRef.current = onSignedIn;
   }, [onSignedIn]);
+
+  useEffect(() => {
+    rememberMeRef.current = rememberMe;
+  }, [rememberMe]);
 
   useEffect(() => {
     if (!clientId) return;
@@ -109,7 +115,10 @@ export const GoogleSignInGate: React.FC<GoogleSignInGateProps> = ({
             setAuthError(null);
             setIsSigningIn(true);
             try {
-              const user = await signInWithGoogleCredential(credential);
+              const user = await signInWithGoogleCredential(
+                credential,
+                rememberMeRef.current
+              );
               if (!cancelled) {
                 onSignedInRef.current(user);
               }
@@ -263,6 +272,46 @@ export const GoogleSignInGate: React.FC<GoogleSignInGateProps> = ({
           </div>
         ) : (
           <div className="space-y-4">
+            <label
+              htmlFor="axiom-remember-me"
+              className={`flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition cursor-pointer ${
+                isSlate
+                  ? "border-slate-700 bg-slate-800/60 hover:border-slate-600"
+                  : "border-slate-200 bg-slate-50/80 hover:border-slate-300"
+              }`}
+            >
+              <input
+                id="axiom-remember-me"
+                type="checkbox"
+                checked={rememberMe}
+                disabled={isSigningIn}
+                aria-describedby="axiom-remember-me-note"
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  rememberMeRef.current = next;
+                  setRememberMe(next);
+                }}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-indigo-600 cursor-pointer disabled:cursor-not-allowed"
+              />
+              <span className="min-w-0 flex-1 space-y-0.5">
+                <span
+                  className={`block text-xs font-semibold leading-snug ${
+                    isSlate ? "text-slate-100" : "text-slate-800"
+                  }`}
+                >
+                  Keep me signed in on this device
+                </span>
+                <span
+                  id="axiom-remember-me-note"
+                  className={`block text-[11px] leading-snug ${
+                    isSlate ? "text-slate-400" : "text-slate-500"
+                  }`}
+                >
+                  Untick on a shared school computer.
+                </span>
+              </span>
+            </label>
+
             <div className="flex min-h-[48px] w-full items-center justify-center">
               <div
                 ref={buttonContainerRef}

@@ -4257,6 +4257,22 @@ function getNarrowServerSnapshot(): boolean {
   return false;
 }
 
+const BELOW_LG_QUERY = "(max-width: 1023px)";
+function subscribeBelowLg(cb: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const mq = window.matchMedia(BELOW_LG_QUERY);
+  mq.addEventListener("change", cb);
+  return () => mq.removeEventListener("change", cb);
+}
+function getBelowLgSnapshot(): boolean {
+  return (
+    typeof window !== "undefined" && window.matchMedia(BELOW_LG_QUERY).matches
+  );
+}
+function getBelowLgServerSnapshot(): boolean {
+  return false;
+}
+
 function computeNodeProgressStats(params: {
   activeKp: number;
   highestUnlockedKp: number;
@@ -4841,10 +4857,17 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   });
   const [isNotebookCollapsed, setIsNotebookCollapsed] =
     useState<boolean>(false);
+  const [isMobilePracticeNotebookOpen, setIsMobilePracticeNotebookOpen] =
+    useState<boolean>(false);
   const isNarrow = useSyncExternalStore(
     subscribeNarrow,
     getNarrowSnapshot,
     getNarrowServerSnapshot
+  );
+  const isBelowLg = useSyncExternalStore(
+    subscribeBelowLg,
+    getBelowLgSnapshot,
+    getBelowLgServerSnapshot
   );
   const [glossaryToken, setGlossaryToken] = useState<EalTokenDef | null>(null);
   const [hintTier, setHintTier] = useState<number>(0); // 0..4 revealed tiers
@@ -5059,11 +5082,13 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       );
       setStageMode("lesson");
       setIsNotebookCollapsed(false);
+      setIsMobilePracticeNotebookOpen(false);
     } else {
       if (!seenLessonNodeKeys.includes(nodeLessonKey)) {
         setSeenLessonNodeKeys((prev) => [...prev, nodeLessonKey]);
       }
       setStageMode("practice");
+      setIsMobilePracticeNotebookOpen(false);
     }
 
     setHintTier(0);
@@ -5441,6 +5466,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     markKpExampleDone();
     setFadedStatus("CORRECT");
     setStage("STAGE_3_PRACTICE");
+    setIsMobilePracticeNotebookOpen(false);
   };
 
   const fadedMultiPartCount = useMemo(() => {
@@ -6397,6 +6423,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     setHintAssistedForProblem(true);
     if (next === 4) {
       setIsNotebookCollapsed(false);
+      setIsMobilePracticeNotebookOpen(true);
     }
   };
 
@@ -6404,24 +6431,37 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
   const hideNotebookForMastery =
     showMasterySummary && isPracticeStage && !isLessonMode;
-  const notebookVisible =
+  const isMobilePracticeCollapsible =
+    hasNotebook && !hideNotebookForMastery && !isLessonMode && isPracticeStage;
+  const desktopNotebookVisible =
     hasNotebook &&
     !hideNotebookForMastery &&
     (isLessonMode || !isNotebookCollapsed);
+  const notebookShouldRender = isMobilePracticeCollapsible
+    ? desktopNotebookVisible || isMobilePracticeNotebookOpen
+    : desktopNotebookVisible;
+  const notebookVisibilityClass = isMobilePracticeCollapsible
+    ? desktopNotebookVisible
+      ? isMobilePracticeNotebookOpen
+        ? "block"
+        : "hidden lg:block"
+      : isMobilePracticeNotebookOpen
+      ? "block lg:hidden"
+      : "hidden"
+    : "";
   const gridStyle = {
-    "--nb-cols": notebookVisible ? notebookCols : "1fr",
+    "--nb-cols": desktopNotebookVisible ? notebookCols : "1fr",
   } as React.CSSProperties;
   const gridClass =
-    "grid grid-cols-1 gap-4 items-start md:[grid-template-columns:var(--nb-cols)] md:transition-[grid-template-columns] md:duration-300";
+    "grid grid-cols-1 gap-4 items-start lg:[grid-template-columns:var(--nb-cols)] lg:transition-[grid-template-columns] lg:duration-300";
 
-  const notebookEl = notebookVisible ? (
+  const notebookEl = notebookShouldRender ? (
     <div
+      id={isMobilePracticeCollapsible ? "mobile-practice-notebook" : undefined}
       className={
         isLessonMode
-          ? "w-full rounded-2xl"
-          : isNarrow
-          ? "sticky top-0 z-20 max-h-[42vh] overflow-y-auto scroll-pt-3 rounded-2xl shadow-md pt-0.5"
-          : "md:sticky md:top-3 md:max-h-[calc(100vh-1.5rem)] md:overflow-y-auto md:scroll-pt-3 rounded-2xl pt-0.5"
+          ? "w-full min-w-0 rounded-2xl"
+          : `${notebookVisibilityClass} min-w-0 rounded-2xl pt-0.5 lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:overflow-y-auto lg:scroll-pt-3`
       }
     >
       <TeachersNotebook
@@ -6459,6 +6499,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   prev.includes(nodeLessonKey) ? prev : [...prev, nodeLessonKey]
                 );
                 setStageMode("practice");
+                setIsMobilePracticeNotebookOpen(false);
               }
             : undefined
         }
@@ -6475,7 +6516,13 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         }
         onCollapse={
           !isLessonMode && !inspector
-            ? () => setIsNotebookCollapsed(true)
+            ? () => {
+                if (isMobilePracticeCollapsible && isBelowLg) {
+                  setIsMobilePracticeNotebookOpen(false);
+                } else {
+                  setIsNotebookCollapsed(true);
+                }
+              }
             : undefined
         }
       />
@@ -6512,7 +6559,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         className={`mx-auto space-y-3 transition-all duration-200 ${
           isLessonMode
             ? "max-w-4xl"
-            : notebookVisible
+            : desktopNotebookVisible
             ? "max-w-7xl"
             : !isPracticeStage
             ? "max-w-5xl"
@@ -7179,16 +7226,16 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                             ["gr9_alg_006", "gr9_alg_007", "gr9_alg_008", "gr9_alg_009"].includes(
                               bundle.node_id
                             )
-                              ? "Type completely factorised product (e.g. 3x(x + 2))..."
+                              ? "e.g. 3x(x + 2)"
                               : ["gr9_alg_010", "gr9_alg_011", "gr9_alg_012", "gr9_alg_013"].includes(
                                   bundle.node_id
                                 )
-                              ? "Type simplified fraction (e.g. (x + 3)/(x - 2))..."
+                              ? "e.g. (x + 3)/(x - 2)"
                               : bundle.node_id === "gr9_equ_004"
-                              ? "Type both roots (e.g. x = -5/2 or x = 4)..."
+                              ? "e.g. x = -5/2 or x = 4"
                               : bundle.node_id.startsWith("gr9_equ_")
-                              ? "Type the value of x (e.g. 4 or -3/2)..."
-                              : "Type expression for the box above (e.g. 5^7)..."
+                              ? "e.g. 4 or -3/2"
+                              : "Type your answer..."
                           }
                           autoComplete="off"
                           spellCheck={false}
@@ -7299,19 +7346,73 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
             MODE B: FOCUSED PRACTICE STAGE OR MASTERY SUMMARY CARD (STAGE 3)
            =================================================================== */}
         {!isLessonMode && isPracticeStage && (
-          <div className={gridClass} style={gridStyle}>
-            {/* Left: Teacher's Notebook docked at 42% (We Do / You Do) */}
-            {notebookEl}
+          <div className="space-y-3">
+            {isMobilePracticeCollapsible && (
+              <div className="lg:hidden">
+                <button
+                  type="button"
+                  data-testid="mobile-notebook-toggle"
+                  aria-expanded={isMobilePracticeNotebookOpen}
+                  aria-controls="mobile-practice-notebook"
+                  onClick={() =>
+                    setIsMobilePracticeNotebookOpen((open) => !open)
+                  }
+                  className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left text-xs sm:text-sm font-semibold shadow-2xs transition cursor-pointer ${
+                    isSlate
+                      ? isMobilePracticeNotebookOpen
+                        ? "border-indigo-400 bg-indigo-950/90 text-indigo-100 hover:bg-indigo-900/90"
+                        : "border-indigo-500/70 bg-slate-900 text-indigo-200 hover:border-indigo-400 hover:bg-slate-800"
+                      : isMobilePracticeNotebookOpen
+                      ? "border-indigo-600 bg-indigo-600 text-white hover:bg-indigo-500"
+                      : "border-indigo-300 bg-indigo-50 text-indigo-900 hover:border-indigo-400 hover:bg-indigo-100/80"
+                  }`}
+                >
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 20 20"
+                      fill="currentColor"
+                      className="h-4 w-4 shrink-0"
+                    >
+                      <path d="M2 4.75A.75.75 0 0 1 2.75 4h5.5A2.75 2.75 0 0 1 11 6.75v9.5a.75.75 0 0 1-1.28.53A1.75 1.75 0 0 0 8.25 16h-5.5a.75.75 0 0 1-.75-.75V4.75ZM17.25 4h-5.5A2.75 2.75 0 0 0 9 6.75v9.5a.75.75 0 0 0 1.28.53A1.75 1.75 0 0 1 11.75 16h5.5a.75.75 0 0 0 .75-.75V4.75a.75.75 0 0 0-.75-.75Z" />
+                    </svg>
+                    <span className="truncate">
+                      {isMobilePracticeNotebookOpen
+                        ? "Hide Key Rule & Worked Example"
+                        : "Show Key Rule & Worked Example"}
+                    </span>
+                  </span>
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 20 20"
+                    fill="currentColor"
+                    className={`h-4 w-4 shrink-0 transition-transform duration-200 ${
+                      isMobilePracticeNotebookOpen ? "rotate-180" : ""
+                    }`}
+                  >
+                    <path
+                      fillRule="evenodd"
+                      d="M5.22 8.22a.75.75 0 0 1 1.06 0L10 11.94l3.72-3.72a.75.75 0 1 1 1.06 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L5.22 9.28a.75.75 0 0 1 0-1.06Z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
+                </button>
+              </div>
+            )}
 
-            {showMasterySummary ? (
-              <section
-                aria-label="Node Mastery Summary"
-                className={`rounded-2xl border shadow-xs p-6 space-y-5 ${
-                  isSlate
-                    ? "bg-slate-900 border-emerald-700/70 text-slate-100"
-                    : "bg-white border-emerald-200 text-slate-900"
-                }`}
-              >
+            <div className={gridClass} style={gridStyle}>
+              {/* Left: Teacher's Notebook docked at 42% (We Do / You Do) */}
+              {notebookEl}
+
+              {showMasterySummary ? (
+                <section
+                  aria-label="Node Mastery Summary"
+                  className={`min-w-0 rounded-2xl border shadow-xs p-5 sm:p-6 space-y-5 ${
+                    isSlate
+                      ? "bg-slate-900 border-emerald-700/70 text-slate-100"
+                      : "bg-white border-emerald-200 text-slate-900"
+                  }`}
+                >
                 <div className="flex items-start justify-between gap-3">
                   <div className="space-y-1">
                     <span
@@ -7451,7 +7552,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
               /* Primary Active Practice Card */
               <section
                 aria-label="Practice Question"
-                className={`rounded-2xl border shadow-xs p-5 space-y-4 ${
+                className={`min-w-0 rounded-2xl border shadow-xs p-4 sm:p-5 space-y-4 ${
                   isSlate
                     ? "bg-slate-900 border-slate-700 text-slate-100"
                     : "bg-white border-slate-200/90 text-slate-900"
@@ -7506,7 +7607,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2">
-                    {!inspector && isNotebookCollapsed && hasNotebook && expandBtn}
+                    {!inspector && isNotebookCollapsed && hasNotebook && (
+                      <span className="hidden lg:inline-flex">{expandBtn}</span>
+                    )}
                     {phase !== "I_DO" && (
                       <span className="text-[11px] font-semibold text-slate-400">
                         {phase === "WE_DO" ? "We Do" : "You Do"}
@@ -7529,14 +7632,20 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       className="w-full max-w-full"
                     />
                   </div>
-                ) : (
-                  !notebookVisible && (
+                ) : !desktopNotebookVisible ? (
+                  <GeometryCanvas
+                    visualPayload={bundle.visual_payload}
+                    dark={isSlate}
+                  />
+                ) : isMobilePracticeCollapsible &&
+                  !isMobilePracticeNotebookOpen ? (
+                  <div className="lg:hidden">
                     <GeometryCanvas
                       visualPayload={bundle.visual_payload}
                       dark={isSlate}
                     />
-                  )
-                )}
+                  </div>
+                ) : null}
 
                 <div className="space-y-4">
                   <div
@@ -7551,6 +7660,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       onSelect={(t) => {
                         setGlossaryToken(t);
                         setIsNotebookCollapsed(false);
+                        setIsMobilePracticeNotebookOpen(true);
                       }}
                     />
                   </div>
@@ -8323,21 +8433,21 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                     disabled={isPracticeInputDisabled}
                                     placeholder={
                                       multiLineGuide.mode === "quadratic_steps"
-                                        ? "Enter your final roots (e.g. x = -1/2 or x = 3)..."
+                                        ? "e.g. x = -1/2 or x = 3"
                                         : multiLineGuide.mode ===
                                           "factorisation_steps"
-                                        ? "Enter the completely factorised product..."
+                                        ? "Factorised answer..."
                                         : multiLineGuide.mode ===
                                           "algebraic_fraction_steps"
-                                        ? "Enter your final simplified fraction..."
+                                        ? "Simplified fraction..."
                                         : multiLineGuide.mode === "pattern_rule"
-                                        ? "Enter the general rule (e.g. 4n - 1)..."
+                                        ? "e.g. 4n - 1"
                                         : multiLineGuide.mode ===
                                           "algebraic_steps"
-                                        ? "Enter your final simplified expression..."
-                                        : `Enter your final answer (e.g. ${
+                                        ? "Type your answer..."
+                                        : `Type answer (e.g. ${
                                             multiLineGuide.targetVar || "x"
-                                          } = 5)...`
+                                          } = 5)`
                                     }
                                     autoComplete="off"
                                     spellCheck={false}
@@ -8683,29 +8793,29 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                 disabled={isPracticeInputDisabled}
                                 placeholder={
                                   submitResult?.sub_step_verified
-                                    ? "Now type the final simplified expression..."
+                                    ? "Final answer..."
                                     : bundle.required_ast_form ===
                                       "FACTORED_PRODUCT"
-                                    ? "Type completely factorised product (e.g. 3x(2x + 1))..."
+                                    ? "e.g. 3x(2x + 1)"
                                     : bundle.required_ast_form ===
                                       "SCIENTIFIC_NOTATION"
-                                    ? "Type scientific notation (e.g. 4,5 * 10^5)..."
+                                    ? "e.g. 4,5 * 10^5"
                                     : bundle.grading_mode === "ratio_exact"
-                                    ? "Type simplified ratio (e.g. 3:5)..."
+                                    ? "e.g. 3:5"
                                     : bundle.grading_mode === "currency_rounded"
-                                    ? "Type Rand amount (e.g. 1 250,00)..."
+                                    ? "e.g. 1 250,00"
                                     : bundle.task_id ===
                                         "state_restriction_value" ||
                                       (bundle.node_id === "gr9_equ_003" &&
                                         bundle.expect_integer)
-                                    ? "Type the excluded integer value (e.g. -3 or 4)..."
+                                    ? "e.g. -3 or 4"
                                     : bundle.expect_integer
-                                    ? "Type an integer value (e.g. -3 or 4)..."
+                                    ? "e.g. -3 or 4"
                                     : ["gr9_alg_010", "gr9_alg_011", "gr9_alg_012", "gr9_alg_013"].includes(
                                         bundle.node_id
                                       )
-                                    ? "Type simplified fraction (e.g. (x + 3)/(x - 2))..."
-                                    : "Type your mathematical expression..."
+                                    ? "e.g. (x + 3)/(x - 2)"
+                                    : "Type your answer..."
                                 }
                                 autoComplete="off"
                                 spellCheck={false}
@@ -9248,6 +9358,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                 })()}
               </section>
             )}
+            </div>
           </div>
         )}
       </div>
