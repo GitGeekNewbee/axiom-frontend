@@ -16,9 +16,25 @@ export interface DiagramCoord {
 export interface DiagramPoint {
   x: number;
   y: number;
-  label: string;
-  labelOffset: DiagramOffset;
+  label?: string;
+  labelOffset?: DiagramOffset;
   showDot?: boolean;
+  hideLabel?: boolean;
+}
+
+export interface DiagramDot {
+  x: number;
+  y: number;
+  r?: number;
+  fill?: string;
+  stroke?: string;
+}
+
+export interface DiagramCaption {
+  x: number;
+  y: number;
+  text: string;
+  fontSize?: number;
 }
 
 export type DiagramSegmentStyle = "solid" | "dashed" | "internal";
@@ -29,10 +45,10 @@ export interface DiagramSegment {
   id?: string;
   from: string;
   to: string;
-  style: DiagramSegmentStyle;
-  arrows: DiagramSegmentArrows;
-  parallelMarks: 0 | 1 | 2;
-  tickMarks: 0 | 1 | 2 | 3;
+  style?: DiagramSegmentStyle;
+  arrows?: DiagramSegmentArrows;
+  parallelMarks?: 0 | 1 | 2;
+  tickMarks?: 0 | 1 | 2 | 3;
   parallelMarkT?: number;
   tickMarkT?: number;
   extendStart?: number;
@@ -71,14 +87,16 @@ export interface DiagramAngle {
 
 export interface DiagramSpec {
   version: "1.0" | "1.1";
-  kind: "euclidean";
+  kind?: "euclidean" | "pattern" | string;
   viewBox: DiagramViewBox;
-  notToScale: boolean;
+  notToScale?: boolean;
   altText: string;
-  points: Record<string, DiagramPoint>;
-  segments: DiagramSegment[];
-  polygons: DiagramPolygon[];
-  angles: DiagramAngle[];
+  points?: Record<string, DiagramPoint>;
+  segments?: DiagramSegment[];
+  polygons?: DiagramPolygon[];
+  angles?: DiagramAngle[];
+  dots?: DiagramDot[];
+  captions?: DiagramCaption[];
 }
 
 export interface GeometryPreviewItem {

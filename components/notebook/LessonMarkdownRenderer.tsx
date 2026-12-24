@@ -675,7 +675,11 @@ export function parseGeometryDiagramSpec(
       error: "Unable to display geometry diagram (unsupported version).",
     };
   }
-  if (obj.kind !== undefined && obj.kind !== "euclidean") {
+  if (
+    obj.kind !== undefined &&
+    obj.kind !== "euclidean" &&
+    obj.kind !== "pattern"
+  ) {
     return {
       ok: false,
       error: "Unable to display geometry diagram (unsupported diagram kind).",
@@ -698,7 +702,20 @@ export function parseGeometryDiagramSpec(
       error: "Unable to display geometry diagram (invalid viewBox).",
     };
   }
-  const points = obj.points;
+  const dots = obj.dots === undefined ? undefined : obj.dots;
+  const captions = obj.captions === undefined ? undefined : obj.captions;
+  if (
+    (dots !== undefined && !Array.isArray(dots)) ||
+    (captions !== undefined && !Array.isArray(captions))
+  ) {
+    return {
+      ok: false,
+      error: "Unable to display geometry diagram (invalid pattern arrays).",
+    };
+  }
+  const hasDots = Array.isArray(dots) && dots.length > 0;
+  const points =
+    obj.points === undefined && hasDots ? {} : obj.points;
   if (!points || typeof points !== "object" || Array.isArray(points)) {
     return {
       ok: false,
@@ -724,7 +741,7 @@ export function parseGeometryDiagramSpec(
       : "Geometry diagram";
   const spec: DiagramSpec = {
     version: obj.version,
-    kind: "euclidean",
+    kind: obj.kind === "pattern" ? "pattern" : "euclidean",
     viewBox: {
       width: (viewBox as Record<string, number>).width,
       height: (viewBox as Record<string, number>).height,
@@ -735,6 +752,10 @@ export function parseGeometryDiagramSpec(
     segments: segments as DiagramSpec["segments"],
     polygons: polygons as DiagramSpec["polygons"],
     angles: angles as DiagramSpec["angles"],
+    ...(dots !== undefined ? { dots: dots as DiagramSpec["dots"] } : {}),
+    ...(captions !== undefined
+      ? { captions: captions as DiagramSpec["captions"] }
+      : {}),
   };
   return { ok: true, spec };
 }

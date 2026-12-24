@@ -1,10 +1,18 @@
 import React from "react";
-import type { DiagramPoint, DiagramSpec } from "@/lib/geometryTypes";
+import type {
+  DiagramCaption,
+  DiagramDot,
+  DiagramPoint,
+  DiagramSpec,
+} from "@/lib/geometryTypes";
+
+export type { DiagramCaption, DiagramDot, DiagramPoint, DiagramSpec };
 
 export interface GeometryDiagramProps {
   spec: DiagramSpec;
   className?: string;
   activeHighlightIds?: string[];
+  theme?: "light" | "slate";
 }
 
 interface Vec2 {
@@ -22,6 +30,14 @@ const SPOTLIGHT_STROKE = "#4338ca";
 const SPOTLIGHT_FILL = "rgba(67, 56, 202, 0.14)";
 const RIGHT_ANGLE_STANDARD_FILL = "rgba(100, 116, 139, 0.08)";
 const LEADER_LINE_STROKE = "#64748b";
+const DEFAULT_DOT_RADIUS = 5.5;
+const DEFAULT_DOT_FILL_LIGHT = "#4f46e5";
+const DEFAULT_DOT_STROKE_LIGHT = "#312e81";
+const DEFAULT_DOT_FILL_SLATE = "#818cf8";
+const DEFAULT_DOT_STROKE_SLATE = "#e0e7ff";
+const CAPTION_FILL_LIGHT = "#1e293b";
+const CAPTION_FILL_SLATE = "#e2e8f0";
+const JOINT_DOT_RADIUS = 2;
 const MUTED_OPACITY = 0.45;
 const LABEL_TEXT_FONT =
   "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
@@ -169,11 +185,35 @@ export function GeometryDiagram({
   spec,
   className,
   activeHighlightIds,
+  theme = "light",
 }: GeometryDiagramProps) {
+  if (
+    !spec ||
+    !spec.viewBox ||
+    !Number.isFinite(spec.viewBox.width) ||
+    !Number.isFinite(spec.viewBox.height) ||
+    spec.viewBox.width <= 0 ||
+    spec.viewBox.height <= 0
+  ) {
+    return null;
+  }
+
   const pointsMap: Record<string, DiagramPoint> = spec.points ?? {};
   const polygons = spec.polygons ?? [];
   const angles = spec.angles ?? [];
   const segments = spec.segments ?? [];
+  const dots: DiagramDot[] = spec.dots ?? [];
+  const captions: DiagramCaption[] = spec.captions ?? [];
+
+  const isSlateCanvas = theme === "slate";
+  const defaultDotFill = isSlateCanvas
+    ? DEFAULT_DOT_FILL_SLATE
+    : DEFAULT_DOT_FILL_LIGHT;
+  const defaultDotStroke = isSlateCanvas
+    ? DEFAULT_DOT_STROKE_SLATE
+    : DEFAULT_DOT_STROKE_LIGHT;
+  const captionFill = isSlateCanvas ? CAPTION_FILL_SLATE : CAPTION_FILL_LIGHT;
+  const maxSvgWidth = Math.max(420, Math.round(spec.viewBox.width));
 
   const spotlightSet =
     activeHighlightIds && activeHighlightIds.length > 0
@@ -690,9 +730,11 @@ export function GeometryDiagram({
     >
       <svg
         viewBox={`0 0 ${spec.viewBox.width} ${spec.viewBox.height}`}
+        preserveAspectRatio="xMidYMid meet"
         role="img"
         aria-label={spec.altText}
-        className="w-full max-w-[420px] h-auto mx-auto block select-none"
+        style={{ maxWidth: `min(100%, ${maxSvgWidth}px)` }}
+        className="w-full h-auto max-w-full mx-auto block select-none"
       >
         {/* Layer 1: Polygons */}
         <g data-layer="polygons">
@@ -725,8 +767,22 @@ export function GeometryDiagram({
 
         {/* Layer 4: Points */}
         <g data-layer="points">
-          {pointEntries.map(([pointId, point]) =>
-            point.showDot ? (
+          {pointEntries.map(([pointId, point]) => {
+            if (!point.showDot) {
+              return null;
+            }
+            if (point.hideLabel === true) {
+              return (
+                <circle
+                  key={`dot-${pointId}`}
+                  cx={fmt(point.x)}
+                  cy={fmt(point.y)}
+                  r={JOINT_DOT_RADIUS}
+                  fill={STROKE_INK}
+                />
+              );
+            }
+            return (
               <circle
                 key={`dot-${pointId}`}
                 cx={fmt(point.x)}
@@ -736,9 +792,30 @@ export function GeometryDiagram({
                 stroke="#ffffff"
                 strokeWidth={1.25}
               />
-            ) : null
-          )}
+            );
+          })}
         </g>
+
+        {/* Layer 4b: Pattern Dots */}
+        {dots.length > 0 ? (
+          <g data-layer="dots">
+            {dots.map((dot, index) => {
+              const dotFill = dot.fill || defaultDotFill;
+              const dotStroke = dot.stroke || defaultDotStroke;
+              return (
+                <circle
+                  key={`pattern-dot-${index}`}
+                  cx={fmt(dot.x)}
+                  cy={fmt(dot.y)}
+                  r={fmt(dot.r ?? DEFAULT_DOT_RADIUS)}
+                  fill={dotFill}
+                  stroke={dotStroke}
+                  strokeWidth={dotStroke === "none" ? 0 : 1.25}
+                />
+              );
+            })}
+          </g>
+        ) : null}
 
         {/* Layer 5: Leader lines and haloed text labels */}
         <g data-layer="labels">
@@ -844,7 +921,11 @@ export function GeometryDiagram({
           })}
 
           {pointEntries.map(([pointId, point]) => {
-            if (!point.label || point.label.trim().length === 0) {
+            if (
+              point.hideLabel === true ||
+              !point.label ||
+              point.label.trim().length === 0
+            ) {
               return null;
             }
             const lx = point.x + (point.labelOffset?.dx ?? 0);
@@ -870,6 +951,33 @@ export function GeometryDiagram({
             );
           })}
         </g>
+
+        {/* Layer 6: Pattern Captions */}
+        {captions.length > 0 ? (
+          <g data-layer="captions">
+            {captions.map((cap, index) => {
+              const captionText = cap.text?.trim();
+              if (!captionText) {
+                return null;
+              }
+              return (
+                <text
+                  key={`caption-${index}`}
+                  x={fmt(cap.x)}
+                  y={fmt(cap.y)}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fontFamily={LABEL_TEXT_FONT}
+                  fontSize={cap.fontSize ?? 13}
+                  fontWeight={600}
+                  fill={captionFill}
+                >
+                  {captionText}
+                </text>
+              );
+            })}
+          </g>
+        ) : null}
       </svg>
 
       {spec.notToScale ? (

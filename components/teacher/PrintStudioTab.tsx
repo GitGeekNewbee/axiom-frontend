@@ -659,9 +659,14 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
 
   const renderQuestionDiagram = (q: PackQuestionItem) => {
     if (q.diagram_spec) {
+      const isWideDiagram = q.diagram_spec.viewBox.width > 440;
       return (
-        <div className="my-2.5 max-w-md mx-auto bg-white rounded-xl p-2 border border-slate-200">
-          <GeometryDiagram spec={q.diagram_spec} />
+        <div
+          className={`my-2.5 w-full min-w-0 overflow-hidden ${
+            isWideDiagram ? "max-w-2xl" : "max-w-md"
+          } mx-auto bg-white text-slate-900 rounded-xl p-2 border border-slate-200`}
+        >
+          <GeometryDiagram spec={q.diagram_spec} className="w-full max-w-full" />
         </div>
       );
     }
@@ -1060,8 +1065,12 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
 
           {/* Projected Geometry Diagram */}
           {activeDiagram && (
-            <div className="max-w-xl mx-auto rounded-2xl border border-slate-200 bg-white p-4">
-              <GeometryDiagram spec={activeDiagram} />
+            <div
+              className={`w-full min-w-0 overflow-hidden ${
+                activeDiagram.viewBox.width > 440 ? "max-w-2xl" : "max-w-xl"
+              } mx-auto rounded-2xl border border-slate-200 bg-white text-slate-900 p-4`}
+            >
+              <GeometryDiagram spec={activeDiagram} className="w-full max-w-full" />
             </div>
           )}
           {!activeDiagram && activeVisual && (
