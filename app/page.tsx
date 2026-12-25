@@ -41,12 +41,20 @@ import {
   isEducatorUser,
   resetTeacherGodModeSelf,
 } from "../lib/teacherApi";
+import {
+  type CurriculumFrontierNode,
+  type DashboardPayload,
+  fetchCurriculumFrontier,
+  normaliseDashboardPayload,
+  normaliseProblemBundle,
+} from "../lib/practiceApi";
 
 function computeNextUnlockedLesson(params: {
   activeNodeId: string;
   blueprintById: Record<string, CompiledBlueprintSummary>;
   blueprints: CompiledBlueprintSummary[];
   dashboardLessons?: LearnerDashboardData["lessons"];
+  frontierByNode?: Record<string, CurriculumFrontierNode>;
   localProgressByNode: Record<string, number>;
 }): { node_id: string; topic_title: string } | null {
   const {
@@ -54,8 +62,17 @@ function computeNextUnlockedLesson(params: {
     blueprintById,
     blueprints,
     dashboardLessons,
+    frontierByNode = {},
     localProgressByNode,
   } = params;
+
+  const teacherUnlockedSet = new Set<string>();
+  for (const lesson of dashboardLessons ?? []) {
+    if (lesson.teacher_unlocked) teacherUnlockedSet.add(lesson.node_id);
+  }
+  for (const [nid, f] of Object.entries(frontierByNode)) {
+    if (f.teacher_unlocked) teacherUnlockedSet.add(nid);
+  }
 
   const currentBp = blueprintById[activeNodeId];
   if (currentBp && blueprints.length > 0) {
@@ -66,7 +83,10 @@ function computeNextUnlockedLesson(params: {
         (ubp): ubp is CompiledBlueprintSummary =>
           Boolean(ubp) &&
           !isBpDone(ubp.node_id) &&
-          ubp.prerequisite_ids.every((pid) => pid === activeNodeId || isBpDone(pid))
+          (teacherUnlockedSet.has(ubp.node_id) ||
+            ubp.prerequisite_ids.every(
+              (pid) => pid === activeNodeId || isBpDone(pid)
+            ))
       );
     if (readyUnlock) {
       return {
@@ -91,7 +111,10 @@ function computeNextUnlockedLesson(params: {
     const eligibleBp = orderedBps.find(
       (b) =>
         !isBpDone(b.node_id) &&
-        b.prerequisite_ids.every((pid) => pid === activeNodeId || isBpDone(pid))
+        (teacherUnlockedSet.has(b.node_id) ||
+          b.prerequisite_ids.every(
+            (pid) => pid === activeNodeId || isBpDone(pid)
+          ))
     );
     const fallbackBp = orderedBps.find((b) => !isBpDone(b.node_id));
     const chosenBp = eligibleBp || fallbackBp;
@@ -115,9 +138,11 @@ function computeNextUnlockedLesson(params: {
   const eligible = ordered.find(
     (l) =>
       !isDone(l) &&
-      l.prerequisites.every(
-        (p) => p.is_mastered || p.node_id === activeNodeId
-      )
+      (Boolean(l.teacher_unlocked) ||
+        teacherUnlockedSet.has(l.node_id) ||
+        l.prerequisites.every(
+          (p) => p.is_mastered || p.node_id === activeNodeId
+        ))
   );
   const fallback = ordered.find((l) => !isDone(l));
   const chosen = eligible || fallback;
@@ -174,11 +199,6 @@ const INSPECTOR_NODES = [
   },
   { id: "gr9_pfa_014", label: "gr9_pfa_014 (Grade 9 Exponential Equations)" },
 ];
-
-type DashboardPayload = LearnerDashboardData & {
-  kp_passes_by_node?: Record<string, Record<string, number>>;
-  kp_targets_by_node?: Record<string, Record<string, number>>;
-};
 
 async function requestBlueprintsCatalog(
   signal?: AbortSignal
@@ -247,10 +267,11 @@ async function requestProblemBundle(opts: {
       };
     }
     const data = await res.json();
-    if (!data.node_id || !data.prompt_sa_latex) {
+    const normalisedBundle = normaliseProblemBundle(data);
+    if (!normalisedBundle) {
       return { bundle: null, error: null };
     }
-    return { bundle: data as GeneratedProblemBundle, error: null };
+    return { bundle: normalisedBundle, error: null };
   } catch (err) {
     if (
       opts.signal?.aborted ||
@@ -287,7 +308,8 @@ async function requestDashboardData(
     );
     if (handleUnauthorizedResponse(res.status)) return null;
     if (!res.ok) return null;
-    return (await res.json()) as DashboardPayload;
+    const raw = await res.json();
+    return normaliseDashboardPayload(raw);
   } catch {
     return null;
   }
@@ -324,6 +346,9 @@ function AxiomPracticeContent() {
   const [bundle, setBundle] = useState<GeneratedProblemBundle | null>(null);
   const [dashboardData, setDashboardData] =
     useState<DashboardPayload | null>(null);
+  const [frontierByNode, setFrontierByNode] = useState<
+    Record<string, CurriculumFrontierNode>
+  >({});
   const [dashboardLoading, setDashboardLoading] = useState<boolean>(true);
   const [blueprints, setBlueprints] = useState<CompiledBlueprintSummary[]>([]);
   const [loading, setLoading] = useState<boolean>(initialView === "LESSON");
@@ -516,7 +541,7 @@ function AxiomPracticeContent() {
       }
 
       (async () => {
-        const [probRes, dashRes, bpList] = await Promise.all([
+        const [probRes, dashRes, bpList, frontierRes] = await Promise.all([
           shouldAutoFetchLesson && practiceController
             ? requestProblemBundle({
                 learnerId,
@@ -526,10 +551,12 @@ function AxiomPracticeContent() {
             : Promise.resolve(null),
           requestDashboardData(learnerId, metaAbort.signal),
           requestBlueprintsCatalog(metaAbort.signal),
+          fetchCurriculumFrontier({ learnerId, signal: metaAbort.signal }),
         ]);
 
         if (!cancelled && !metaAbort.signal.aborted) {
           if (bpList.length > 0) setBlueprints(bpList);
+          if (frontierRes) setFrontierByNode(frontierRes.by_node);
           applyDashboardPayload(dashRes, learnerId);
           setDashboardLoading(false);
         }
@@ -712,12 +739,21 @@ function AxiomPracticeContent() {
       dashboardAbortRef.current = controller;
       const seq = ++dashboardReqSeqRef.current;
 
-      const dData = await requestDashboardData(useLearner, controller.signal);
+      const [dData, frontierRes] = await Promise.all([
+        requestDashboardData(useLearner, controller.signal),
+        fetchCurriculumFrontier({
+          learnerId: useLearner,
+          signal: controller.signal,
+        }),
+      ]);
       if (controller.signal.aborted || seq !== dashboardReqSeqRef.current) {
         return;
       }
       if (dashboardAbortRef.current === controller) {
         dashboardAbortRef.current = null;
+      }
+      if (frontierRes) {
+        setFrontierByNode(frontierRes.by_node);
       }
       applyDashboardPayload(dData, useLearner);
     },
@@ -824,6 +860,7 @@ function AxiomPracticeContent() {
       pendingResetKeyRef.current = null;
     } else if (
       response.evaluation_status === "INCORRECT" &&
+      !(response.retry_fork_active && response.slip_retry_available) &&
       reviewReturnKp === null
     ) {
       pendingCorrectKeyRef.current = null;
@@ -1169,6 +1206,7 @@ function AxiomPracticeContent() {
         blueprintById,
         blueprints,
         dashboardLessons: dashboardData?.lessons,
+        frontierByNode,
         localProgressByNode,
       }),
     [
@@ -1176,6 +1214,7 @@ function AxiomPracticeContent() {
       blueprintById,
       blueprints,
       dashboardData?.lessons,
+      frontierByNode,
       localProgressByNode,
     ]
   );
@@ -1592,6 +1631,7 @@ function AxiomPracticeContent() {
             data={dashboardData}
             localProgressByNode={localProgressByNode}
             blueprints={blueprints}
+            frontierByNode={frontierByNode}
             onSelectLesson={handleSelectLessonFromDashboard}
             onAutoRoute={handleAutoRoutePractice}
             inspector={effectiveInspectorMode}
@@ -1705,6 +1745,27 @@ function AxiomPracticeContent() {
           hasBlueprintLesson={Boolean(
             activeBlueprint?.has_lesson_markdown || bundle.lesson_markdown
           )}
+          teacherUnlocked={Boolean(
+            bundle.teacher_unlocked ||
+              frontierByNode[bundle.node_id]?.teacher_unlocked ||
+              dashboardData?.lessons.find((l) => l.node_id === bundle.node_id)
+                ?.teacher_unlocked
+          )}
+          hasIncompletePrerequisites={Boolean(
+            bundle.has_incomplete_prerequisites ||
+              frontierByNode[bundle.node_id]?.has_incomplete_prerequisites ||
+              dashboardData?.lessons.find((l) => l.node_id === bundle.node_id)
+                ?.has_incomplete_prerequisites
+          )}
+          incompletePrerequisiteIds={
+            bundle.incomplete_prerequisite_ids &&
+            bundle.incomplete_prerequisite_ids.length > 0
+              ? bundle.incomplete_prerequisite_ids
+              : frontierByNode[bundle.node_id]?.incomplete_prerequisite_ids ??
+                dashboardData?.lessons.find((l) => l.node_id === bundle.node_id)
+                  ?.incomplete_prerequisite_ids ??
+                []
+          }
           topicTitle={
             activeBlueprint?.title ||
             BLUEPRINT_NODE_METADATA[bundle.node_id]?.title ||

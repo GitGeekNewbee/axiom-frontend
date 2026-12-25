@@ -8,11 +8,13 @@ import {
   resolveBlueprintTitle,
 } from "../LearnerDashboard";
 import {
+  fetchTeacherClassUnlocks,
   fetchTeacherMastery,
   formatSaNumber,
   formatSaPercent,
   type HeatmapCellStatus,
   type TeacherMasteryResponse,
+  updateTeacherClassUnlock,
 } from "../../lib/teacherApi";
 
 interface MasteryTabProps {
@@ -97,7 +99,21 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
     "ALL"
   );
   const [strandFilter, setStrandFilter] = useState<string>("ALL");
+  const [unlockSearch, setUnlockSearch] = useState<string>("");
+  const [showUnlockedOnly, setShowUnlockedOnly] = useState<boolean>(false);
+  const [classUnlocksByNode, setClassUnlocksByNode] = useState<
+    Record<string, boolean>
+  >({});
+  const [unlockSavingByNode, setUnlockSavingByNode] = useState<
+    Record<string, boolean>
+  >({});
+  const [unlockNotice, setUnlockNotice] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
   const [refreshTick, setRefreshTick] = useState<number>(0);
+
+  const cohortKey = "default";
 
   useEffect(() => {
     const controller = new AbortController();
@@ -107,12 +123,37 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
       setLoading(true);
       setError(null);
       try {
-        const res = await fetchTeacherMastery({
-          grade,
-          signal: controller.signal,
-        });
+        const [masteryRes, classUnlocksRes] = await Promise.all([
+          fetchTeacherMastery({
+            grade,
+            signal: controller.signal,
+          }),
+          fetchTeacherClassUnlocks({
+            grade,
+            cohortKey,
+            signal: controller.signal,
+          }).catch(() => null),
+        ]);
         if (!cancelled) {
-          setData(res);
+          const mergedUnlocks: Record<string, boolean> = {};
+          for (const n of masteryRes.nodes) {
+            mergedUnlocks[n.node_id] = Boolean(n.teacher_unlocked);
+          }
+          if (classUnlocksRes) {
+            for (const [nid, unlocked] of Object.entries(
+              classUnlocksRes.unlocks_by_node
+            )) {
+              mergedUnlocks[nid] = Boolean(unlocked);
+            }
+          }
+          setClassUnlocksByNode(mergedUnlocks);
+          setData({
+            ...masteryRes,
+            nodes: masteryRes.nodes.map((n) => ({
+              ...n,
+              teacher_unlocked: Boolean(mergedUnlocks[n.node_id]),
+            })),
+          });
         }
       } catch (err) {
         if (
@@ -140,6 +181,85 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
       controller.abort();
     };
   }, [grade, refreshTick]);
+
+  const handleToggleClassUnlock = async (
+    nodeId: string,
+    nodeTitle: string,
+    nextUnlocked: boolean
+  ) => {
+    if (unlockSavingByNode[nodeId]) return;
+    const prevUnlocked = Boolean(classUnlocksByNode[nodeId]);
+
+    setUnlockSavingByNode((prev) => ({ ...prev, [nodeId]: true }));
+    setUnlockNotice(null);
+    setClassUnlocksByNode((prev) => ({ ...prev, [nodeId]: nextUnlocked }));
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            nodes: prev.nodes.map((n) =>
+              n.node_id === nodeId
+                ? { ...n, teacher_unlocked: nextUnlocked }
+                : n
+            ),
+          }
+        : prev
+    );
+
+    try {
+      const res = await updateTeacherClassUnlock({
+        nodeId,
+        unlocked: nextUnlocked,
+        grade,
+        cohortKey,
+      });
+      const confirmed = Boolean(res.teacher_unlocked);
+      setClassUnlocksByNode((prev) => ({ ...prev, [nodeId]: confirmed }));
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              nodes: prev.nodes.map((n) =>
+                n.node_id === nodeId
+                  ? { ...n, teacher_unlocked: confirmed }
+                  : n
+              ),
+            }
+          : prev
+      );
+      setUnlockNotice({
+        type: "success",
+        message:
+          res.message ||
+          (confirmed
+            ? `${nodeTitle} is now unlocked for Grade ${grade}.`
+            : `${nodeTitle} has returned to standard prerequisite order for Grade ${grade}.`),
+      });
+    } catch (err) {
+      setClassUnlocksByNode((prev) => ({ ...prev, [nodeId]: prevUnlocked }));
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              nodes: prev.nodes.map((n) =>
+                n.node_id === nodeId
+                  ? { ...n, teacher_unlocked: prevUnlocked }
+                  : n
+              ),
+            }
+          : prev
+      );
+      setUnlockNotice({
+        type: "error",
+        message:
+          err instanceof Error
+            ? err.message
+            : `Could not update class unlock for ${nodeTitle}.`,
+      });
+    } finally {
+      setUnlockSavingByNode((prev) => ({ ...prev, [nodeId]: false }));
+    }
+  };
 
   const blueprintById = useMemo(() => {
     const map: Record<string, CompiledBlueprintSummary> = {};
@@ -194,17 +314,43 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
             macro_strand: bp.macro_strand,
             term: bp.term,
             exam_paper: inferExamPaper(bp.macro_strand, bp.node_id),
+            teacher_unlocked: Boolean(classUnlocksByNode[bp.node_id]),
           }));
 
-    return sourceNodes.filter((n) => {
-      const bp = blueprintById[n.node_id];
-      const strand = n.macro_strand || bp?.macro_strand || "";
-      const paper = n.exam_paper || inferExamPaper(strand, n.node_id);
-      if (paperFilter !== "ALL" && paper !== paperFilter) return false;
-      if (strandFilter !== "ALL" && strand !== strandFilter) return false;
-      return true;
+    return sourceNodes
+      .map((n) => ({
+        ...n,
+        teacher_unlocked: Boolean(
+          classUnlocksByNode[n.node_id] ?? n.teacher_unlocked
+        ),
+      }))
+      .filter((n) => {
+        const bp = blueprintById[n.node_id];
+        const strand = n.macro_strand || bp?.macro_strand || "";
+        const paper = n.exam_paper || inferExamPaper(strand, n.node_id);
+        if (paperFilter !== "ALL" && paper !== paperFilter) return false;
+        if (strandFilter !== "ALL" && strand !== strandFilter) return false;
+        return true;
+      });
+  }, [data, blueprints, blueprintById, classUnlocksByNode, paperFilter, strandFilter]);
+
+  const unlockedNodesCount = useMemo(
+    () => filteredNodes.filter((n) => n.teacher_unlocked).length,
+    [filteredNodes]
+  );
+
+  const visibleUnlockNodes = useMemo(() => {
+    const query = unlockSearch.trim().toLowerCase();
+    return filteredNodes.filter((n) => {
+      if (showUnlockedOnly && !n.teacher_unlocked) return false;
+      if (!query) return true;
+      return (
+        n.title.toLowerCase().includes(query) ||
+        n.node_id.toLowerCase().includes(query) ||
+        (n.topic || "").toLowerCase().includes(query)
+      );
     });
-  }, [data, blueprints, blueprintById, paperFilter, strandFilter]);
+  }, [filteredNodes, showUnlockedOnly, unlockSearch]);
 
   const cardSurface = isSlate
     ? "border-slate-700 bg-slate-900 text-slate-100"
@@ -561,6 +707,191 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
         )}
       </section>
 
+      {/* Class-Level Teacher Topic Unlocks (Separate from Teacher God Mode) */}
+      <section
+        aria-label="Class Topic Unlocks"
+        data-testid="class-unlocks-section"
+        className={`rounded-2xl border p-4 sm:p-5 shadow-2xs space-y-3.5 ${cardSurface}`}
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-bold">Class Topic Unlocks</h2>
+              <span
+                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tabular-nums ${
+                  unlockedNodesCount > 0
+                    ? isSlate
+                      ? "border-indigo-700 bg-indigo-950/70 text-indigo-200"
+                      : "border-indigo-200 bg-indigo-50 text-indigo-800"
+                    : isSlate
+                    ? "border-slate-700 bg-slate-800 text-slate-300"
+                    : "border-slate-200 bg-slate-100 text-slate-600"
+                }`}
+              >
+                {formatSaNumber(unlockedNodesCount)} unlocked for Grade {grade}
+              </span>
+            </div>
+            <p className={`text-xs leading-relaxed ${mutedText}`}>
+              Open any Grade {grade} CAPS topic for your whole class ahead of
+              its prerequisites so learners can practise what you are teaching
+              this week. Unfinished prerequisites stay visibly In Progress
+              (never marked mastered).
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <input
+              type="search"
+              value={unlockSearch}
+              onChange={(e) => setUnlockSearch(e.target.value)}
+              placeholder="Filter topics..."
+              aria-label="Filter curriculum topics for class unlock"
+              className={`flex-1 sm:w-48 rounded-lg border px-2.5 py-1.5 text-xs focus:border-indigo-500 focus:outline-hidden ${
+                isSlate
+                  ? "border-slate-700 bg-slate-800 text-slate-100 placeholder:text-slate-400"
+                  : "border-slate-300 bg-white text-slate-900 placeholder:text-slate-400"
+              }`}
+            />
+            <button
+              type="button"
+              onClick={() => setShowUnlockedOnly((v) => !v)}
+              className={`shrink-0 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                showUnlockedOnly
+                  ? "border-indigo-500 bg-indigo-600 text-white"
+                  : isSlate
+                  ? "border-slate-700 bg-slate-800 text-slate-300 hover:border-indigo-400"
+                  : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-indigo-50"
+              }`}
+            >
+              {showUnlockedOnly ? "Showing Unlocked Only" : "Unlocked Only"}
+            </button>
+          </div>
+        </div>
+
+        {unlockNotice && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`rounded-xl border px-3.5 py-2 text-xs font-medium ${
+              unlockNotice.type === "error"
+                ? isSlate
+                  ? "border-rose-800 bg-rose-950/60 text-rose-200"
+                  : "border-rose-200 bg-rose-50 text-rose-800"
+                : isSlate
+                ? "border-indigo-700/70 bg-indigo-950/50 text-indigo-200"
+                : "border-indigo-200 bg-indigo-50/80 text-indigo-900"
+            }`}
+          >
+            {unlockNotice.message}
+          </div>
+        )}
+
+        {visibleUnlockNodes.length === 0 ? (
+          <div
+            className={`rounded-xl border border-dashed p-5 text-center text-xs ${
+              isSlate
+                ? "border-slate-700 text-slate-400"
+                : "border-slate-200 text-slate-500"
+            }`}
+          >
+            No curriculum topics match the current filter.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-96 overflow-y-auto pr-0.5">
+            {visibleUnlockNodes.map((node) => {
+              const bp = blueprintById[node.node_id];
+              const isUnlocked = Boolean(node.teacher_unlocked);
+              const isSaving = Boolean(unlockSavingByNode[node.node_id]);
+              const termNum = node.term ?? bp?.term ?? null;
+              const topicLabel = node.topic || bp?.topic || null;
+
+              return (
+                <div
+                  key={node.node_id}
+                  data-testid={`class-unlock-row-${node.node_id}`}
+                  className={`flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 transition ${
+                    isUnlocked
+                      ? isSlate
+                        ? "border-indigo-600/80 bg-indigo-950/30"
+                        : "border-indigo-200 bg-indigo-50/45"
+                      : isSlate
+                      ? "border-slate-700/80 bg-slate-800/45"
+                      : "border-slate-200 bg-slate-50/60"
+                  }`}
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p className="text-xs sm:text-sm font-semibold leading-snug break-words">
+                        {node.title}
+                      </p>
+                      {isUnlocked && (
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                            isSlate
+                              ? "border-indigo-600 bg-indigo-950 text-indigo-200"
+                              : "border-indigo-200 bg-white text-indigo-700"
+                          }`}
+                        >
+                          Unlocked for Class
+                        </span>
+                      )}
+                    </div>
+                    <p className={`text-[11px] truncate ${mutedText}`}>
+                      {termNum ? `Term ${termNum} · ` : ""}
+                      {topicLabel ? `${topicLabel} · ` : ""}
+                      <span className="font-mono">{node.node_id}</span>
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={isUnlocked}
+                    aria-label={`Unlock for Class: ${node.title}`}
+                    data-testid={`class-unlock-toggle-${node.node_id}`}
+                    disabled={isSaving}
+                    onClick={() =>
+                      void handleToggleClassUnlock(
+                        node.node_id,
+                        node.title,
+                        !isUnlocked
+                      )
+                    }
+                    className={`shrink-0 inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+                      isUnlocked
+                        ? "border-indigo-500 bg-indigo-600 text-white hover:bg-indigo-500"
+                        : isSlate
+                        ? "border-slate-600 bg-slate-900 text-slate-200 hover:border-indigo-400"
+                        : "border-slate-300 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/50"
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
+                        isUnlocked
+                          ? "bg-white/30 justify-end"
+                          : isSlate
+                          ? "bg-slate-700 justify-start"
+                          : "bg-slate-200 justify-start"
+                      }`}
+                    >
+                      <span
+                        className={`h-3 w-3 rounded-full transition-transform ${
+                          isUnlocked ? "bg-white" : "bg-slate-500"
+                        }`}
+                      />
+                    </span>
+                    <span className="whitespace-nowrap">
+                      {isSaving ? "Saving..." : "Unlock for Class"}
+                    </span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       {/* Compact Class-by-Node Mastery Heatmap Matrix */}
       <section
         aria-label="Class Mastery Heatmap"
@@ -645,14 +976,24 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
                       <button
                         type="button"
                         onClick={() => onOpenPrintStudio(node.node_id, 1)}
-                        title={`${node.title} (${node.node_id}) — Open in Print Studio`}
-                        className={`mx-auto block max-w-[74px] truncate rounded px-1 py-0.5 font-mono text-[10px] transition cursor-pointer ${
+                        title={`${node.title} (${node.node_id})${
+                          node.teacher_unlocked ? " · Unlocked for Class" : ""
+                        } — Open in Print Studio`}
+                        className={`mx-auto flex items-center justify-center gap-1 max-w-[82px] truncate rounded px-1 py-0.5 font-mono text-[10px] transition cursor-pointer ${
                           isSlate
                             ? "text-indigo-300 hover:bg-slate-800 hover:text-white"
                             : "text-indigo-700 hover:bg-indigo-50"
                         }`}
                       >
-                        {node.node_id.replace(/^gr9_/, "")}
+                        {node.teacher_unlocked && (
+                          <span
+                            aria-label="Unlocked for Class"
+                            className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-500"
+                          />
+                        )}
+                        <span className="truncate">
+                          {node.node_id.replace(/^gr9_/, "")}
+                        </span>
                       </button>
                     </th>
                   ))}

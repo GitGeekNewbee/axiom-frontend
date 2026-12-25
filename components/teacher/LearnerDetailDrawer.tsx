@@ -477,6 +477,16 @@ export const LearnerDetailDrawer: React.FC<LearnerDetailDrawerProps> = ({
                 <p className="mt-0.5 text-lg font-bold tabular-nums">
                   {formatSaNumber(activeDetail.summary.socratic_recoveries)}
                 </p>
+                {activeDetail.summary.slip_retries_used > 0 && (
+                  <p className={`mt-0.5 text-[11px] ${mutedText}`}>
+                    {formatSaNumber(activeDetail.summary.slip_retries_used)}{" "}
+                    slip{" "}
+                    {activeDetail.summary.slip_retries_used === 1
+                      ? "retry"
+                      : "retries"}{" "}
+                    used
+                  </p>
+                )}
               </div>
               <div className={`rounded-xl border p-3 ${sectionBg}`}>
                 <p className={`text-[11px] font-semibold ${mutedText}`}>
@@ -570,6 +580,8 @@ export const LearnerDetailDrawer: React.FC<LearnerDetailDrawerProps> = ({
                           title={`${att.node_title || att.node_id} (KP ${
                             att.cognitive_level
                           }) · ${status}${
+                            att.used_slip_retry ? " · Slip Retry" : ""
+                          }${
                             att.raw_input ? ` · Entered: ${att.raw_input}` : ""
                           }`}
                           className={`inline-block h-3.5 w-3.5 rounded-xs ${tileClass}`}
@@ -627,6 +639,17 @@ export const LearnerDetailDrawer: React.FC<LearnerDetailDrawerProps> = ({
                               {att.socratic_recovered && (
                                 <span className="rounded bg-indigo-600/15 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-600 dark:text-indigo-300">
                                   Socratic Recovery
+                                </span>
+                              )}
+                              {att.used_slip_retry && (
+                                <span
+                                  className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                                    isSlate
+                                      ? "border-slate-600 bg-slate-800 text-slate-300"
+                                      : "border-slate-200 bg-slate-100 text-slate-600"
+                                  }`}
+                                >
+                                  Slip Retry
                                 </span>
                               )}
                             </div>

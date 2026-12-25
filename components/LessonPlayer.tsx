@@ -12,7 +12,23 @@ import { EalPrompt } from "./notebook/EalToken";
 import type { WorkspaceTheme } from "./notebook/theme";
 import { getApiBaseUrl } from "../lib/api";
 import { getAuthHeaders, handleUnauthorizedResponse } from "../lib/auth";
+import {
+  DEFAULT_SLIP_RETRY_BANNER,
+  normalisePracticeSubmitResponse,
+  submitPracticeRetryChoice,
+  type PracticeRetryChoiceRequest,
+  type PracticeRetryChoiceResponse,
+  type PracticeRetryMode,
+  type PracticeSubmitRequest,
+} from "../lib/practiceApi";
 import { fetchTeacherGodModeAnswer } from "../lib/teacherApi";
+
+export type {
+  PracticeRetryChoiceRequest,
+  PracticeRetryChoiceResponse,
+  PracticeRetryMode,
+  PracticeSubmitRequest,
+};
 import type { DiagramSpec } from "../lib/geometryTypes";
 import { GeometryDiagram } from "./geometry/GeometryDiagram";
 import StatementReasonPicker, {
@@ -159,6 +175,15 @@ export interface GeneratedProblemBundle {
   allow_direct_final_answer?: boolean;
   task_type?: "LESSON" | "REVIEW" | "REMEDIATION" | string;
   is_spaced_repetition_review?: boolean;
+  /** Class-Level Teacher Unlock metadata from GET /v1/practice/next. */
+  teacher_unlocked?: boolean;
+  has_incomplete_prerequisites?: boolean;
+  incomplete_prerequisite_ids?: string[];
+  /** Capped 1-Slip Retry Fork metadata when resuming an active session. */
+  retry_fork_active?: boolean;
+  slip_retry_available?: boolean;
+  used_slip_retry?: boolean;
+  slip_retry_banner?: string | null;
 }
 
 export interface LineDiagnosticResponse {
@@ -222,6 +247,10 @@ export interface PracticeSubmitResponse {
     | "WORKING_STEPS_REQUIRED"
     | string
     | null;
+  retry_fork_active: boolean;
+  slip_retry_available: boolean;
+  used_slip_retry: boolean;
+  slip_retry_banner: string | null;
 }
 
 export type LessonStage =
@@ -4742,6 +4771,10 @@ export interface LessonPlayerProps {
   onJumpToStage?: (kp: number) => void;
   onInstantMasterNode?: () => Promise<void> | void;
   onTeacherResetSelf?: () => Promise<void> | void;
+  /** Fallback Class-Level Teacher Unlock flags when absent on bundle. */
+  teacherUnlocked?: boolean;
+  hasIncompletePrerequisites?: boolean;
+  incompletePrerequisiteIds?: string[];
 }
 
 // Persist seen lesson intros & completed KP worked examples across transient
@@ -4749,6 +4782,29 @@ export interface LessonPlayerProps {
 // the player after a retry or streak reset).
 const SEEN_LESSON_NODE_KEYS = new Set<string>();
 const COMPLETED_KP_KEYS = new Set<string>();
+
+type RetryForkPhase = "NONE" | "FORK_DECISION" | "SLIP_RETRY_ENTRY";
+
+function isMcqProblemBundle(
+  bundle: GeneratedProblemBundle,
+  resolvedUiInputType: UiInputType
+): boolean {
+  const rawUi = (bundle.ui_input_type || "").toLowerCase();
+  const rawGrading = (bundle.grading_mode || "").toUpperCase();
+  const rawAst = (bundle.required_ast_form || "").toUpperCase();
+  const rawWorking = (bundle.working_mode || "").toUpperCase();
+  return (
+    resolvedUiInputType === "single_select_mcq" ||
+    resolvedUiInputType === "multi_select_chips" ||
+    rawUi === "single_select_mcq" ||
+    rawUi === "multi_select_chips" ||
+    rawUi === "conceptual_mc" ||
+    rawGrading === "CONCEPTUAL_MC" ||
+    rawAst === "CONCEPTUAL_MC" ||
+    rawWorking === "CONCEPTUAL_MC" ||
+    Boolean(bundle.mc_options && bundle.mc_options.length > 0)
+  );
+}
 
 function isRetryOrTwinFsmState(fsmState?: string | null): boolean {
   return (
@@ -4792,6 +4848,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   onJumpToStage,
   onInstantMasterNode,
   onTeacherResetSelf,
+  teacherUnlocked: teacherUnlockedProp,
+  hasIncompletePrerequisites: hasIncompletePrerequisitesProp,
+  incompletePrerequisiteIds: incompletePrerequisiteIdsProp,
 }) => {
   const isSlate = theme === "slate";
   const effectiveKpTarget =
@@ -4803,6 +4862,31 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const effectiveStreakResetPolicy =
     bundle.streak_reset_policy ?? streakResetPolicyProp ?? null;
   const uiInputType = resolveUiInputType(bundle);
+  const isMcqProblem = isMcqProblemBundle(bundle, uiInputType);
+  const initialForkActive = Boolean(
+    !isMcqProblem &&
+      bundle.retry_fork_active &&
+      bundle.slip_retry_available &&
+      !bundle.used_slip_retry
+  );
+  const isTeacherUnlockedNode =
+    bundle.teacher_unlocked !== undefined
+      ? Boolean(bundle.teacher_unlocked)
+      : Boolean(teacherUnlockedProp);
+  const effectiveIncompletePrereqIds =
+    bundle.incomplete_prerequisite_ids &&
+    bundle.incomplete_prerequisite_ids.length > 0
+      ? bundle.incomplete_prerequisite_ids
+      : incompletePrerequisiteIdsProp ?? [];
+  const hasIncompletePrereqs =
+    bundle.has_incomplete_prerequisites !== undefined
+      ? Boolean(bundle.has_incomplete_prerequisites)
+      : Boolean(
+          hasIncompletePrerequisitesProp ||
+            effectiveIncompletePrereqIds.length > 0
+        );
+  const showTeacherUnlockReminder =
+    isTeacherUnlockedNode && hasIncompletePrereqs;
   const multiPartFields = useMemo(
     () => (uiInputType === "multi_part_inputs" ? deriveMultiPartMeta(bundle) : []),
     [uiInputType, bundle]
@@ -4909,8 +4993,25 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const [activeMultiLineRetryHint, setActiveMultiLineRetryHint] = useState<
     string | null
   >(null);
+  const [retryForkPhase, setRetryForkPhase] = useState<RetryForkPhase>(() =>
+    initialForkActive ? "FORK_DECISION" : "NONE"
+  );
+  const [slipRetryAvailable, setSlipRetryAvailable] = useState<boolean>(() =>
+    Boolean(!isMcqProblem && bundle.slip_retry_available)
+  );
+  const [usedSlipRetry, setUsedSlipRetry] = useState<boolean>(() =>
+    Boolean(bundle.used_slip_retry)
+  );
+  const [slipRetryBanner, setSlipRetryBanner] = useState<string | null>(() =>
+    initialForkActive
+      ? bundle.slip_retry_banner || DEFAULT_SLIP_RETRY_BANNER
+      : null
+  );
+  const [isChoosingStepByStep, setIsChoosingStepByStep] =
+    useState<boolean>(false);
   const isBundleMultiLineRetry =
     uiInputType === "multi_line_steps" &&
+    !initialForkActive &&
     (bundle.fsm_state === "S1_SOCRATIC_RETRY" ||
       bundle.fsm_state === "S2_SOCRATIC_GUIDED");
   const [showAttempt1Steps, setShowAttempt1Steps] = useState<boolean>(
@@ -5108,6 +5209,15 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     );
     setActiveRetryWorkingPrompt(null);
     setRetryWorkingSteps([]);
+    setRetryForkPhase(initialForkActive ? "FORK_DECISION" : "NONE");
+    setSlipRetryAvailable(Boolean(!isMcqProblem && bundle.slip_retry_available));
+    setUsedSlipRetry(Boolean(bundle.used_slip_retry));
+    setSlipRetryBanner(
+      initialForkActive
+        ? bundle.slip_retry_banner || DEFAULT_SLIP_RETRY_BANNER
+        : null
+    );
+    setIsChoosingStepByStep(false);
     setSelectedReasonCode("");
     setReasonQuery("");
     setSubmitResult(null);
@@ -5859,7 +5969,26 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   };
 
   const submitPracticePayload = async (rawInputValue: string) => {
-    if (!rawInputValue.trim() || isSubmitting) return;
+    if (!rawInputValue.trim() || isSubmitting || isChoosingStepByStep) return;
+
+    const isSlipRetryAttempt = Boolean(
+      !isMcqProblem &&
+        retryForkPhase === "SLIP_RETRY_ENTRY" &&
+        slipRetryAvailable &&
+        !usedSlipRetry
+    );
+    const isStepByStepRetry = Boolean(
+      isBundleMultiLineRetry ||
+        Boolean(activeRetryWorkingPrompt) ||
+        (submitResult &&
+          (submitResult.fsm_state === "S1_SOCRATIC_RETRY" ||
+            submitResult.fsm_state === "S2_SOCRATIC_GUIDED"))
+    );
+    const retryMode: PracticeRetryMode = isSlipRetryAttempt
+      ? "slip_retry"
+      : isStepByStepRetry
+      ? "step_by_step"
+      : "default";
 
     setIsSubmitting(true);
     setNetworkError(null);
@@ -5878,21 +6007,24 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
     try {
       const resolvedApiBase = apiBaseUrl || getApiBaseUrl();
+      const submitBody: PracticeSubmitRequest = {
+        learner_id: learnerId,
+        problem_instance_id: bundle.problem_instance_id,
+        raw_input: rawInputValue.trim(),
+        reason_code: selectedReasonCode || null,
+        response_time_ms: responseTimeMs,
+        event_id: eventId,
+        client_timestamp: new Date().toISOString(),
+        hint_assisted: hintAssistedForProblem || hintTier > 0,
+        is_slip_retry: isSlipRetryAttempt,
+        retry_mode: retryMode,
+      };
       const res = await fetch(`${resolvedApiBase}/v1/practice/submit`, {
         method: "POST",
         headers: getAuthHeaders({
           "Content-Type": "application/json",
         }),
-        body: JSON.stringify({
-          learner_id: learnerId,
-          problem_instance_id: bundle.problem_instance_id,
-          raw_input: rawInputValue.trim(),
-          reason_code: selectedReasonCode || null,
-          response_time_ms: responseTimeMs,
-          event_id: eventId,
-          client_timestamp: new Date().toISOString(),
-          hint_assisted: hintAssistedForProblem || hintTier > 0,
-        }),
+        body: JSON.stringify(submitBody),
       });
 
       if (handleUnauthorizedResponse(res.status)) {
@@ -5906,7 +6038,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         );
       }
 
-      const data: PracticeSubmitResponse = await res.json();
+      const data = normalisePracticeSubmitResponse(await res.json());
       markKpExampleDone();
       setSubmitResult(data);
       setFeedbackSeq((prev) => prev + 1);
@@ -5931,26 +6063,91 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
               data.solution_steps_sa_latex.length > 0
           ));
 
+      const isFormatIntercept = data.evaluation_status === "FORMAT_INTERCEPT";
+      const shouldOpenSlipFork = Boolean(
+        !isMcqProblem &&
+          data.evaluation_status === "INCORRECT" &&
+          !revealedSolutionAndLocked &&
+          data.retry_fork_active &&
+          data.slip_retry_available &&
+          !data.used_slip_retry &&
+          !isSlipRetryAttempt
+      );
+
+      if (data.evaluation_status === "CORRECT") {
+        setRetryForkPhase("NONE");
+        setSlipRetryAvailable(false);
+        setUsedSlipRetry(data.used_slip_retry || isSlipRetryAttempt);
+        setSlipRetryBanner(null);
+      } else if (isFormatIntercept) {
+        // Zero-penalty FORMAT_INTERCEPT: preserve slip_retry_available cleanly
+        // without consuming the 1-slip retry or locking into S1_SOCRATIC_RETRY.
+        const preservedSlipAvailable = Boolean(
+          !isMcqProblem &&
+            !data.used_slip_retry &&
+            (data.slip_retry_available ||
+              slipRetryAvailable ||
+              isSlipRetryAttempt)
+        );
+        setSlipRetryAvailable(preservedSlipAvailable);
+        setUsedSlipRetry(data.used_slip_retry);
+        if (isSlipRetryAttempt && preservedSlipAvailable) {
+          setRetryForkPhase("SLIP_RETRY_ENTRY");
+          setSlipRetryBanner(
+            data.slip_retry_banner ?? slipRetryBanner ?? DEFAULT_SLIP_RETRY_BANNER
+          );
+        } else if (
+          !isMcqProblem &&
+          data.retry_fork_active &&
+          preservedSlipAvailable
+        ) {
+          setRetryForkPhase("FORK_DECISION");
+          setSlipRetryBanner(
+            data.slip_retry_banner || slipRetryBanner || DEFAULT_SLIP_RETRY_BANNER
+          );
+        }
+      } else if (shouldOpenSlipFork) {
+        setRetryForkPhase("FORK_DECISION");
+        setSlipRetryAvailable(true);
+        setUsedSlipRetry(false);
+        setSlipRetryBanner(
+          data.slip_retry_banner || DEFAULT_SLIP_RETRY_BANNER
+        );
+      } else {
+        // Incorrect outside the fork (MCQ, failed 1-slip retry, or direct S1/S2):
+        // close the fork immediately with no option for a second slip.
+        setRetryForkPhase("NONE");
+        setSlipRetryAvailable(false);
+        setUsedSlipRetry(data.used_slip_retry || isSlipRetryAttempt);
+        setSlipRetryBanner(null);
+      }
+
       const isMultiLineRetryPrompt =
         data.retry_working_prompt?.mode === "multi_line_steps" ||
         uiInputType === "multi_line_steps";
+      const isSlipProtectedFormatIntercept =
+        isFormatIntercept &&
+        (isSlipRetryAttempt || (!isMcqProblem && data.retry_fork_active));
 
       if (uiInputType === "multi_line_steps") {
-        setActiveMultiLineRetryHint(
-          data.retry_working_prompt?.prompt_hint ?? null
-        );
-        if (
-          rawInputValue.includes("\n") ||
-          data.fsm_state === "S1_SOCRATIC_RETRY" ||
-          data.fsm_state === "S2_SOCRATIC_GUIDED" ||
-          data.retry_working_prompt?.mode === "multi_line_steps" ||
-          (data.evaluation_status === "INCORRECT" && !revealedSolutionAndLocked)
-        ) {
-          setShowAttempt1Steps(true);
+        if (!shouldOpenSlipFork && !isSlipProtectedFormatIntercept) {
+          setActiveMultiLineRetryHint(
+            data.retry_working_prompt?.prompt_hint ?? null
+          );
+          if (
+            rawInputValue.includes("\n") ||
+            data.fsm_state === "S1_SOCRATIC_RETRY" ||
+            data.fsm_state === "S2_SOCRATIC_GUIDED" ||
+            data.retry_working_prompt?.mode === "multi_line_steps"
+          ) {
+            setShowAttempt1Steps(true);
+          }
         }
       }
 
       const isGeometryRetryGuidedState =
+        !shouldOpenSlipFork &&
+        !isSlipProtectedFormatIntercept &&
         !isMultiLineRetryPrompt &&
         (data.evaluation_status === "INCORRECT" ||
           data.evaluation_status === "FORMAT_INTERCEPT") &&
@@ -5991,6 +6188,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         setTimeout(() => {
           nextProblemBtnRef.current?.focus();
         }, 60);
+      } else if (shouldOpenSlipFork) {
+        // Keep the learner's previous input visible while they pick Path A or Path B.
       } else if (
         nextRetryPrompt ||
         (activeRetryWorkingPrompt &&
@@ -6040,6 +6239,127 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  const handleChooseStepByStep = async () => {
+    if (isChoosingStepByStep || isSubmitting || !bundle.problem_instance_id) {
+      return;
+    }
+    setIsChoosingStepByStep(true);
+    setNetworkError(null);
+    try {
+      const choiceRes = await submitPracticeRetryChoice({
+        learnerId,
+        problemInstanceId: bundle.problem_instance_id,
+        choice: "step_by_step",
+        apiBaseUrl,
+      });
+
+      setRetryForkPhase("NONE");
+      setSlipRetryAvailable(choiceRes.slip_retry_available);
+      setUsedSlipRetry(choiceRes.used_slip_retry);
+      setSlipRetryBanner(choiceRes.slip_retry_banner);
+      problemStartTimeRef.current = Date.now();
+
+      setSubmitResult((prev) => {
+        const base: PracticeSubmitResponse = prev ?? {
+          event_id: `retry-choice-${Date.now()}`,
+          evaluation_status: "INCORRECT",
+          fsm_state: choiceRes.fsm_state,
+          feedback_sa_latex: "",
+          xp_delta: 0,
+          total_xp: totalXp ?? 0,
+          retry_fork_active: choiceRes.retry_fork_active,
+          slip_retry_available: choiceRes.slip_retry_available,
+          used_slip_retry: choiceRes.used_slip_retry,
+          slip_retry_banner: choiceRes.slip_retry_banner,
+        };
+        return {
+          ...base,
+          fsm_state: choiceRes.fsm_state,
+          retry_fork_active: choiceRes.retry_fork_active,
+          slip_retry_available: choiceRes.slip_retry_available,
+          used_slip_retry: choiceRes.used_slip_retry,
+          slip_retry_banner: choiceRes.slip_retry_banner,
+          socratic_prompt:
+            choiceRes.socratic_prompt ?? base.socratic_prompt ?? null,
+          retry_working_prompt:
+            choiceRes.retry_working_prompt ?? base.retry_working_prompt ?? null,
+        };
+      });
+
+      const nextWorkingPrompt = choiceRes.retry_working_prompt;
+      const isMultiLinePrompt =
+        nextWorkingPrompt?.mode === "multi_line_steps" ||
+        uiInputType === "multi_line_steps";
+
+      if (uiInputType === "multi_line_steps") {
+        setActiveMultiLineRetryHint(nextWorkingPrompt?.prompt_hint ?? null);
+        setShowAttempt1Steps(true);
+        setTimeout(() => {
+          (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
+        }, 60);
+      } else if (nextWorkingPrompt && !isMultiLinePrompt) {
+        setActiveRetryWorkingPrompt(nextWorkingPrompt);
+        setRetryWorkingSteps(
+          buildInitialRetryWorkingSteps(
+            nextWorkingPrompt,
+            statementReasonValues,
+            bundle.statement_reason_spec,
+            practiceInput
+          )
+        );
+        setTimeout(() => {
+          firstStatementReasonInputRef.current?.focus();
+        }, 60);
+      } else {
+        setTimeout(() => {
+          if (uiInputType === "two_box_bounds") {
+            lowerBoundInputRef.current?.focus();
+          } else if (uiInputType === "multi_part_inputs") {
+            firstMultiPartRef.current?.focus();
+          } else if (uiInputType === "statement_reason_picker") {
+            firstStatementReasonInputRef.current?.focus();
+          } else {
+            practiceInputRef.current?.focus();
+          }
+        }, 60);
+      }
+    } catch (err) {
+      setNetworkError(
+        err instanceof Error
+          ? err.message
+          : "Could not switch to step-by-step guidance. Please try again."
+      );
+    } finally {
+      setIsChoosingStepByStep(false);
+    }
+  };
+
+  const handleChooseSlipRetry = () => {
+    if (
+      isChoosingStepByStep ||
+      isSubmitting ||
+      isMcqProblem ||
+      !slipRetryAvailable ||
+      usedSlipRetry
+    ) {
+      return;
+    }
+    setRetryForkPhase("SLIP_RETRY_ENTRY");
+    setNetworkError(null);
+    problemStartTimeRef.current = Date.now();
+    setTimeout(() => {
+      if (uiInputType === "two_box_bounds") {
+        lowerBoundInputRef.current?.focus();
+      } else if (uiInputType === "multi_part_inputs") {
+        firstMultiPartRef.current?.focus();
+      } else if (uiInputType === "statement_reason_picker") {
+        firstStatementReasonInputRef.current?.focus();
+      } else {
+        practiceInputRef.current?.focus();
+      }
+    }, 40);
   };
 
   const isRetryGuidedWorkingActive = Boolean(
@@ -6132,20 +6452,39 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
             submitResult.solution_steps_sa_latex.length > 0
         ))
   );
+  const isForkDecisionPending = Boolean(
+    !isMcqProblem &&
+      retryForkPhase === "FORK_DECISION" &&
+      slipRetryAvailable &&
+      !usedSlipRetry &&
+      !isSolutionRevealedAndLocked
+  );
+  const isSlipRetryEntryActive = Boolean(
+    !isMcqProblem &&
+      retryForkPhase === "SLIP_RETRY_ENTRY" &&
+      slipRetryAvailable &&
+      !usedSlipRetry &&
+      !isSolutionRevealedAndLocked
+  );
   const isActiveRetryState = Boolean(
     submitResult &&
       !isSolutionRevealedAndLocked &&
-      (submitResult.evaluation_status === "INCORRECT" ||
-        submitResult.fsm_state === "S1_SOCRATIC_RETRY" ||
+      !isForkDecisionPending &&
+      !isSlipRetryEntryActive &&
+      (submitResult.fsm_state === "S1_SOCRATIC_RETRY" ||
         submitResult.fsm_state === "S2_SOCRATIC_GUIDED")
   );
   const isPracticeInputDisabled =
     isSubmitting ||
+    isChoosingStepByStep ||
+    isForkDecisionPending ||
     submitResult?.evaluation_status === "CORRECT" ||
     isSolutionRevealedAndLocked;
   const isBookFirstDirectAttempt = Boolean(
     uiInputType === "multi_line_steps" &&
-      bundle.allow_direct_final_answer === true &&
+      (bundle.allow_direct_final_answer === true ||
+        isForkDecisionPending ||
+        isSlipRetryEntryActive) &&
       !isActiveRetryState &&
       !isBundleMultiLineRetry &&
       !showAttempt1Steps &&
@@ -6588,6 +6927,21 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           inspector={inspector}
           dark={isSlate}
         />
+
+        {/* Quiet Non-Blocking Reminder for Class-Level Teacher Unlock */}
+        {showTeacherUnlockReminder && (
+          <div
+            role="note"
+            data-testid="teacher-unlock-reminder-banner"
+            className={`rounded-xl border px-3.5 py-2 text-xs leading-relaxed ${
+              isSlate
+                ? "border-slate-700/80 bg-slate-900/80 text-slate-300"
+                : "border-slate-200/90 bg-slate-50/90 text-slate-600"
+            }`}
+          >
+            Unlocked by your teacher — earlier topic still needs practice
+          </div>
+        )}
 
         {(inspector || teacherGodMode) && (
           <div
@@ -7772,6 +8126,39 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       className="space-y-3 min-w-0 order-last xl:order-first"
                     >
                       <div className="space-y-2.5">
+                        {/* Calm 1-Slip Retry Active Cue (Path B: single quick final-answer re-entry) */}
+                        {isSlipRetryEntryActive && (
+                          <div
+                            role="status"
+                            aria-live="polite"
+                            data-testid="slip-retry-entry-banner"
+                            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+                              isSlate
+                                ? "border-indigo-700/70 bg-indigo-950/45 text-indigo-100"
+                                : "border-indigo-200/90 bg-indigo-50/70 text-indigo-950"
+                            }`}
+                          >
+                            <span className="font-medium leading-relaxed">
+                              Quick slip retry (1 try) — fix your answer below
+                              and submit.
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isSubmitting || isChoosingStepByStep}
+                              onClick={() => void handleChooseStepByStep()}
+                              className={`shrink-0 font-semibold underline underline-offset-2 transition cursor-pointer disabled:opacity-50 ${
+                                isSlate
+                                  ? "text-indigo-300 hover:text-white"
+                                  : "text-indigo-700 hover:text-indigo-900"
+                              }`}
+                            >
+                              {isChoosingStepByStep
+                                ? "Opening step by step..."
+                                : "Work through it step by step instead"}
+                            </button>
+                          </div>
+                        )}
+
                         {/* =======================================================
                             WIDGET 1: multi_select_chips (gr9_num_001)
                            ======================================================= */}
@@ -7992,6 +8379,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                   ? "Grading..."
                                   : isSolutionRevealedAndLocked
                                   ? "Answer Locked"
+                                  : isSlipRetryEntryActive
+                                  ? "Submit Slip Retry"
                                   : isActiveRetryState
                                   ? "Check Retry"
                                   : "Submit Bounds"}
@@ -8380,6 +8769,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                   ? "Grading..."
                                   : isSolutionRevealedAndLocked
                                   ? "Answer Locked"
+                                  : isSlipRetryEntryActive
+                                  ? "Submit Slip Retry"
                                   : isActiveRetryState
                                   ? "Check Retry"
                                   : "Submit All Parts"}
@@ -8469,6 +8860,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                       ? "Grading..."
                                       : isSolutionRevealedAndLocked
                                       ? "Answer Locked"
+                                      : isSlipRetryEntryActive
+                                      ? "Submit Slip Retry"
                                       : "Submit Answer"}
                                   </button>
                                 </div>
@@ -8479,24 +8872,27 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                 />
 
                                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                                  <button
-                                    type="button"
-                                    data-testid="show-attempt1-steps-btn"
-                                    disabled={isPracticeInputDisabled}
-                                    onClick={() => {
-                                      setShowAttempt1Steps(true);
-                                      setTimeout(() => {
-                                        practiceTextareaRef.current?.focus();
-                                      }, 30);
-                                    }}
-                                    className={`inline-flex items-center rounded-lg border px-3 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
-                                      isSlate
-                                        ? "border-slate-700 bg-slate-800/90 text-slate-200 hover:border-indigo-400 hover:text-indigo-200"
-                                        : "border-slate-300 bg-white text-slate-700 hover:border-indigo-400 hover:bg-indigo-50/70 hover:text-indigo-800"
-                                    }`}
-                                  >
-                                    Show working steps instead
-                                  </button>
+                                  {!isSlipRetryEntryActive &&
+                                    !isForkDecisionPending && (
+                                      <button
+                                        type="button"
+                                        data-testid="show-attempt1-steps-btn"
+                                        disabled={isPracticeInputDisabled}
+                                        onClick={() => {
+                                          setShowAttempt1Steps(true);
+                                          setTimeout(() => {
+                                            practiceTextareaRef.current?.focus();
+                                          }, 30);
+                                        }}
+                                        className={`inline-flex items-center rounded-lg border px-3 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
+                                          isSlate
+                                            ? "border-slate-700 bg-slate-800/90 text-slate-200 hover:border-indigo-400 hover:text-indigo-200"
+                                            : "border-slate-300 bg-white text-slate-700 hover:border-indigo-400 hover:bg-indigo-50/70 hover:text-indigo-800"
+                                        }`}
+                                      >
+                                        Show working steps instead
+                                      </button>
+                                    )}
                                 </div>
                               </div>
                             </div>
@@ -8717,6 +9113,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                   ? "Grading..."
                                   : isSolutionRevealedAndLocked
                                   ? "Answer Locked"
+                                  : isSlipRetryEntryActive
+                                  ? "Submit Slip Retry"
                                   : isActiveRetryState
                                   ? "Check Retry"
                                   : "Submit Answer"}
@@ -8836,6 +9234,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                   ? "Grading..."
                                   : isSolutionRevealedAndLocked
                                   ? "Answer Locked"
+                                  : isSlipRetryEntryActive
+                                  ? "Submit Slip Retry"
                                   : isActiveRetryState
                                   ? "Check Retry"
                                   : "Submit Answer"}
@@ -8918,7 +9318,58 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   </div>
                 )}
 
-                {submitResult && (() => {
+                {/* Calm, Spoiler-Free Capped 1-Slip Retry Fork */}
+                {isForkDecisionPending && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    data-testid="slip-retry-fork-banner"
+                    className={`rounded-xl border px-4 py-4 space-y-3.5 transition-all ${
+                      isSlate
+                        ? "border-slate-700 bg-slate-800/80 text-slate-100"
+                        : "border-slate-200 bg-slate-50/90 text-slate-900"
+                    }`}
+                  >
+                    <p
+                      className={`text-sm font-medium leading-relaxed ${
+                        isSlate ? "text-slate-100" : "text-slate-800"
+                      }`}
+                    >
+                      {slipRetryBanner || DEFAULT_SLIP_RETRY_BANNER}
+                    </p>
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <button
+                        type="button"
+                        data-testid="retry-fork-step-by-step-btn"
+                        disabled={isChoosingStepByStep || isSubmitting}
+                        onClick={() => void handleChooseStepByStep()}
+                        className="w-full sm:w-auto min-h-[42px] inline-flex items-center justify-center rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                      >
+                        {isChoosingStepByStep
+                          ? "Opening step by step..."
+                          : "Work through it step by step"}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="retry-fork-slip-retry-btn"
+                        disabled={isChoosingStepByStep || isSubmitting}
+                        onClick={handleChooseSlipRetry}
+                        className={`w-full sm:w-auto min-h-[42px] inline-flex items-center justify-center rounded-xl border px-4 py-2.5 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer ${
+                          isSlate
+                            ? "border-slate-600 bg-slate-900 text-slate-100 hover:border-indigo-400 hover:bg-slate-800"
+                            : "border-slate-300 bg-white text-slate-800 hover:border-indigo-300 hover:bg-indigo-50/50"
+                        }`}
+                      >
+                        Fix a typing slip (1 try)
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {submitResult &&
+                  !isForkDecisionPending &&
+                  (!isSlipRetryEntryActive ||
+                    submitResult.evaluation_status === "FORMAT_INTERCEPT") && (() => {
                   const missingDegreeTriggered =
                     isMissingDegreeDiagnostic(submitResult);
                   const workingStepsRequiredTriggered =

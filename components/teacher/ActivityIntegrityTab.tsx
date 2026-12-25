@@ -429,11 +429,30 @@ export const ActivityIntegrityTab: React.FC<ActivityIntegrityTabProps> = ({
                           <td className="py-2.5 px-2 text-right">
                             {formatSaNumber(row.hints_used)}
                           </td>
-                          <td className="py-2.5 px-2 text-right whitespace-nowrap">
-                            {formatSaNumber(row.socratic_retries)} /{" "}
-                            <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                              {formatSaNumber(row.socratic_recoveries)}
-                            </span>
+                          <td
+                            className="py-2.5 px-2 text-right whitespace-nowrap"
+                            title={`Socratic retries: ${formatSaNumber(
+                              row.socratic_retries
+                            )}, recoveries: ${formatSaNumber(
+                              row.socratic_recoveries
+                            )}, slip retries used: ${formatSaNumber(
+                              row.slip_retries_used
+                            )}`}
+                          >
+                            <div>
+                              {formatSaNumber(row.socratic_retries)} /{" "}
+                              <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                                {formatSaNumber(row.socratic_recoveries)}
+                              </span>
+                            </div>
+                            {row.slip_retries_used > 0 && (
+                              <div className={`text-[10px] font-medium ${mutedText}`}>
+                                {formatSaNumber(row.slip_retries_used)} slip{" "}
+                                {row.slip_retries_used === 1
+                                  ? "retry"
+                                  : "retries"}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-2 text-right whitespace-nowrap">
                             {formatSaDurationSeconds(row.median_time_seconds)}

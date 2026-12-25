@@ -301,6 +301,41 @@ export interface MasteryHeatmapNode {
   macro_strand?: string | null;
   term?: number | null;
   exam_paper?: string | null;
+  teacher_unlocked: boolean;
+}
+
+export interface ClassUnlockNodeItem {
+  node_id: string;
+  title?: string | null;
+  topic?: string | null;
+  macro_strand?: string | null;
+  term?: number | null;
+  teacher_unlocked: boolean;
+  unlocked_at?: string | null;
+  unlocked_by?: string | null;
+}
+
+export interface TeacherClassUnlocksResponse {
+  grade: number;
+  cohort_key: string;
+  unlocked_node_ids: string[];
+  nodes: ClassUnlockNodeItem[];
+  unlocks_by_node: Record<string, boolean>;
+}
+
+export interface UpdateClassUnlockPayload {
+  unlocked: boolean;
+  grade: number;
+  cohort_key: string;
+}
+
+export interface UpdateClassUnlockResponse {
+  node_id: string;
+  unlocked: boolean;
+  teacher_unlocked: boolean;
+  grade: number;
+  cohort_key: string;
+  message?: string;
 }
 
 export interface MasteryHeatmapRow {
@@ -360,6 +395,7 @@ export interface ActivityLearnerRow {
   hints_used: number;
   socratic_retries: number;
   socratic_recoveries: number;
+  slip_retries_used: number;
   median_time_seconds: number | null;
   benchmark_time_seconds: number | null;
   quadrant: TimeAccuracyQuadrant;
@@ -461,6 +497,7 @@ export interface LearnerAttemptTimelineItem {
   response_time_ms?: number | null;
   hints_used?: number;
   socratic_recovered?: boolean;
+  used_slip_retry?: boolean;
   error_category?: string | null;
   diagnostic_code?: string | null;
   prompt_sa_latex?: string | null;
@@ -499,6 +536,7 @@ export interface TeacherLearnerDetailResponse {
     daily_streak: number;
     total_xp: number;
     socratic_recoveries: number;
+    slip_retries_used: number;
     due_reviews_count: number;
     quadrant?: TimeAccuracyQuadrant;
   };
@@ -833,11 +871,27 @@ function normaliseMastery(raw: unknown, grade: number): TeacherMasteryResponse {
     };
   });
 
+  const topUnlockedSet = new Set(
+    asStringArray(rec.unlocked_node_ids ?? rec.teacher_unlocked_node_ids)
+  );
+  const rawClassUnlocks = rec.class_unlocks ?? rec.unlocks_by_node;
+  if (rawClassUnlocks && typeof rawClassUnlocks === "object" && !Array.isArray(rawClassUnlocks)) {
+    for (const [nid, val] of Object.entries(rawClassUnlocks as UnknownRecord)) {
+      if (Boolean(val)) topUnlockedSet.add(nid);
+    }
+  }
+
   const nodes: MasteryHeatmapNode[] = asArray(
     rec.nodes ?? rec.heatmap_nodes ?? rec.columns
   ).map((item) => {
     const n = asRecord(item);
     const nodeId = asString(n.node_id ?? n.id);
+    const isUnlocked = Boolean(
+      n.teacher_unlocked ??
+        n.class_unlocked ??
+        n.unlocked_for_class ??
+        topUnlockedSet.has(nodeId)
+    );
     return {
       node_id: nodeId,
       title: asString(n.title ?? n.topic_title, nodeId),
@@ -845,6 +899,7 @@ function normaliseMastery(raw: unknown, grade: number): TeacherMasteryResponse {
       macro_strand: asString(n.macro_strand) || null,
       term: asNullableNumber(n.term),
       exam_paper: asString(n.exam_paper ?? n.paper) || null,
+      teacher_unlocked: isUnlocked,
     };
   });
 
@@ -937,6 +992,7 @@ function normaliseActivity(raw: unknown, days: number, grade: number): TeacherAc
       hints_used: asNumber(r.hints_used ?? r.hints, 0),
       socratic_retries: asNumber(r.socratic_retries ?? r.retries, 0),
       socratic_recoveries: asNumber(r.socratic_recoveries ?? r.recoveries, 0),
+      slip_retries_used: asNumber(r.slip_retries_used, 0),
       median_time_seconds:
         asNullableNumber(r.median_time_seconds ?? r.median_seconds) ??
         (medianMs !== null ? medianMs / 1000 : null),
@@ -1096,6 +1152,7 @@ function normaliseLearnerDetail(
       response_time_ms: asNullableNumber(a.response_time_ms),
       hints_used: asNumber(a.hints_used, 0),
       socratic_recovered: Boolean(a.socratic_recovered),
+      used_slip_retry: Boolean(a.used_slip_retry),
       error_category: asString(a.error_category) || null,
       diagnostic_code: asString(a.diagnostic_code) || null,
       prompt_sa_latex: asString(a.prompt_sa_latex) || null,
@@ -1170,6 +1227,10 @@ function normaliseLearnerDetail(
       ),
       total_xp: asNumber(summaryRec.total_xp ?? summaryRec.xp, 0),
       socratic_recoveries: asNumber(summaryRec.socratic_recoveries, 0),
+      slip_retries_used: asNumber(
+        summaryRec.slip_retries_used ?? rec.slip_retries_used,
+        attempts.filter((a) => a.used_slip_retry).length
+      ),
       due_reviews_count: asNumber(summaryRec.due_reviews_count, 0),
       quadrant: asString(summaryRec.quadrant) || undefined,
     },
@@ -1633,6 +1694,109 @@ export async function resetTeacherGodModeSelf(): Promise<TeacherGodModeResetResp
   };
 }
 
+function normaliseClassUnlocks(
+  raw: unknown,
+  grade: number,
+  cohortKey: string
+): TeacherClassUnlocksResponse {
+  const rec = asRecord(raw);
+  const unlocksByNode: Record<string, boolean> = {};
+  const nodes: ClassUnlockNodeItem[] = [];
+  const seenNodeIds = new Set<string>();
+
+  const explicitUnlockedIds = asStringArray(
+    rec.unlocked_node_ids ?? rec.teacher_unlocked_node_ids
+  );
+  for (const nid of explicitUnlockedIds) {
+    unlocksByNode[nid] = true;
+  }
+
+  const rawList = Array.isArray(raw)
+    ? raw
+    : asArray(
+        rec.nodes ?? rec.unlocks ?? rec.class_unlocks ?? rec.items
+      );
+
+  for (const item of rawList) {
+    if (typeof item === "string" && item.trim()) {
+      const nid = item.trim();
+      unlocksByNode[nid] = true;
+      if (!seenNodeIds.has(nid)) {
+        seenNodeIds.add(nid);
+        nodes.push({ node_id: nid, teacher_unlocked: true });
+      }
+      continue;
+    }
+    const entry = asRecord(item);
+    const nid = asString(entry.node_id ?? entry.id).trim();
+    if (!nid) continue;
+    const isUnlocked =
+      entry.teacher_unlocked !== undefined
+        ? Boolean(entry.teacher_unlocked)
+        : entry.unlocked !== undefined
+        ? Boolean(entry.unlocked)
+        : Boolean(unlocksByNode[nid]);
+    unlocksByNode[nid] = isUnlocked;
+    if (!seenNodeIds.has(nid)) {
+      seenNodeIds.add(nid);
+      nodes.push({
+        node_id: nid,
+        title: asString(entry.title ?? entry.topic_title) || null,
+        topic: asString(entry.topic) || null,
+        macro_strand: asString(entry.macro_strand) || null,
+        term: asNullableNumber(entry.term),
+        teacher_unlocked: isUnlocked,
+        unlocked_at: asString(entry.unlocked_at ?? entry.updated_at) || null,
+        unlocked_by: asString(entry.unlocked_by ?? entry.teacher_id) || null,
+      });
+    }
+  }
+
+  const rawMap =
+    rec.unlocks && typeof rec.unlocks === "object" && !Array.isArray(rec.unlocks)
+      ? (rec.unlocks as UnknownRecord)
+      : rec.unlocks_by_node &&
+        typeof rec.unlocks_by_node === "object" &&
+        !Array.isArray(rec.unlocks_by_node)
+      ? (rec.unlocks_by_node as UnknownRecord)
+      : null;
+
+  if (rawMap) {
+    for (const [nid, val] of Object.entries(rawMap)) {
+      const isUnlocked =
+        typeof val === "boolean"
+          ? val
+          : Boolean(
+              asRecord(val).teacher_unlocked ?? asRecord(val).unlocked ?? val
+            );
+      unlocksByNode[nid] = isUnlocked;
+      if (!seenNodeIds.has(nid)) {
+        seenNodeIds.add(nid);
+        nodes.push({ node_id: nid, teacher_unlocked: isUnlocked });
+      }
+    }
+  }
+
+  for (const nid of explicitUnlockedIds) {
+    if (!seenNodeIds.has(nid)) {
+      seenNodeIds.add(nid);
+      nodes.push({ node_id: nid, teacher_unlocked: true });
+    }
+  }
+
+  const unlockedNodeIds = Object.entries(unlocksByNode)
+    .filter(([, unlocked]) => unlocked)
+    .map(([nid]) => nid);
+
+  return {
+    grade: asNumber(rec.grade, grade),
+    cohort_key: asString(rec.cohort_key, cohortKey),
+    unlocked_node_ids: unlockedNodeIds,
+    nodes,
+    unlocks_by_node: unlocksByNode,
+  };
+}
+
 /** 10. GET /v1/curriculum/blueprints */
 export async function fetchCurriculumBlueprints(
   signal?: AbortSignal
@@ -1642,4 +1806,61 @@ export async function fetchCurriculumBlueprints(
     nodes?: CompiledBlueprintSummary[];
   }>("/v1/curriculum/blueprints", { signal });
   return sortBlueprintsCanonical(data.nodes || []);
+}
+
+/** 11. GET /v1/teacher/class-unlocks?grade=9&cohort_key=default */
+export async function fetchTeacherClassUnlocks(params: {
+  grade?: number;
+  cohortKey?: string;
+  signal?: AbortSignal;
+} = {}): Promise<TeacherClassUnlocksResponse> {
+  const grade = params.grade ?? 9;
+  const cohortKey = params.cohortKey ?? "default";
+  const qs = new URLSearchParams({
+    grade: String(grade),
+    cohort_key: cohortKey,
+  });
+  const raw = await teacherFetchJson<unknown>(
+    `/v1/teacher/class-unlocks?${qs.toString()}`,
+    { signal: params.signal }
+  );
+  return normaliseClassUnlocks(raw, grade, cohortKey);
+}
+
+/** 12. PUT /v1/teacher/class-unlocks/{node_id} */
+export async function updateTeacherClassUnlock(params: {
+  nodeId: string;
+  unlocked: boolean;
+  grade?: number;
+  cohortKey?: string;
+}): Promise<UpdateClassUnlockResponse> {
+  const grade = params.grade ?? 9;
+  const cohortKey = params.cohortKey ?? "default";
+  const body: UpdateClassUnlockPayload = {
+    unlocked: params.unlocked,
+    grade,
+    cohort_key: cohortKey,
+  };
+  const raw = await teacherFetchJson<unknown>(
+    `/v1/teacher/class-unlocks/${encodeURIComponent(params.nodeId)}`,
+    {
+      method: "PUT",
+      body,
+    }
+  );
+  const rec = asRecord(raw);
+  const resolvedUnlocked =
+    rec.teacher_unlocked !== undefined
+      ? Boolean(rec.teacher_unlocked)
+      : rec.unlocked !== undefined
+      ? Boolean(rec.unlocked)
+      : params.unlocked;
+  return {
+    node_id: asString(rec.node_id, params.nodeId),
+    unlocked: resolvedUnlocked,
+    teacher_unlocked: resolvedUnlocked,
+    grade: asNumber(rec.grade, grade),
+    cohort_key: asString(rec.cohort_key, cohortKey),
+    message: asString(rec.message) || undefined,
+  };
 }

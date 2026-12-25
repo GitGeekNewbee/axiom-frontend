@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import type { WorkspaceTheme } from "./notebook/theme";
+import type { CurriculumFrontierNode } from "../lib/practiceApi";
 
 export interface DailyXPPoint {
   day_short: string;
@@ -29,6 +30,9 @@ export interface ModuleLessonCard {
   passes_target: number;
   xp_reward: number;
   prerequisites: PrerequisiteSummary[];
+  teacher_unlocked?: boolean;
+  has_incomplete_prerequisites?: boolean;
+  incomplete_prerequisite_ids?: string[];
 }
 
 export interface CompiledBlueprintSummary {
@@ -278,6 +282,8 @@ interface LearnerDashboardProps {
   data: LearnerDashboardData;
   localProgressByNode: Record<string, number>;
   blueprints?: CompiledBlueprintSummary[];
+  /** Optional node metadata from GET /v1/curriculum/frontier. */
+  frontierByNode?: Record<string, CurriculumFrontierNode>;
   onSelectLesson: (nodeId: string, startKp?: number) => void;
   /** Launches the unified DAG router (GET /v1/practice/next without hardcoded node_id). */
   onAutoRoute?: () => void;
@@ -290,6 +296,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
   data,
   localProgressByNode,
   blueprints = [],
+  frontierByNode = {},
   onSelectLesson,
   onAutoRoute,
   inspector = false,
@@ -351,18 +358,65 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
     ...data.weekly_series.map((d) => d.xp_earned)
   );
 
-  // Merge local session KP passes into lesson progress
+  // Merge local session KP passes and frontier unlock metadata into lesson progress
   const enrichedLessons = data.lessons.map((lesson) => {
     const localPct = localProgressByNode[lesson.node_id] || 0;
     const effectivePct =
       lesson.status === "MASTERED"
         ? 100
         : Math.max(lesson.progress_pct, localPct);
+    const frontierMeta = frontierByNode[lesson.node_id];
+    const teacherUnlocked = Boolean(
+      lesson.teacher_unlocked || frontierMeta?.teacher_unlocked
+    );
+    const incompleteIds =
+      lesson.incomplete_prerequisite_ids &&
+      lesson.incomplete_prerequisite_ids.length > 0
+        ? lesson.incomplete_prerequisite_ids
+        : frontierMeta?.incomplete_prerequisite_ids ??
+          lesson.prerequisites
+            .filter((p) => !p.is_mastered)
+            .map((p) => p.node_id);
+    const hasIncompletePrereqs = Boolean(
+      lesson.has_incomplete_prerequisites ||
+        frontierMeta?.has_incomplete_prerequisites ||
+        incompleteIds.length > 0
+    );
     return {
       ...lesson,
       progress_pct: effectivePct,
+      teacher_unlocked: teacherUnlocked,
+      has_incomplete_prerequisites: hasIncompletePrereqs,
+      incomplete_prerequisite_ids: incompleteIds,
     };
   });
+
+  const lessonByNodeId: Record<string, (typeof enrichedLessons)[number]> = {};
+  for (const l of enrichedLessons) {
+    lessonByNodeId[l.node_id] = l;
+  }
+
+  // Track any unfinished prerequisite IDs referenced by teacher-unlocked nodes
+  // so those prerequisites stay visibly marked In Progress (never green/mastered).
+  const unfinishedPrereqOfTeacherUnlockedSet = new Set<string>();
+  for (const l of enrichedLessons) {
+    if (l.teacher_unlocked && l.has_incomplete_prerequisites) {
+      for (const pid of l.incomplete_prerequisite_ids ?? []) {
+        if ((localProgressByNode[pid] || 0) < 100) {
+          unfinishedPrereqOfTeacherUnlockedSet.add(pid);
+        }
+      }
+    }
+  }
+  for (const fn of Object.values(frontierByNode)) {
+    if (fn.teacher_unlocked && fn.has_incomplete_prerequisites) {
+      for (const pid of fn.incomplete_prerequisite_ids) {
+        if ((localProgressByNode[pid] || 0) < 100) {
+          unfinishedPrereqOfTeacherUnlockedSet.add(pid);
+        }
+      }
+    }
+  }
 
   // Separate unmastered (Up Next / Locked) from Mastered (100%) lessons
   const activeAndUpcomingLessons = enrichedLessons.filter(
@@ -375,20 +429,30 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
   // Identify the primary active lesson to highlight at the very top
   const primaryActiveNodeId =
     activeAndUpcomingLessons.find(
-      (l) => l.status === "UNLOCKED" && l.progress_pct > 0
+      (l) =>
+        (l.status === "UNLOCKED" || l.teacher_unlocked) && l.progress_pct > 0
     )?.node_id ||
-    activeAndUpcomingLessons.find((l) => l.status === "UNLOCKED")?.node_id ||
+    activeAndUpcomingLessons.find(
+      (l) => l.status === "UNLOCKED" || l.teacher_unlocked
+    )?.node_id ||
     activeAndUpcomingLessons[0]?.node_id ||
     enrichedLessons[0]?.node_id;
 
   const fallbackNextNodeId =
-    sortedBlueprints.find(
-      (bp) =>
-        (localProgressByNode[bp.node_id] || 0) < 100 &&
+    sortedBlueprints.find((bp) => {
+      const pct = localProgressByNode[bp.node_id] || 0;
+      if (pct >= 100) return false;
+      const isTeacherUnlocked = Boolean(
+        lessonByNodeId[bp.node_id]?.teacher_unlocked ||
+          frontierByNode[bp.node_id]?.teacher_unlocked
+      );
+      return (
+        isTeacherUnlocked ||
         bp.prerequisite_ids.every(
           (pid) => (localProgressByNode[pid] || 0) >= 100
         )
-    )?.node_id ||
+      );
+    })?.node_id ||
     sortedBlueprints.find(
       (bp) => (localProgressByNode[bp.node_id] || 0) < 100
     )?.node_id ||
@@ -416,9 +480,17 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
     const isMastered =
       lesson.status === "MASTERED" || lesson.progress_pct >= 100;
     const isReviewDue = dueReviewNodeSet.has(lesson.node_id);
-    const prereqsMet = lesson.prerequisites.every((p) => p.is_mastered);
+    const isTeacherUnlocked = Boolean(
+      lesson.teacher_unlocked || frontierByNode[lesson.node_id]?.teacher_unlocked
+    );
+    const isUnfinishedPrereq =
+      !isMastered && unfinishedPrereqOfTeacherUnlockedSet.has(lesson.node_id);
+    const prereqsMet =
+      !lesson.has_incomplete_prerequisites &&
+      lesson.prerequisites.every((p) => p.is_mastered);
     const isUnlocked =
-      !isMastered && (lesson.status === "UNLOCKED" || prereqsMet);
+      !isMastered &&
+      (isTeacherUnlocked || lesson.status === "UNLOCKED" || prereqsMet);
     const isLocked = !isMastered && !isUnlocked;
 
     return (
@@ -495,7 +567,29 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
               Lesson · Grade {lesson.grade}
             </span>
             {!isMastered &&
-              (isUnlocked ? (
+              (isTeacherUnlocked ? (
+                <span
+                  data-testid="teacher-unlocked-badge"
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                    isSlate
+                      ? "bg-indigo-950/70 border-indigo-700 text-indigo-200"
+                      : "bg-indigo-50 border-indigo-200 text-indigo-800"
+                  }`}
+                >
+                  Unlocked by Teacher
+                </span>
+              ) : isUnfinishedPrereq ? (
+                <span
+                  data-testid="prerequisite-in-progress-badge"
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                    isSlate
+                      ? "bg-amber-950/70 border-amber-700 text-amber-200"
+                      : "bg-amber-50 border-amber-300 text-amber-800"
+                  }`}
+                >
+                  In Progress
+                </span>
+              ) : isUnlocked ? (
                 <span
                   className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
                     isSlate
@@ -634,6 +728,17 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                       </>
                     )}
                   </button>
+                  {!prereq.is_mastered && (
+                    <span
+                      className={`rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${
+                        isSlate
+                          ? "border-amber-700/80 bg-amber-950/60 text-amber-300"
+                          : "border-amber-300 bg-amber-50 text-amber-800"
+                      }`}
+                    >
+                      In Progress
+                    </span>
+                  )}
                 </li>
               ))}
             </ul>
@@ -1105,8 +1210,25 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                             bp.working_mode === "multi_line_steps";
                           const isSoftDecrement =
                             bp.streak_reset_policy === "soft_decrement";
+                          const lessonMeta = lessonByNodeId[bp.node_id];
+                          const frontierMeta = frontierByNode[bp.node_id];
+                          const isTeacherUnlocked = Boolean(
+                            lessonMeta?.teacher_unlocked ||
+                              frontierMeta?.teacher_unlocked
+                          );
+                          const hasIncompletePrereqs = Boolean(
+                            lessonMeta?.has_incomplete_prerequisites ||
+                              frontierMeta?.has_incomplete_prerequisites ||
+                              bp.prerequisite_ids.some(
+                                (pid) => (localProgressByNode[pid] || 0) < 100
+                              )
+                          );
+                          const isUnfinishedPrereq =
+                            !isMastered &&
+                            unfinishedPrereqOfTeacherUnlockedSet.has(bp.node_id);
                           const prereqsMastered =
                             bp.prerequisite_ids.length > 0 &&
+                            !hasIncompletePrereqs &&
                             bp.prerequisite_ids.every(
                               (pid) => (localProgressByNode[pid] || 0) >= 100
                             );
@@ -1174,6 +1296,31 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                                         ✓ Mastered
                                       </span>
                                     )}
+                                    {!isMastered && isTeacherUnlocked && (
+                                      <span
+                                        data-testid="blueprint-teacher-unlocked-badge"
+                                        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                          isSlate
+                                            ? "border-indigo-700 bg-indigo-950/70 text-indigo-200"
+                                            : "border-indigo-200 bg-indigo-50 text-indigo-800"
+                                        }`}
+                                      >
+                                        Unlocked by Teacher
+                                      </span>
+                                    )}
+                                    {!isMastered &&
+                                      (isUnfinishedPrereq || pct > 0) && (
+                                        <span
+                                          data-testid="blueprint-in-progress-badge"
+                                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                            isSlate
+                                              ? "border-amber-700/80 bg-amber-950/60 text-amber-200"
+                                              : "border-amber-300 bg-amber-50 text-amber-800"
+                                          }`}
+                                        >
+                                          In Progress
+                                        </span>
+                                      )}
                                   </div>
                                   <span
                                     className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
@@ -1258,10 +1405,17 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                                         ? isSlate
                                           ? "text-emerald-400"
                                           : "text-emerald-700"
+                                        : isTeacherUnlocked &&
+                                          hasIncompletePrereqs
+                                        ? isSlate
+                                          ? "text-amber-300"
+                                          : "text-amber-800"
                                         : "text-slate-400"
                                     }`}
                                     title={`Prerequisites${
-                                      prereqsMastered ? " (Met)" : ""
+                                      prereqsMastered
+                                        ? " (Met)"
+                                        : " (In Progress)"
                                     }: ${bp.prerequisite_ids
                                       .map(
                                         (pid) =>
@@ -1271,7 +1425,12 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                                       )
                                       .join(", ")}`}
                                   >
-                                    {prereqsMastered ? "✓ " : ""}Prereq:{" "}
+                                    {prereqsMastered
+                                      ? "✓ Prereq: "
+                                      : isTeacherUnlocked &&
+                                        hasIncompletePrereqs
+                                      ? "In Progress: "
+                                      : "Prereq (In Progress): "}
                                     {bp.prerequisite_ids
                                       .map(
                                         (pid) =>
