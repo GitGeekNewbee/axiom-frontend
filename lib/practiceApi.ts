@@ -107,8 +107,18 @@ export function normaliseProblemBundle(
       ? Boolean(rec.has_incomplete_prerequisites)
       : incompletePrereqIds.length > 0;
 
+  const uiInputType =
+    asNullableString(rec.ui_input_type) ??
+    asNullableString(rec.input_mode) ??
+    undefined;
+
   return {
     ...(rec as unknown as GeneratedProblemBundle),
+    ...(uiInputType ? { ui_input_type: uiInputType } : {}),
+    allow_direct_final_answer:
+      rec.allow_direct_final_answer !== undefined
+        ? Boolean(rec.allow_direct_final_answer)
+        : undefined,
     teacher_unlocked: Boolean(rec.teacher_unlocked),
     has_incomplete_prerequisites: hasIncompletePrereqs,
     incomplete_prerequisite_ids: incompletePrereqIds,
@@ -140,13 +150,22 @@ export function normalisePracticeSubmitResponse(
       ? normaliseProblemBundle(rec.next_problem)
       : null;
 
+  const retryForkActive = Boolean(rec.retry_fork_active);
+  const slipRetryAvailable = Boolean(rec.slip_retry_available);
+  const usedSlipRetry = Boolean(rec.used_slip_retry);
+  const rawSlipBanner = asNullableString(rec.slip_retry_banner);
+
   return {
     ...(rec as unknown as PracticeSubmitResponse),
     next_problem: nextProblem,
-    retry_fork_active: Boolean(rec.retry_fork_active),
-    slip_retry_available: Boolean(rec.slip_retry_available),
-    used_slip_retry: Boolean(rec.used_slip_retry),
-    slip_retry_banner: asNullableString(rec.slip_retry_banner),
+    retry_fork_active: retryForkActive,
+    slip_retry_available: slipRetryAvailable,
+    used_slip_retry: usedSlipRetry,
+    slip_retry_banner:
+      rawSlipBanner ??
+      (retryForkActive && slipRetryAvailable && !usedSlipRetry
+        ? DEFAULT_SLIP_RETRY_BANNER
+        : null),
   };
 }
 

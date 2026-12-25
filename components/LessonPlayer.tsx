@@ -3641,6 +3641,61 @@ function deriveMultiLineStepGuide(
   }
 }
 
+function deriveGeneralMathStepGuide(
+  bundle: GeneratedProblemBundle
+): MultiLineStepGuide {
+  if (
+    bundle.task_id === "state_restriction_value" ||
+    (bundle.node_id === "gr9_equ_003" && bundle.expect_integer)
+  ) {
+    return {
+      expectedSteps: 2,
+      minSteps: 2,
+      maxSteps: 4,
+      mode: "equation_x",
+      targetVar: "x",
+      acceptBareFinal: true,
+      instructionLabel:
+        "set the denominator equal to 0, then state the excluded value of x",
+      hints: [
+        "Line 1: Set the denominator equal to 0 (e.g. x - 3 = 0)",
+        "Line 2: State the excluded value of x (e.g. x ≠ 3 or 3)",
+      ],
+      placeholder: "e.g.\nx - 3 = 0\n3",
+    };
+  }
+
+  if (
+    bundle.node_id.startsWith("gr9_equ_") ||
+    bundle.node_id.startsWith("gr9_alg_") ||
+    bundle.node_id === "gr9_exp_004" ||
+    bundle.node_id === "gr9_pat_002" ||
+    bundle.node_id === "gr9_fnc_001" ||
+    bundle.node_id === "gr8_pfa_009" ||
+    bundle.node_id === "gr9_pfa_014"
+  ) {
+    return deriveMultiLineStepGuide(bundle);
+  }
+
+  const expectedSteps = Math.max(2, bundle.expected_arity || 3);
+  return {
+    expectedSteps,
+    minSteps: 2,
+    maxSteps: Math.max(4, expectedSteps + 2),
+    mode: "algebraic_steps",
+    targetVar: "",
+    acceptBareFinal: true,
+    instructionLabel:
+      "write each working step on its own line, ending with your final answer",
+    hints: [
+      "Line 1: Substitute values or apply the first rule",
+      "Line 2: Simplify step by step",
+      "Final line: Write your final answer",
+    ],
+    placeholder: "Write one step per line\nEnd with your final answer",
+  };
+}
+
 function extractSurdLatexFromPrompt(prompt: string): string {
   const match = prompt.match(/\$\\sqrt(?:\[\d+\])?\{[^}]+\}\$/);
   if (match) return match[0];
@@ -4802,7 +4857,7 @@ function isMcqProblemBundle(
     rawGrading === "CONCEPTUAL_MC" ||
     rawAst === "CONCEPTUAL_MC" ||
     rawWorking === "CONCEPTUAL_MC" ||
-    Boolean(bundle.mc_options && bundle.mc_options.length > 0)
+    (!rawUi && Boolean(bundle.mc_options && bundle.mc_options.length > 0))
   );
 }
 
@@ -4887,19 +4942,29 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         );
   const showTeacherUnlockReminder =
     isTeacherUnlockedNode && hasIncompletePrereqs;
+  const isStepByStepEligibleInput =
+    uiInputType === "multi_line_steps" ||
+    uiInputType === "math_input" ||
+    (uiInputType === "statement_reason_picker" && !bundle.statement_reason_spec);
   const multiPartFields = useMemo(
     () => (uiInputType === "multi_part_inputs" ? deriveMultiPartMeta(bundle) : []),
     [uiInputType, bundle]
   );
   const multiLineGuide = useMemo(
-    () => (uiInputType === "multi_line_steps" ? deriveMultiLineStepGuide(bundle) : null),
-    [uiInputType, bundle]
+    () =>
+      uiInputType === "multi_line_steps"
+        ? deriveMultiLineStepGuide(bundle)
+        : isStepByStepEligibleInput
+        ? deriveGeneralMathStepGuide(bundle)
+        : null,
+    [uiInputType, isStepByStepEligibleInput, bundle]
   );
   const hasWorkedExample = Boolean(bundle.worked_example);
   const hasLessonContent = Boolean(bundle.lesson_markdown) || hasBlueprintLesson;
   const kpKey = `${learnerId}__${bundle.node_id}__kp_${bundle.cognitive_level}`;
   const nodeLessonKey = `${learnerId}__${bundle.node_id}`;
-  const isRetryOrTwinBundle = isRetryOrTwinFsmState(bundle.fsm_state);
+  const isRetryOrTwinBundle =
+    isRetryOrTwinFsmState(bundle.fsm_state) || initialForkActive;
 
   const [completedKpKeys, setCompletedKpKeys] = useState<string[]>(() =>
     COMPLETED_KP_KEYS.has(kpKey) || kpQuestionsCompleted > 0 || isRetryOrTwinBundle
@@ -5010,7 +5075,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const [isChoosingStepByStep, setIsChoosingStepByStep] =
     useState<boolean>(false);
   const isBundleMultiLineRetry =
-    uiInputType === "multi_line_steps" &&
+    (isStepByStepEligibleInput || uiInputType === "multi_part_inputs") &&
     !initialForkActive &&
     (bundle.fsm_state === "S1_SOCRATIC_RETRY" ||
       bundle.fsm_state === "S2_SOCRATIC_GUIDED");
@@ -5195,6 +5260,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     setHintTier(0);
     setHintAssistedForProblem(false);
     setActiveMultiLineRetryHint(null);
+    setShowAttempt1Steps(isBundleMultiLineRetry);
     setGlossaryToken(null);
     setPracticeInput("");
     setSelectedChips([]);
@@ -5369,7 +5435,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         } else if (uiInputType === "statement_reason_picker") {
           firstStatementReasonInputRef.current?.focus();
         } else if (uiInputType === "math_input") {
-          practiceInputRef.current?.focus();
+          (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
         }
       }, 60);
     }
@@ -5792,15 +5858,22 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           sourceParts = (data.raw_input || "").split(";");
         }
         const expectedLen = Math.max(multiPartFields.length, sourceParts.length);
+        const allowMultiPartStepLines =
+          !isForkDecisionPending &&
+          !isSlipRetryEntryActive &&
+          (isActiveRetryState || isBundleMultiLineRetry || showAttempt1Steps);
         const formattedParts = Array.from({ length: expectedLen }, (_, idx) => {
           const rawPart = sourceParts[idx] ?? "";
           if (multiPartFields[idx]?.multiline) {
-            return rawPart
+            const cleanedLines = rawPart
               .replace(/\r\n/g, "\n")
               .split("\n")
               .map((line) => formatSaDecimalInput(line))
-              .filter(Boolean)
-              .join("\n");
+              .filter(Boolean);
+            if (!allowMultiPartStepLines && cleanedLines.length > 0) {
+              return cleanedLines[cleanedLines.length - 1];
+            }
+            return cleanedLines.join("\n");
           }
           return formatSaDecimalInput(rawPart);
         });
@@ -6055,24 +6128,24 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         onSubmissionEvaluated(data, rawInputValue.trim());
       }
 
+      const isFormatIntercept = data.evaluation_status === "FORMAT_INTERCEPT";
+      const isSlipForkResponse = Boolean(
+        !isMcqProblem &&
+          data.evaluation_status === "INCORRECT" &&
+          data.retry_fork_active &&
+          data.slip_retry_available &&
+          !data.used_slip_retry &&
+          !isSlipRetryAttempt
+      );
       const revealedSolutionAndLocked =
+        !isSlipForkResponse &&
         data.evaluation_status === "INCORRECT" &&
         (Boolean(data.next_problem) ||
           Boolean(
             data.solution_steps_sa_latex &&
               data.solution_steps_sa_latex.length > 0
           ));
-
-      const isFormatIntercept = data.evaluation_status === "FORMAT_INTERCEPT";
-      const shouldOpenSlipFork = Boolean(
-        !isMcqProblem &&
-          data.evaluation_status === "INCORRECT" &&
-          !revealedSolutionAndLocked &&
-          data.retry_fork_active &&
-          data.slip_retry_available &&
-          !data.used_slip_retry &&
-          !isSlipRetryAttempt
-      );
+      const shouldOpenSlipFork = isSlipForkResponse;
 
       if (data.evaluation_status === "CORRECT") {
         setRetryForkPhase("NONE");
@@ -6128,22 +6201,13 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       const isSlipProtectedFormatIntercept =
         isFormatIntercept &&
         (isSlipRetryAttempt || (!isMcqProblem && data.retry_fork_active));
-
-      if (uiInputType === "multi_line_steps") {
-        if (!shouldOpenSlipFork && !isSlipProtectedFormatIntercept) {
-          setActiveMultiLineRetryHint(
-            data.retry_working_prompt?.prompt_hint ?? null
-          );
-          if (
-            rawInputValue.includes("\n") ||
-            data.fsm_state === "S1_SOCRATIC_RETRY" ||
-            data.fsm_state === "S2_SOCRATIC_GUIDED" ||
-            data.retry_working_prompt?.mode === "multi_line_steps"
-          ) {
-            setShowAttempt1Steps(true);
-          }
-        }
-      }
+      const enteredSocraticRetry =
+        !shouldOpenSlipFork &&
+        !isSlipProtectedFormatIntercept &&
+        !revealedSolutionAndLocked &&
+        !isFormatIntercept &&
+        (data.fsm_state === "S1_SOCRATIC_RETRY" ||
+          data.fsm_state === "S2_SOCRATIC_GUIDED");
 
       const isGeometryRetryGuidedState =
         !shouldOpenSlipFork &&
@@ -6177,6 +6241,15 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
             practiceInput
           )
         );
+      } else if (
+        enteredSocraticRetry &&
+        (isStepByStepEligibleInput || uiInputType === "multi_part_inputs") &&
+        !activeRetryWorkingPrompt
+      ) {
+        setActiveMultiLineRetryHint(
+          data.retry_working_prompt?.prompt_hint ?? null
+        );
+        setShowAttempt1Steps(true);
       }
 
       if (data.evaluation_status === "CORRECT") {
@@ -6204,7 +6277,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           setPracticeInput("");
         }
         setTimeout(() => {
-          if (uiInputType === "multi_line_steps") {
+          if (isStepByStepEligibleInput) {
             (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
           } else if (uiInputType === "statement_reason_picker") {
             firstStatementReasonInputRef.current?.focus();
@@ -6218,16 +6291,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         setTimeout(() => {
           firstStatementReasonInputRef.current?.focus();
         }, 60);
-      } else if (uiInputType === "multi_line_steps") {
-        // Preserve multi-line working so the learner can inspect and edit steps in place.
+      } else if (isStepByStepEligibleInput) {
+        // Preserve multi-line or direct working so the learner can inspect and edit in place.
         setTimeout(() => {
           (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
-        }, 60);
-      } else if (uiInputType === "math_input") {
-        // Keep the learner's input intact (especially on trap diagnostics) so they
-        // can inspect and edit their expression without losing context.
-        setTimeout(() => {
-          practiceInputRef.current?.focus();
         }, 60);
       }
     } catch (err) {
@@ -6289,17 +6356,13 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       });
 
       const nextWorkingPrompt = choiceRes.retry_working_prompt;
-      const isMultiLinePrompt =
-        nextWorkingPrompt?.mode === "multi_line_steps" ||
-        uiInputType === "multi_line_steps";
+      const isGeometryGuidedPrompt = Boolean(
+        nextWorkingPrompt &&
+          nextWorkingPrompt.mode !== "multi_line_steps" &&
+          uiInputType !== "multi_line_steps"
+      );
 
-      if (uiInputType === "multi_line_steps") {
-        setActiveMultiLineRetryHint(nextWorkingPrompt?.prompt_hint ?? null);
-        setShowAttempt1Steps(true);
-        setTimeout(() => {
-          (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
-        }, 60);
-      } else if (nextWorkingPrompt && !isMultiLinePrompt) {
+      if (isGeometryGuidedPrompt && nextWorkingPrompt) {
         setActiveRetryWorkingPrompt(nextWorkingPrompt);
         setRetryWorkingSteps(
           buildInitialRetryWorkingSteps(
@@ -6312,12 +6375,26 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         setTimeout(() => {
           firstStatementReasonInputRef.current?.focus();
         }, 60);
+      } else if (isStepByStepEligibleInput) {
+        setActiveMultiLineRetryHint(nextWorkingPrompt?.prompt_hint ?? null);
+        setShowAttempt1Steps(true);
+        setTimeout(() => {
+          (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
+        }, 60);
+      } else if (uiInputType === "multi_part_inputs") {
+        setShowAttempt1Steps(true);
+        setTimeout(() => {
+          const multilinePartIdx = multiPartFields.findIndex((f) => f.multiline);
+          if (multilinePartIdx >= 0) {
+            multiPartInputRefs.current[multilinePartIdx]?.focus();
+          } else {
+            firstMultiPartRef.current?.focus();
+          }
+        }, 60);
       } else {
         setTimeout(() => {
           if (uiInputType === "two_box_bounds") {
             lowerBoundInputRef.current?.focus();
-          } else if (uiInputType === "multi_part_inputs") {
-            firstMultiPartRef.current?.focus();
           } else if (uiInputType === "statement_reason_picker") {
             firstStatementReasonInputRef.current?.focus();
           } else {
@@ -6347,7 +6424,34 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       return;
     }
     setRetryForkPhase("SLIP_RETRY_ENTRY");
+    setShowAttempt1Steps(false);
     setNetworkError(null);
+    if (isStepByStepEligibleInput && practiceInput.includes("\n")) {
+      const nonEmptyLines = practiceInput
+        .replace(/\r\n/g, "\n")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+      setPracticeInput(
+        nonEmptyLines.length > 0 ? nonEmptyLines[nonEmptyLines.length - 1] : ""
+      );
+    } else if (uiInputType === "multi_part_inputs") {
+      setMultiPartValues((prev) =>
+        prev.map((val, idx) => {
+          if (!multiPartFields[idx]?.multiline || !val.includes("\n")) {
+            return val;
+          }
+          const nonEmptyLines = val
+            .replace(/\r\n/g, "\n")
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean);
+          return nonEmptyLines.length > 0
+            ? nonEmptyLines[nonEmptyLines.length - 1]
+            : "";
+        })
+      );
+    }
     problemStartTimeRef.current = Date.now();
     setTimeout(() => {
       if (uiInputType === "two_box_bounds") {
@@ -6421,8 +6525,17 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         return practiceInput.trim();
       }
       case "math_input":
-      default:
+      default: {
+        if (practiceInput.includes("\n")) {
+          const lines = practiceInput
+            .replace(/\r\n/g, "\n")
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean);
+          return lines.join("\n");
+        }
         return practiceInput.trim();
+      }
     }
   };
 
@@ -6443,8 +6556,18 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
   const workedExample = bundle.worked_example;
   const isPracticeStage = stage === "STAGE_3_PRACTICE";
+  const hasActiveSlipForkInResult = Boolean(
+    !isMcqProblem &&
+      submitResult &&
+      submitResult.evaluation_status === "INCORRECT" &&
+      submitResult.retry_fork_active &&
+      submitResult.slip_retry_available &&
+      !submitResult.used_slip_retry
+  );
   const isSolutionRevealedAndLocked = Boolean(
     submitResult &&
+      !hasActiveSlipForkInResult &&
+      retryForkPhase === "NONE" &&
       submitResult.evaluation_status === "INCORRECT" &&
       (Boolean(submitResult.next_problem) ||
         Boolean(
@@ -6481,14 +6604,18 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     submitResult?.evaluation_status === "CORRECT" ||
     isSolutionRevealedAndLocked;
   const isBookFirstDirectAttempt = Boolean(
-    uiInputType === "multi_line_steps" &&
-      (bundle.allow_direct_final_answer === true ||
-        isForkDecisionPending ||
-        isSlipRetryEntryActive) &&
-      !isActiveRetryState &&
-      !isBundleMultiLineRetry &&
-      !showAttempt1Steps &&
-      !practiceInput.includes("\n")
+    isStepByStepEligibleInput &&
+      !isRetryGuidedWorkingActive &&
+      (isForkDecisionPending ||
+        isSlipRetryEntryActive ||
+        (!isActiveRetryState &&
+          !isBundleMultiLineRetry &&
+          !showAttempt1Steps))
+  );
+  const isMultiLineWorkingTextareaOpen = Boolean(
+    isStepByStepEligibleInput &&
+      !isRetryGuidedWorkingActive &&
+      !isBookFirstDirectAttempt
   );
 
   const fadedEquationLatex =
@@ -6516,10 +6643,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   };
 
   const handlePracticeToolbarInsert = (snippet: string, offset?: number) => {
-    const targetRef =
-      uiInputType === "multi_line_steps" && !isBookFirstDirectAttempt
-        ? practiceTextareaRef
-        : practiceInputRef;
+    const targetRef = isMultiLineWorkingTextareaOpen
+      ? practiceTextareaRef
+      : practiceInputRef;
     insertIntoInput(
       targetRef,
       practiceInput,
@@ -6595,10 +6721,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       setPracticeInput(`${trimmedEnd}°`);
     }
     setTimeout(() => {
-      const el =
-        uiInputType === "multi_line_steps" && !isBookFirstDirectAttempt
-          ? practiceTextareaRef.current
-          : practiceInputRef.current;
+      const el = isMultiLineWorkingTextareaOpen
+        ? practiceTextareaRef.current
+        : practiceInputRef.current;
       if (el) {
         el.focus();
         const pos = `${trimmedEnd}°`.length;
@@ -8492,9 +8617,15 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                 <>
                                   Complete all {multiPartFields.length} parts in
                                   order (Part (a): set up the equation in{" "}
-                                  <code className="font-mono">x</code>; Part (b):
-                                  solve step by step, one equation per line;
-                                  final part(s): state the contextual answer):
+                                  <code className="font-mono">x</code>; Part (b):{" "}
+                                  {!isForkDecisionPending &&
+                                  !isSlipRetryEntryActive &&
+                                  (isActiveRetryState ||
+                                    isBundleMultiLineRetry ||
+                                    showAttempt1Steps)
+                                    ? "solve step by step, one equation per line"
+                                    : "work out the steps in your exercise book and enter your final value"}
+                                  ; final part(s): state the contextual answer):
                                 </>
                               ) : (
                                 <>
@@ -8520,6 +8651,14 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                             <div className="space-y-2.5">
                               {multiPartFields.map((field, idx) => {
                                 const val = multiPartValues[idx] ?? "";
+                                const showPartMultiline = Boolean(
+                                  field.multiline &&
+                                    !isForkDecisionPending &&
+                                    !isSlipRetryEntryActive &&
+                                    (isActiveRetryState ||
+                                      isBundleMultiLineRetry ||
+                                      showAttempt1Steps)
+                                );
                                 return (
                                   <div
                                     key={field.letter}
@@ -8555,7 +8694,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                         />
                                       </span>
                                     </label>
-                                    {field.helperText && (
+                                    {(field.helperText || field.multiline) && (
                                       <p
                                         className={`text-[11px] font-medium ${
                                           isSlate
@@ -8563,10 +8702,12 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                             : "text-slate-500"
                                         }`}
                                       >
-                                        {field.helperText}
+                                        {field.multiline && !showPartMultiline
+                                          ? "Work out the steps in your exercise book, then enter your final answer below."
+                                          : field.helperText}
                                       </p>
                                     )}
-                                    {field.multiline ? (
+                                    {showPartMultiline ? (
                                       <>
                                         <textarea
                                           ref={(node) => {
@@ -8632,6 +8773,47 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                             dark={isSlate}
                                           />
                                         )}
+                                        {!isActiveRetryState &&
+                                          !isBundleMultiLineRetry && (
+                                            <div className="pt-0.5">
+                                              <button
+                                                type="button"
+                                                disabled={isPracticeInputDisabled}
+                                                onClick={() => {
+                                                  setShowAttempt1Steps(false);
+                                                  if (val.includes("\n")) {
+                                                    const nonEmpty = val
+                                                      .replace(/\r\n/g, "\n")
+                                                      .split("\n")
+                                                      .map((l) => l.trim())
+                                                      .filter(Boolean);
+                                                    const lastLine =
+                                                      nonEmpty[
+                                                        nonEmpty.length - 1
+                                                      ] ?? "";
+                                                    setMultiPartValues((prev) => {
+                                                      const copy = Array.from(
+                                                        {
+                                                          length:
+                                                            multiPartFields.length,
+                                                        },
+                                                        (_, i) => prev[i] ?? ""
+                                                      );
+                                                      copy[idx] = lastLine;
+                                                      return copy;
+                                                    });
+                                                  }
+                                                }}
+                                                className={`text-xs font-semibold underline underline-offset-2 transition disabled:opacity-40 cursor-pointer ${
+                                                  isSlate
+                                                    ? "text-slate-400 hover:text-indigo-300"
+                                                    : "text-slate-500 hover:text-indigo-700"
+                                                }`}
+                                              >
+                                                Use single-line final answer instead
+                                              </button>
+                                            </div>
+                                          )}
                                       </>
                                     ) : (
                                       <>
@@ -8678,7 +8860,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                               });
                                             }}
                                             disabled={isPracticeInputDisabled}
-                                            placeholder={field.placeholder}
+                                            placeholder={
+                                              field.multiline
+                                                ? "Type final answer (e.g. x = 7)"
+                                                : field.placeholder
+                                            }
                                             autoComplete="off"
                                             spellCheck={false}
                                             className={`flex-1 rounded-xl border px-3 py-2 font-mono text-sm sm:text-base placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
@@ -8701,7 +8887,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                             </span>
                                           )}
                                         </div>
-                                        {field.showMathPreview &&
+                                        {(field.showMathPreview ||
+                                          field.multiline) &&
                                           val.trim() && (
                                             <LiveMathPreviewBadge
                                               rawInput={val}
@@ -8709,6 +8896,32 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                               compact
                                               testId={`multipart-preview-${field.letter}`}
                                             />
+                                          )}
+                                        {field.multiline &&
+                                          !isSlipRetryEntryActive &&
+                                          !isForkDecisionPending && (
+                                            <div className="pt-0.5">
+                                              <button
+                                                type="button"
+                                                data-testid="show-attempt1-steps-btn"
+                                                disabled={isPracticeInputDisabled}
+                                                onClick={() => {
+                                                  setShowAttempt1Steps(true);
+                                                  setTimeout(() => {
+                                                    multiPartInputRefs.current[
+                                                      idx
+                                                    ]?.focus();
+                                                  }, 30);
+                                                }}
+                                                className={`inline-flex items-center rounded-lg border px-3 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
+                                                  isSlate
+                                                    ? "border-slate-700 bg-slate-800/90 text-slate-200 hover:border-indigo-400 hover:text-indigo-200"
+                                                    : "border-slate-300 bg-white text-slate-700 hover:border-indigo-400 hover:bg-indigo-50/70 hover:text-indigo-800"
+                                                }`}
+                                              >
+                                                Show working steps instead
+                                              </button>
+                                            </div>
                                           )}
                                       </>
                                     )}
@@ -8780,21 +8993,31 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         )}
 
                         {/* =======================================================
-                            WIDGET 5: multi_line_steps (gr9_exp_004, gr9_pat_002, gr9_fnc_001, gr9_alg_002/003/005/007-013, gr9_equ_001-004)
+                            WIDGET 5 & 6: Paper-First Single-Line + Optional / S1 Multi-Line Steps
+                            Covers multi_line_steps and math_input (non-MCQ typed inputs)
                            ======================================================= */}
-                        {uiInputType === "multi_line_steps" &&
+                        {!isRetryGuidedWorkingActive &&
+                          isStepByStepEligibleInput &&
                           multiLineGuide &&
                           (isBookFirstDirectAttempt ? (
                             <div
                               className="space-y-2.5 min-w-0 max-w-full"
-                              data-testid="widget-multi-line-steps"
+                              data-testid={
+                                uiInputType === "multi_line_steps"
+                                  ? "widget-multi-line-steps"
+                                  : "widget-math-input"
+                              }
                             >
                               <div
                                 data-testid="book-first-direct-answer"
                                 className="space-y-2 min-w-0 max-w-full"
                               >
                                 <label
-                                  htmlFor="practice-direct-answer-input"
+                                  htmlFor={
+                                    uiInputType === "multi_line_steps"
+                                      ? "practice-direct-answer-input"
+                                      : "practice-constructed-input"
+                                  }
                                   className={`block text-xs font-medium leading-relaxed ${
                                     isSlate ? "text-slate-300" : "text-slate-600"
                                   }`}
@@ -8803,10 +9026,62 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                   enter your final answer below.
                                 </label>
 
+                                {bundle.task_id === "state_restriction_value" ||
+                                (bundle.node_id === "gr9_equ_003" &&
+                                  bundle.expect_integer) ? (
+                                  <p
+                                    className={`text-[11px] font-medium ${
+                                      isSlate ? "text-slate-400" : "text-slate-500"
+                                    }`}
+                                  >
+                                    Enter the excluded integer value of{" "}
+                                    <code
+                                      className={`font-mono ${
+                                        isSlate
+                                          ? "text-slate-200"
+                                          : "text-slate-700"
+                                      }`}
+                                    >
+                                      x
+                                    </code>{" "}
+                                    where the denominator equals 0.
+                                  </p>
+                                ) : uiInputType !== "multi_line_steps" ? (
+                                  <p
+                                    className={`text-[11px] font-medium ${
+                                      isSlate ? "text-slate-400" : "text-slate-500"
+                                    }`}
+                                  >
+                                    South African CAPS notation: use{" "}
+                                    <code
+                                      className={`font-mono ${
+                                        isSlate
+                                          ? "text-slate-200"
+                                          : "text-slate-700"
+                                      }`}
+                                    >
+                                      ,
+                                    </code>{" "}
+                                    for decimals and{" "}
+                                    <code
+                                      className={`font-mono ${
+                                        isSlate
+                                          ? "text-slate-200"
+                                          : "text-slate-700"
+                                      }`}
+                                    >
+                                      ;
+                                    </code>{" "}
+                                    to separate multiple values.
+                                  </p>
+                                ) : null}
+
                                 <MathInputToolbar
                                   disabled={isPracticeInputDisabled}
                                   dark={isSlate}
-                                  showEquationTools
+                                  showEquationTools={
+                                    uiInputType === "multi_line_steps"
+                                  }
                                   equationMode={multiLineGuide.mode}
                                   targetVar={multiLineGuide.targetVar}
                                   onInsertSnippet={handlePracticeToolbarInsert}
@@ -8815,7 +9090,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                 <div className="flex flex-col sm:flex-row gap-2 min-w-0">
                                   <input
                                     ref={practiceInputRef}
-                                    id="practice-direct-answer-input"
+                                    id={
+                                      uiInputType === "multi_line_steps"
+                                        ? "practice-direct-answer-input"
+                                        : "practice-constructed-input"
+                                    }
                                     type="text"
                                     value={practiceInput}
                                     onChange={(e) =>
@@ -8823,22 +9102,53 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                     }
                                     disabled={isPracticeInputDisabled}
                                     placeholder={
-                                      multiLineGuide.mode === "quadratic_steps"
-                                        ? "e.g. x = -1/2 or x = 3"
-                                        : multiLineGuide.mode ===
-                                          "factorisation_steps"
-                                        ? "Factorised answer..."
-                                        : multiLineGuide.mode ===
-                                          "algebraic_fraction_steps"
-                                        ? "Simplified fraction..."
-                                        : multiLineGuide.mode === "pattern_rule"
-                                        ? "e.g. 4n - 1"
-                                        : multiLineGuide.mode ===
-                                          "algebraic_steps"
-                                        ? "Type your answer..."
-                                        : `Type answer (e.g. ${
-                                            multiLineGuide.targetVar || "x"
-                                          } = 5)`
+                                      uiInputType === "multi_line_steps"
+                                        ? multiLineGuide.mode ===
+                                          "quadratic_steps"
+                                          ? "e.g. x = -1/2 or x = 3"
+                                          : multiLineGuide.mode ===
+                                            "factorisation_steps"
+                                          ? "Factorised answer..."
+                                          : multiLineGuide.mode ===
+                                            "algebraic_fraction_steps"
+                                          ? "Simplified fraction..."
+                                          : multiLineGuide.mode ===
+                                            "pattern_rule"
+                                          ? "e.g. 4n - 1"
+                                          : multiLineGuide.mode ===
+                                            "algebraic_steps"
+                                          ? "Type your answer..."
+                                          : `Type answer (e.g. ${
+                                              multiLineGuide.targetVar || "x"
+                                            } = 5)`
+                                        : submitResult?.sub_step_verified
+                                        ? "Final answer..."
+                                        : bundle.required_ast_form ===
+                                          "FACTORED_PRODUCT"
+                                        ? "e.g. 3x(2x + 1)"
+                                        : bundle.required_ast_form ===
+                                          "SCIENTIFIC_NOTATION"
+                                        ? "e.g. 4,5 * 10^5"
+                                        : bundle.grading_mode === "ratio_exact"
+                                        ? "e.g. 3:5"
+                                        : bundle.grading_mode ===
+                                          "currency_rounded"
+                                        ? "e.g. 1 250,00"
+                                        : bundle.task_id ===
+                                            "state_restriction_value" ||
+                                          (bundle.node_id === "gr9_equ_003" &&
+                                            bundle.expect_integer)
+                                        ? "e.g. -3 or 4"
+                                        : bundle.expect_integer
+                                        ? "e.g. -3 or 4"
+                                        : [
+                                            "gr9_alg_010",
+                                            "gr9_alg_011",
+                                            "gr9_alg_012",
+                                            "gr9_alg_013",
+                                          ].includes(bundle.node_id)
+                                        ? "e.g. (x + 3)/(x - 2)"
+                                        : "Type your answer..."
                                     }
                                     autoComplete="off"
                                     spellCheck={false}
@@ -8964,7 +9274,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               <MathInputToolbar
                                 disabled={isPracticeInputDisabled}
                                 dark={isSlate}
-                                showEquationTools
+                                showEquationTools={
+                                  uiInputType === "multi_line_steps" ||
+                                  multiLineGuide.mode !== "algebraic_steps"
+                                }
                                 equationMode={multiLineGuide.mode}
                                 targetVar={multiLineGuide.targetVar}
                                 onInsertSnippet={handlePracticeToolbarInsert}
@@ -9021,12 +9334,44 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                               />
 
                               <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                                <span className="text-[11px] text-slate-400">
-                                  Press <kbd className="font-mono">Enter</kbd>{" "}
-                                  for a new step ·{" "}
-                                  <kbd className="font-mono">Ctrl+Enter</kbd> to
-                                  submit
-                                </span>
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                                  <span className="text-[11px] text-slate-400">
+                                    Press <kbd className="font-mono">Enter</kbd>{" "}
+                                    for a new step ·{" "}
+                                    <kbd className="font-mono">Ctrl+Enter</kbd>{" "}
+                                    to submit
+                                  </span>
+                                  {!isActiveRetryState &&
+                                    !isBundleMultiLineRetry && (
+                                      <button
+                                        type="button"
+                                        disabled={isPracticeInputDisabled}
+                                        onClick={() => {
+                                          setShowAttempt1Steps(false);
+                                          if (practiceInput.includes("\n")) {
+                                            const nonEmpty = practiceInput
+                                              .replace(/\r\n/g, "\n")
+                                              .split("\n")
+                                              .map((l) => l.trim())
+                                              .filter(Boolean);
+                                            setPracticeInput(
+                                              nonEmpty[nonEmpty.length - 1] ?? ""
+                                            );
+                                          }
+                                          setTimeout(() => {
+                                            practiceInputRef.current?.focus();
+                                          }, 30);
+                                        }}
+                                        className={`text-xs font-semibold underline underline-offset-2 transition disabled:opacity-40 cursor-pointer ${
+                                          isSlate
+                                            ? "text-slate-400 hover:text-indigo-300"
+                                            : "text-slate-500 hover:text-indigo-700"
+                                        }`}
+                                      >
+                                        Use single-line final answer
+                                      </button>
+                                    )}
+                                </div>
                                 <button
                                   type="submit"
                                   disabled={
@@ -9122,131 +9467,52 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                             </div>
                           ) : null}
 
-                        {/* =======================================================
-                            WIDGET 6: math_input (existing default)
-                           ======================================================= */}
-                        {!isRetryGuidedWorkingActive &&
-                          (uiInputType === "math_input" ||
-                            (uiInputType === "statement_reason_picker" &&
-                              !bundle.statement_reason_spec)) && (
-                          <>
-                            <label
-                              htmlFor="practice-constructed-input"
-                              className={`block text-xs font-medium ${
-                                isSlate ? "text-slate-400" : "text-slate-500"
+                        {/* Calm, Spoiler-Free Capped 1-Slip Retry Fork (prominently above action buttons) */}
+                        {isForkDecisionPending && (
+                          <div
+                            role="status"
+                            aria-live="polite"
+                            data-testid="slip-retry-fork-banner"
+                            className={`rounded-xl border px-4 py-4 space-y-3.5 transition-all min-w-0 max-w-full ${
+                              isSlate
+                                ? "border-indigo-700/70 bg-slate-800/90 text-slate-100"
+                                : "border-indigo-200/90 bg-slate-50/95 text-slate-900"
+                            }`}
+                          >
+                            <p
+                              className={`text-sm font-medium leading-relaxed break-words ${
+                                isSlate ? "text-slate-100" : "text-slate-800"
                               }`}
                             >
-                              {bundle.task_id === "state_restriction_value" ||
-                              (bundle.node_id === "gr9_equ_003" &&
-                                bundle.expect_integer) ? (
-                                <>
-                                  Enter the excluded integer value of{" "}
-                                  <code
-                                    className={`font-mono ${
-                                      isSlate ? "text-slate-200" : "text-slate-700"
-                                    }`}
-                                  >
-                                    x
-                                  </code>{" "}
-                                  where the denominator equals 0:
-                                </>
-                              ) : (
-                                <>
-                                  South African CAPS notation (use{" "}
-                                  <code
-                                    className={`font-mono ${
-                                      isSlate ? "text-slate-200" : "text-slate-700"
-                                    }`}
-                                  >
-                                    ,
-                                  </code>{" "}
-                                  for decimals and{" "}
-                                  <code
-                                    className={`font-mono ${
-                                      isSlate ? "text-slate-200" : "text-slate-700"
-                                    }`}
-                                  >
-                                    ;
-                                  </code>{" "}
-                                  to separate multiple values):
-                                </>
-                              )}
-                            </label>
-
-                            <MathInputToolbar
-                              disabled={isPracticeInputDisabled}
-                              dark={isSlate}
-                              onInsertSnippet={handlePracticeToolbarInsert}
-                            />
-
-                            <div className="flex flex-col sm:flex-row gap-2">
-                              <input
-                                ref={practiceInputRef}
-                                id="practice-constructed-input"
-                                type="text"
-                                value={practiceInput}
-                                onChange={(e) =>
-                                  setPracticeInput(e.target.value)
-                                }
-                                disabled={isPracticeInputDisabled}
-                                placeholder={
-                                  submitResult?.sub_step_verified
-                                    ? "Final answer..."
-                                    : bundle.required_ast_form ===
-                                      "FACTORED_PRODUCT"
-                                    ? "e.g. 3x(2x + 1)"
-                                    : bundle.required_ast_form ===
-                                      "SCIENTIFIC_NOTATION"
-                                    ? "e.g. 4,5 * 10^5"
-                                    : bundle.grading_mode === "ratio_exact"
-                                    ? "e.g. 3:5"
-                                    : bundle.grading_mode === "currency_rounded"
-                                    ? "e.g. 1 250,00"
-                                    : bundle.task_id ===
-                                        "state_restriction_value" ||
-                                      (bundle.node_id === "gr9_equ_003" &&
-                                        bundle.expect_integer)
-                                    ? "e.g. -3 or 4"
-                                    : bundle.expect_integer
-                                    ? "e.g. -3 or 4"
-                                    : ["gr9_alg_010", "gr9_alg_011", "gr9_alg_012", "gr9_alg_013"].includes(
-                                        bundle.node_id
-                                      )
-                                    ? "e.g. (x + 3)/(x - 2)"
-                                    : "Type your answer..."
-                                }
-                                autoComplete="off"
-                                spellCheck={false}
-                                className={`flex-1 rounded-xl border px-3.5 py-2.5 font-mono text-base placeholder:text-slate-400 focus:outline-hidden focus:ring-2 ${
-                                  isSlate
-                                    ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-indigo-400 focus:ring-indigo-400/20 disabled:bg-slate-800 disabled:text-slate-400"
-                                    : "border-slate-300 bg-white text-slate-900 focus:border-slate-900 focus:ring-slate-900/15 disabled:bg-slate-50 disabled:text-slate-500"
-                                }`}
-                              />
+                              {slipRetryBanner || DEFAULT_SLIP_RETRY_BANNER}
+                            </p>
+                            <div className="flex flex-col sm:flex-row gap-2.5">
                               <button
-                                type="submit"
-                                disabled={
-                                  !canSubmitPractice || isPracticeInputDisabled
-                                }
-                                className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                                type="button"
+                                data-testid="retry-fork-step-by-step-btn"
+                                disabled={isChoosingStepByStep || isSubmitting}
+                                onClick={() => void handleChooseStepByStep()}
+                                className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                               >
-                                {isSubmitting
-                                  ? "Grading..."
-                                  : isSolutionRevealedAndLocked
-                                  ? "Answer Locked"
-                                  : isSlipRetryEntryActive
-                                  ? "Submit Slip Retry"
-                                  : isActiveRetryState
-                                  ? "Check Retry"
-                                  : "Submit Answer"}
+                                {isChoosingStepByStep
+                                  ? "Opening step by step..."
+                                  : "Work through it step by step"}
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="retry-fork-slip-retry-btn"
+                                disabled={isChoosingStepByStep || isSubmitting}
+                                onClick={handleChooseSlipRetry}
+                                className={`w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center rounded-xl border px-4 py-2.5 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer ${
+                                  isSlate
+                                    ? "border-slate-600 bg-slate-900 text-slate-100 hover:border-indigo-400 hover:bg-slate-800"
+                                    : "border-slate-300 bg-white text-slate-800 hover:border-indigo-300 hover:bg-indigo-50/50"
+                                }`}
+                              >
+                                Fix a typing slip (1 try)
                               </button>
                             </div>
-
-                            <LiveMathPreviewBadge
-                              rawInput={practiceInput}
-                              dark={isSlate}
-                            />
-                          </>
+                          </div>
                         )}
 
                         <div className="space-y-2 pt-0.5">
@@ -9318,56 +9584,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   </div>
                 )}
 
-                {/* Calm, Spoiler-Free Capped 1-Slip Retry Fork */}
-                {isForkDecisionPending && (
-                  <div
-                    role="status"
-                    aria-live="polite"
-                    data-testid="slip-retry-fork-banner"
-                    className={`rounded-xl border px-4 py-4 space-y-3.5 transition-all ${
-                      isSlate
-                        ? "border-slate-700 bg-slate-800/80 text-slate-100"
-                        : "border-slate-200 bg-slate-50/90 text-slate-900"
-                    }`}
-                  >
-                    <p
-                      className={`text-sm font-medium leading-relaxed ${
-                        isSlate ? "text-slate-100" : "text-slate-800"
-                      }`}
-                    >
-                      {slipRetryBanner || DEFAULT_SLIP_RETRY_BANNER}
-                    </p>
-                    <div className="flex flex-col sm:flex-row gap-2.5">
-                      <button
-                        type="button"
-                        data-testid="retry-fork-step-by-step-btn"
-                        disabled={isChoosingStepByStep || isSubmitting}
-                        onClick={() => void handleChooseStepByStep()}
-                        className="w-full sm:w-auto min-h-[42px] inline-flex items-center justify-center rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
-                      >
-                        {isChoosingStepByStep
-                          ? "Opening step by step..."
-                          : "Work through it step by step"}
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="retry-fork-slip-retry-btn"
-                        disabled={isChoosingStepByStep || isSubmitting}
-                        onClick={handleChooseSlipRetry}
-                        className={`w-full sm:w-auto min-h-[42px] inline-flex items-center justify-center rounded-xl border px-4 py-2.5 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer ${
-                          isSlate
-                            ? "border-slate-600 bg-slate-900 text-slate-100 hover:border-indigo-400 hover:bg-slate-800"
-                            : "border-slate-300 bg-white text-slate-800 hover:border-indigo-300 hover:bg-indigo-50/50"
-                        }`}
-                      >
-                        Fix a typing slip (1 try)
-                      </button>
-                    </div>
-                  </div>
-                )}
-
                 {submitResult &&
                   !isForkDecisionPending &&
+                  !hasActiveSlipForkInResult &&
                   (!isSlipRetryEntryActive ||
                     submitResult.evaluation_status === "FORMAT_INTERCEPT") && (() => {
                   const missingDegreeTriggered =
