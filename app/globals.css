@@ -394,6 +394,37 @@ body {
     page-break-before: always !important;
   }
 
+  /* Compact Workbook Mode print spacing (fits 8-12 questions cleanly on A4) */
+  .print-workbook-mode {
+    font-size: 10pt !important;
+    line-height: 1.32 !important;
+  }
+
+  .print-workbook-mode header {
+    padding-bottom: 6pt !important;
+    margin-bottom: 6pt !important;
+  }
+
+  .print-workbook-mode ol {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 5pt !important;
+  }
+
+  .print-workbook-mode .print-question-item {
+    padding: 5pt 8pt !important;
+    margin: 0 !important;
+    border-radius: 4pt !important;
+    border: 0.75pt solid #cbd5e1 !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .print-workbook-mode .print-question-item p {
+    margin-top: 0 !important;
+    margin-bottom: 2pt !important;
+  }
+
   /* Ensure Watch Out & worked example cards remain crisp in black-and-white printing */
   .print-sheet section[data-section-tone="watchout"],
   .print-sheet section[data-section-tone="example"],

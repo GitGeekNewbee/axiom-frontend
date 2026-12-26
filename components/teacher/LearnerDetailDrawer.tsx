@@ -15,6 +15,7 @@ import {
   type TeacherLearnerDetailResponse,
   updateLearnerGradeOverride,
 } from "../../lib/teacherApi";
+import { formatCapsStrandLabel } from "../../lib/capsStrand";
 
 const GRADE_CEILING_OPTIONS = [4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
 
@@ -23,10 +24,7 @@ function formatOverrideStrandLabel(macroStrand: string): string {
     (opt) => opt.value === macroStrand
   );
   if (match) return match.label;
-  return macroStrand
-    .toLowerCase()
-    .replace(/_/g, " ")
-    .replace(/\b\w/g, (c) => c.toUpperCase());
+  return formatCapsStrandLabel(macroStrand, undefined, 9);
 }
 
 function isKnownOverrideStrand(val: string): val is GradeOverrideMacroStrand {

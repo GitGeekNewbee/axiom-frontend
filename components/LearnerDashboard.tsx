@@ -1,8 +1,11 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import type { WorkspaceTheme } from "./notebook/theme";
 import type { CurriculumFrontierNode } from "../lib/practiceApi";
+import { formatCapsStrandLabel } from "../lib/capsStrand";
+import { formatSaNumber } from "../lib/teacherApi";
+import LearnerLeaderboardCard from "./LearnerLeaderboardCard";
 
 export interface DailyXPPoint {
   day_short: string;
@@ -24,6 +27,10 @@ export interface ModuleLessonCard {
   grade: number;
   topic_title: string;
   macro_strand: string;
+  strand?: string | null;
+  atp_term?: number | null;
+  atp_unit?: string | null;
+  atp_order?: number | null;
   status: "MASTERED" | "UNLOCKED" | "LOCKED" | string;
   progress_pct: number;
   consecutive_passes: number;
@@ -41,8 +48,12 @@ export interface CompiledBlueprintSummary {
   title: string;
   grade: number;
   term: number;
+  atp_term?: number | null;
+  atp_unit?: string | null;
+  atp_order?: number | null;
   topic: string;
   macro_strand: string;
+  strand?: string | null;
   generator_module: string;
   working_mode: string;
   calculator_policy: string;
@@ -158,21 +169,8 @@ export const BLUEPRINT_NODE_METADATA: Record<
   },
 };
 
-const BLUEPRINT_STRAND_FALLBACKS: Record<string, string> = {
-  gr9_num_: "Numbers, Operations and Relationships",
-  gr9_int_: "Numbers, Operations and Relationships",
-  gr9_rat_: "Numbers, Operations and Relationships",
-  gr9_fin_: "Numbers, Operations and Relationships",
-  gr9_exp_: "Numbers, Operations and Relationships",
-  gr9_pat_: "Patterns, Functions and Algebra",
-  gr9_fnc_: "Patterns, Functions and Algebra",
-  gr9_alg_: "Patterns, Functions and Algebra",
-  gr9_equ_: "Patterns, Functions and Algebra",
-  gr9_ssg_: "Space and Shape (Geometry)",
-};
-
 export function resolveBlueprintTopic(bp: CompiledBlueprintSummary): string {
-  const raw = bp.topic?.trim();
+  const raw = bp.atp_unit?.trim() || bp.topic?.trim();
   if (raw) return raw;
   const nodeMeta = BLUEPRINT_NODE_METADATA[bp.node_id];
   if (nodeMeta?.topic) return nodeMeta.topic;
@@ -181,6 +179,7 @@ export function resolveBlueprintTopic(bp: CompiledBlueprintSummary): string {
 }
 
 export function resolveBlueprintTerm(bp: CompiledBlueprintSummary): number {
+  if (bp.atp_term && bp.atp_term > 0) return bp.atp_term;
   if (bp.term && bp.term > 0) return bp.term;
   return BLUEPRINT_NODE_METADATA[bp.node_id]?.term ?? 0;
 }
@@ -192,37 +191,24 @@ export function resolveBlueprintTitle(bp: CompiledBlueprintSummary): string {
 }
 
 export function formatStrandLabel(raw?: string | null, nodeId?: string): string {
-  const cleaned = raw?.trim();
-  if (cleaned) {
-    if (cleaned === cleaned.toUpperCase() || cleaned.includes("_")) {
-      return cleaned
-        .toLowerCase()
-        .replace(/_/g, " ")
-        .replace(/\b\w/g, (c) => c.toUpperCase())
-        .replace(/\bAnd\b/g, "and")
-        .replace(/\bOf\b/g, "of");
-    }
-    return cleaned;
-  }
-  if (nodeId) {
-    const prefix = BLUEPRINT_TOPIC_ORDER.find((p) => nodeId.startsWith(p));
-    if (prefix && BLUEPRINT_STRAND_FALLBACKS[prefix]) {
-      return BLUEPRINT_STRAND_FALLBACKS[prefix];
-    }
-  }
-  return "";
+  return formatCapsStrandLabel(raw, nodeId, 9);
 }
 
 /**
- * Preserve the exact pedagogical topological order returned by
- * `GET /v1/curriculum/blueprints` (e.g. Space & Shape:
- * `gr9_ssg_008 -> gr9_ssg_009 -> gr9_ssg_010 -> gr9_ssg_001 -> gr9_ssg_005 -> gr9_ssg_002 -> gr9_ssg_014`).
- * Never re-sort alphabetically by `node_id` on the client.
+ * Preserve the exact pedagogical topological / ATP order returned by the backend.
  */
 export function sortBlueprintsCanonical(
   nodes: CompiledBlueprintSummary[]
 ): CompiledBlueprintSummary[] {
-  return [...nodes];
+  const copy = [...nodes];
+  if (copy.some((n) => n.atp_order !== null && n.atp_order !== undefined)) {
+    copy.sort(
+      (a, b) =>
+        (a.atp_order ?? Number.MAX_SAFE_INTEGER) -
+        (b.atp_order ?? Number.MAX_SAFE_INTEGER)
+    );
+  }
+  return copy;
 }
 
 export interface BlueprintTopicGroup {
@@ -244,7 +230,10 @@ export function groupBlueprintsByTopic(
     if (!group) {
       group = {
         topic,
-        macroStrand: formatStrandLabel(bp.macro_strand, bp.node_id),
+        macroStrand: formatStrandLabel(
+          bp.strand || bp.macro_strand,
+          bp.node_id
+        ),
         nodes: [],
       };
       byTopic.set(topic, group);
@@ -292,6 +281,42 @@ interface LearnerDashboardProps {
   theme?: WorkspaceTheme;
 }
 
+interface UnifiedPathLesson {
+  node_id: string;
+  title: string;
+  grade: number;
+  atp_term: number;
+  atp_unit: string;
+  atp_order: number;
+  strand_label: string;
+  progress_pct: number;
+  is_mastered: boolean;
+  is_review_due: boolean;
+  teacher_unlocked: boolean;
+  has_incomplete_prerequisites: boolean;
+  incomplete_prerequisite_ids: string[];
+  prerequisite_ids: string[];
+  is_unlocked: boolean;
+}
+
+interface PathUnitGroup {
+  unitKey: string;
+  term: number;
+  unitName: string;
+  lessons: UnifiedPathLesson[];
+  masteredCount: number;
+  hasActiveLesson: boolean;
+  hasTeacherUnlock: boolean;
+}
+
+type DashboardTab = "MY_PATH" | "PROGRESS_RANKS";
+
+function extractFirstName(displayName?: string | null): string {
+  const cleaned = (displayName || "").trim();
+  if (!cleaned) return "Learner";
+  return cleaned.split(/\s+/)[0] || cleaned;
+}
+
 export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
   data,
   localProgressByNode,
@@ -303,52 +328,286 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
   theme = "light",
 }) => {
   const isSlate = theme === "slate";
-  const [showCompletedLessons, setShowCompletedLessons] =
-    useState<boolean>(true);
-  const [blueprintTopicFilter, setBlueprintTopicFilter] =
-    useState<string>("ALL");
-
-  const sortedBlueprints = sortBlueprintsCanonical(blueprints);
-  const allTopicGroups = groupBlueprintsByTopic(sortedBlueprints);
-  const blueprintTerms = Array.from(
-    new Set(
-      sortedBlueprints
-        .map((bp) => resolveBlueprintTerm(bp))
-        .filter((t) => t > 0)
-    )
-  ).sort((a, b) => a - b);
-  const blueprintTermRangeLabel =
-    blueprintTerms.length > 1
-      ? `Terms ${blueprintTerms[0]}–${blueprintTerms[blueprintTerms.length - 1]}`
-      : blueprintTerms.length === 1
-      ? `Term ${blueprintTerms[0]}`
-      : "CAPS";
-  const blueprintTitleById: Record<string, string> = {};
-  for (const bp of sortedBlueprints) {
-    blueprintTitleById[bp.node_id] = resolveBlueprintTitle(bp);
-  }
-  const visibleTopicGroups =
-    blueprintTopicFilter === "ALL"
-      ? allTopicGroups
-      : allTopicGroups.filter((g) => g.topic === blueprintTopicFilter);
-
-  const blueprintMasteredCount = sortedBlueprints.filter(
-    (bp) => (localProgressByNode[bp.node_id] || 0) >= 100
-  ).length;
-  const blueprintCompletionPct =
-    sortedBlueprints.length > 0
-      ? Math.round(
-          sortedBlueprints.reduce(
-            (sum, bp) => sum + Math.min(100, localProgressByNode[bp.node_id] || 0),
-            0
-          ) / sortedBlueprints.length
-        )
-      : data.module_completion_pct;
+  const [activeTab, setActiveTab] = useState<DashboardTab>("MY_PATH");
+  const [selectedTermOverride, setSelectedTermOverride] = useState<
+    number | null
+  >(null);
+  const [manualUnitToggles, setManualUnitToggles] = useState<
+    Record<string, boolean>
+  >({});
+  const [showStreakInfo, setShowStreakInfo] = useState<boolean>(false);
 
   const dueReviewCount = data.due_reviews_count ?? 0;
-  const dueReviewNodeSet = new Set(data.due_review_node_ids ?? []);
+  const dueReviewNodeSet = useMemo(
+    () => new Set(data.due_review_node_ids ?? []),
+    [data.due_review_node_ids]
+  );
   const hasDueReviews = dueReviewCount > 0;
 
+  // Build unified ATP-ordered curriculum items combining data.lessons (which carries atp_term/atp_unit/atp_order/strand)
+  // with compiled blueprints metadata.
+  const unifiedLessons: UnifiedPathLesson[] = useMemo(() => {
+    const bpById = new Map<string, CompiledBlueprintSummary>();
+    for (const bp of blueprints) {
+      bpById.set(bp.node_id, bp);
+    }
+
+    const dashById = new Map<string, ModuleLessonCard>();
+    for (const l of data.lessons) {
+      dashById.set(l.node_id, l);
+    }
+
+    const orderedNodeIds: string[] = [];
+    const seen = new Set<string>();
+    const addId = (nid: string) => {
+      if (!nid || seen.has(nid)) return;
+      seen.add(nid);
+      orderedNodeIds.push(nid);
+    };
+
+    // Prefer data.lessons order first (strictly sorted by atp_order 1..53 from backend),
+    // then any additional compiled blueprints not yet in data.lessons.
+    for (const l of data.lessons) addId(l.node_id);
+    for (const bp of sortBlueprintsCanonical(blueprints)) addId(bp.node_id);
+
+    const rawItems = orderedNodeIds.map((nid, idx) => {
+      const lesson = dashById.get(nid);
+      const bp = bpById.get(nid);
+      const frontierMeta = frontierByNode[nid];
+
+      const localPct = localProgressByNode[nid] || 0;
+      const baseMastered = lesson?.status === "MASTERED" || localPct >= 100;
+      const effectivePct = baseMastered
+        ? 100
+        : Math.max(lesson?.progress_pct ?? 0, localPct);
+
+      const teacherUnlocked = Boolean(
+        lesson?.teacher_unlocked || frontierMeta?.teacher_unlocked
+      );
+
+      const prereqIds =
+        bp?.prerequisite_ids && bp.prerequisite_ids.length > 0
+          ? bp.prerequisite_ids
+          : lesson?.prerequisites.map((p) => p.node_id) ?? [];
+
+      const incompleteFromLesson =
+        lesson?.incomplete_prerequisite_ids &&
+        lesson.incomplete_prerequisite_ids.length > 0
+          ? lesson.incomplete_prerequisite_ids
+          : lesson?.prerequisites
+              .filter((p) => !p.is_mastered)
+              .map((p) => p.node_id) ?? [];
+
+      const incompleteFromFrontier =
+        frontierMeta?.incomplete_prerequisite_ids ?? [];
+
+      const incompleteIds =
+        incompleteFromLesson.length > 0
+          ? incompleteFromLesson
+          : incompleteFromFrontier.length > 0
+          ? incompleteFromFrontier
+          : prereqIds.filter((pid) => {
+              const pDash = dashById.get(pid);
+              const pPct = Math.max(
+                pDash?.status === "MASTERED" ? 100 : pDash?.progress_pct ?? 0,
+                localProgressByNode[pid] || 0
+              );
+              return pPct < 100;
+            });
+
+      const hasIncompletePrereqs = Boolean(
+        lesson?.has_incomplete_prerequisites ||
+          frontierMeta?.has_incomplete_prerequisites ||
+          incompleteIds.length > 0
+      );
+
+      const prereqsMet =
+        !hasIncompletePrereqs &&
+        prereqIds.every((pid) => {
+          const pDash = dashById.get(pid);
+          const pPct = Math.max(
+            pDash?.status === "MASTERED" ? 100 : pDash?.progress_pct ?? 0,
+            localProgressByNode[pid] || 0
+          );
+          return pPct >= 100;
+        });
+
+      const isUnlocked =
+        !baseMastered &&
+        (teacherUnlocked ||
+          lesson?.status === "UNLOCKED" ||
+          prereqIds.length === 0 ||
+          prereqsMet);
+
+      const rawTerm =
+        lesson?.atp_term ??
+        bp?.atp_term ??
+        (bp ? resolveBlueprintTerm(bp) : 0) ??
+        BLUEPRINT_NODE_METADATA[nid]?.term ??
+        1;
+      const resolvedTerm = rawTerm >= 1 && rawTerm <= 4 ? rawTerm : 1;
+
+      const resolvedUnit =
+        lesson?.atp_unit?.trim() ||
+        bp?.atp_unit?.trim() ||
+        (bp ? resolveBlueprintTopic(bp) : "") ||
+        BLUEPRINT_NODE_METADATA[nid]?.topic ||
+        `Term ${resolvedTerm} Topics`;
+
+      const resolvedOrder =
+        lesson?.atp_order ?? bp?.atp_order ?? bp?.display_order ?? idx + 1;
+
+      const resolvedTitle =
+        lesson?.topic_title?.trim() ||
+        (bp ? resolveBlueprintTitle(bp) : "") ||
+        BLUEPRINT_NODE_METADATA[nid]?.title ||
+        nid;
+
+      const strandLabel = formatCapsStrandLabel(
+        lesson?.strand ||
+          bp?.strand ||
+          lesson?.macro_strand ||
+          bp?.macro_strand,
+        nid,
+        data.enrolled_grade || 9
+      );
+
+      return {
+        node_id: nid,
+        title: resolvedTitle,
+        grade: lesson?.grade ?? bp?.grade ?? data.enrolled_grade ?? 9,
+        atp_term: resolvedTerm,
+        atp_unit: resolvedUnit,
+        atp_order: resolvedOrder,
+        strand_label: strandLabel,
+        progress_pct: effectivePct,
+        is_mastered: baseMastered || effectivePct >= 100,
+        is_review_due: dueReviewNodeSet.has(nid),
+        teacher_unlocked: teacherUnlocked,
+        has_incomplete_prerequisites: hasIncompletePrereqs,
+        incomplete_prerequisite_ids: incompleteIds,
+        prerequisite_ids: prereqIds,
+        is_unlocked: isUnlocked,
+      };
+    });
+
+    return rawItems.sort((a, b) => a.atp_order - b.atp_order);
+  }, [
+    data.lessons,
+    data.enrolled_grade,
+    blueprints,
+    frontierByNode,
+    localProgressByNode,
+    dueReviewNodeSet,
+  ]);
+
+  // Guardrail 3 (Access ≠ Mastery): track unfinished prerequisites of teacher-unlocked topics
+  const unfinishedPrereqOfTeacherUnlockedSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of unifiedLessons) {
+      if (item.teacher_unlocked && item.has_incomplete_prerequisites) {
+        for (const pid of item.incomplete_prerequisite_ids) {
+          set.add(pid);
+        }
+      }
+    }
+    return set;
+  }, [unifiedLessons]);
+
+  const totalTopicsCount = unifiedLessons.length;
+  const masteredTopicsCount = useMemo(
+    () => unifiedLessons.filter((l) => l.is_mastered).length,
+    [unifiedLessons]
+  );
+
+  const overallCompletionPct = useMemo(() => {
+    if (totalTopicsCount === 0) return data.module_completion_pct;
+    const sum = unifiedLessons.reduce(
+      (acc, item) => acc + Math.min(100, item.progress_pct),
+      0
+    );
+    return Math.round(sum / totalTopicsCount);
+  }, [unifiedLessons, totalTopicsCount, data.module_completion_pct]);
+
+  // Identify learner's active / next recommended lesson
+  const upNextLesson: UnifiedPathLesson | null = useMemo(() => {
+    if (data.next_up_node_id) {
+      const exact = unifiedLessons.find(
+        (l) => l.node_id === data.next_up_node_id
+      );
+      if (exact) return exact;
+    }
+    return (
+      unifiedLessons.find(
+        (l) => !l.is_mastered && l.is_unlocked && l.progress_pct > 0
+      ) ??
+      unifiedLessons.find((l) => !l.is_mastered && l.is_unlocked) ??
+      unifiedLessons.find((l) => !l.is_mastered) ??
+      unifiedLessons[0] ??
+      null
+    );
+  }, [data.next_up_node_id, unifiedLessons]);
+
+  const teacherUnlockedActiveLessons = useMemo(
+    () =>
+      unifiedLessons.filter(
+        (l) => l.teacher_unlocked && !l.is_mastered
+      ),
+    [unifiedLessons]
+  );
+
+  // Group all lessons by Term -> CAPS Unit (strictly in atp_order)
+  const unitsByTerm: Record<number, PathUnitGroup[]> = useMemo(() => {
+    const result: Record<number, PathUnitGroup[]> = { 1: [], 2: [], 3: [], 4: [] };
+
+    for (const term of [1, 2, 3, 4]) {
+      const termLessons = unifiedLessons.filter((l) => l.atp_term === term);
+      const map = new Map<string, PathUnitGroup>();
+      for (const lesson of termLessons) {
+        const key = `T${term}__${lesson.atp_unit}`;
+        let grp = map.get(key);
+        if (!grp) {
+          grp = {
+            unitKey: key,
+            term,
+            unitName: lesson.atp_unit,
+            lessons: [],
+            masteredCount: 0,
+            hasActiveLesson: false,
+            hasTeacherUnlock: false,
+          };
+          map.set(key, grp);
+          result[term].push(grp);
+        }
+        grp.lessons.push(lesson);
+        if (lesson.is_mastered) grp.masteredCount += 1;
+        if (upNextLesson && lesson.node_id === upNextLesson.node_id) {
+          grp.hasActiveLesson = true;
+        }
+        if (lesson.teacher_unlocked && !lesson.is_mastered) {
+          grp.hasTeacherUnlock = true;
+        }
+      }
+    }
+
+    return result;
+  }, [unifiedLessons, upNextLesson]);
+
+  const activeTerm = upNextLesson?.atp_term ?? 1;
+  const displayedTerm = selectedTermOverride ?? activeTerm;
+
+  // Compute "Unit X of Y" in the active term for the Hero subtitle
+  const activeTermUnits = unitsByTerm[activeTerm] ?? [];
+  const activeUnitIdx = Math.max(
+    0,
+    activeTermUnits.findIndex((u) => u.hasActiveLesson)
+  );
+  const activeUnitNumber = activeTermUnits.length > 0 ? activeUnitIdx + 1 : 1;
+  const activeTermUnitsCount = Math.max(1, activeTermUnits.length);
+
+  const displayedUnits = unitsByTerm[displayedTerm] ?? [];
+
+  const firstName = extractFirstName(data.display_name);
   const todayPct = Math.min(
     100,
     Math.round((data.today_xp / Math.max(1, data.daily_goal_xp)) * 100)
@@ -358,509 +617,152 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
     ...data.weekly_series.map((d) => d.xp_earned)
   );
 
-  // Merge local session KP passes and frontier unlock metadata into lesson progress
-  const enrichedLessons = data.lessons.map((lesson) => {
-    const localPct = localProgressByNode[lesson.node_id] || 0;
-    const effectivePct =
-      lesson.status === "MASTERED"
-        ? 100
-        : Math.max(lesson.progress_pct, localPct);
-    const frontierMeta = frontierByNode[lesson.node_id];
-    const teacherUnlocked = Boolean(
-      lesson.teacher_unlocked || frontierMeta?.teacher_unlocked
-    );
-    const incompleteIds =
-      lesson.incomplete_prerequisite_ids &&
-      lesson.incomplete_prerequisite_ids.length > 0
-        ? lesson.incomplete_prerequisite_ids
-        : frontierMeta?.incomplete_prerequisite_ids ??
-          lesson.prerequisites
-            .filter((p) => !p.is_mastered)
-            .map((p) => p.node_id);
-    const hasIncompletePrereqs = Boolean(
-      lesson.has_incomplete_prerequisites ||
-        frontierMeta?.has_incomplete_prerequisites ||
-        incompleteIds.length > 0
-    );
-    return {
-      ...lesson,
-      progress_pct: effectivePct,
-      teacher_unlocked: teacherUnlocked,
-      has_incomplete_prerequisites: hasIncompletePrereqs,
-      incomplete_prerequisite_ids: incompleteIds,
-    };
-  });
-
-  const lessonByNodeId: Record<string, (typeof enrichedLessons)[number]> = {};
-  for (const l of enrichedLessons) {
-    lessonByNodeId[l.node_id] = l;
-  }
-
-  // Track any unfinished prerequisite IDs referenced by teacher-unlocked nodes
-  // so those prerequisites stay visibly marked In Progress (never green/mastered).
-  const unfinishedPrereqOfTeacherUnlockedSet = new Set<string>();
-  for (const l of enrichedLessons) {
-    if (l.teacher_unlocked && l.has_incomplete_prerequisites) {
-      for (const pid of l.incomplete_prerequisite_ids ?? []) {
-        if ((localProgressByNode[pid] || 0) < 100) {
-          unfinishedPrereqOfTeacherUnlockedSet.add(pid);
-        }
-      }
-    }
-  }
-  for (const fn of Object.values(frontierByNode)) {
-    if (fn.teacher_unlocked && fn.has_incomplete_prerequisites) {
-      for (const pid of fn.incomplete_prerequisite_ids) {
-        if ((localProgressByNode[pid] || 0) < 100) {
-          unfinishedPrereqOfTeacherUnlockedSet.add(pid);
-        }
-      }
-    }
-  }
-
-  // Separate unmastered (Up Next / Locked) from Mastered (100%) lessons
-  const activeAndUpcomingLessons = enrichedLessons.filter(
-    (l) => l.status !== "MASTERED" && l.progress_pct < 100
-  );
-  const completedLessons = enrichedLessons.filter(
-    (l) => l.status === "MASTERED" || l.progress_pct >= 100
-  );
-
-  // Identify the primary active lesson to highlight at the very top
-  const primaryActiveNodeId =
-    activeAndUpcomingLessons.find(
-      (l) =>
-        (l.status === "UNLOCKED" || l.teacher_unlocked) && l.progress_pct > 0
-    )?.node_id ||
-    activeAndUpcomingLessons.find(
-      (l) => l.status === "UNLOCKED" || l.teacher_unlocked
-    )?.node_id ||
-    activeAndUpcomingLessons[0]?.node_id ||
-    enrichedLessons[0]?.node_id;
-
-  const fallbackNextNodeId =
-    sortedBlueprints.find((bp) => {
-      const pct = localProgressByNode[bp.node_id] || 0;
-      if (pct >= 100) return false;
-      const isTeacherUnlocked = Boolean(
-        lessonByNodeId[bp.node_id]?.teacher_unlocked ||
-          frontierByNode[bp.node_id]?.teacher_unlocked
-      );
-      return (
-        isTeacherUnlocked ||
-        bp.prerequisite_ids.every(
-          (pid) => (localProgressByNode[pid] || 0) >= 100
-        )
-      );
-    })?.node_id ||
-    sortedBlueprints.find(
-      (bp) => (localProgressByNode[bp.node_id] || 0) < 100
-    )?.node_id ||
-    primaryActiveNodeId ||
-    null;
-
-  const upNextNodeId = data.next_up_node_id || fallbackNextNodeId;
-  const upNextTopicTitle = upNextNodeId
-    ? blueprintTitleById[upNextNodeId] ||
-      BLUEPRINT_NODE_METADATA[upNextNodeId]?.title ||
-      enrichedLessons.find((l) => l.node_id === upNextNodeId)?.topic_title ||
-      "Your Next Mathematics Topic"
-    : "Your Next Mathematics Topic";
-
   const handleLaunchUpNext = () => {
     if (onAutoRoute) {
       onAutoRoute();
-    } else if (upNextNodeId) {
-      onSelectLesson(upNextNodeId, 1);
+    } else if (upNextLesson) {
+      onSelectLesson(upNextLesson.node_id, 1);
     }
   };
 
-  const renderLessonCard = (lesson: ModuleLessonCard) => {
-    const isPrimaryActive = lesson.node_id === primaryActiveNodeId;
-    const isMastered =
-      lesson.status === "MASTERED" || lesson.progress_pct >= 100;
-    const isReviewDue = dueReviewNodeSet.has(lesson.node_id);
-    const isTeacherUnlocked = Boolean(
-      lesson.teacher_unlocked || frontierByNode[lesson.node_id]?.teacher_unlocked
+  // Quiet one-line classwork unlock link (show first teacher-unlocked topic if different from upNext, or show if any exists)
+  const featuredClassworkUnlock = useMemo(() => {
+    if (teacherUnlockedActiveLessons.length === 0) return null;
+    const differentFromUpNext = teacherUnlockedActiveLessons.find(
+      (l) => l.node_id !== upNextLesson?.node_id
     );
-    const isUnfinishedPrereq =
-      !isMastered && unfinishedPrereqOfTeacherUnlockedSet.has(lesson.node_id);
-    const prereqsMet =
-      !lesson.has_incomplete_prerequisites &&
-      lesson.prerequisites.every((p) => p.is_mastered);
-    const isUnlocked =
-      !isMastered &&
-      (isTeacherUnlocked || lesson.status === "UNLOCKED" || prereqsMet);
-    const isLocked = !isMastered && !isUnlocked;
+    return differentFromUpNext ?? teacherUnlockedActiveLessons[0];
+  }, [teacherUnlockedActiveLessons, upNextLesson]);
 
-    return (
-      <div
-        key={lesson.node_id}
-        className={`rounded-2xl border transition-all ${
-          isPrimaryActive
-            ? isSlate
-              ? "bg-slate-900 border-indigo-500 shadow-sm ring-2 ring-indigo-500/20 p-5 sm:p-6"
-              : "bg-white border-indigo-400 shadow-sm ring-2 ring-indigo-100 p-5 sm:p-6"
-            : isMastered
-            ? isSlate
-              ? "border-emerald-800/80 bg-emerald-950/25 p-4 sm:p-5"
-              : "border-emerald-200/90 bg-emerald-50/15 bg-white p-4 sm:p-5"
-            : isUnlocked
-            ? isSlate
-              ? "bg-slate-900 border-slate-700 hover:border-indigo-500 p-5"
-              : "bg-white border-slate-200/90 hover:border-indigo-200 p-5"
-            : isSlate
-            ? "border-slate-800 bg-slate-900/60 opacity-85 p-5"
-            : "border-slate-200/70 bg-slate-50/40 opacity-85 p-5"
-        }`}
-      >
-        {/* Top Row: Status Icon + Lesson Badge + XP Reward */}
-        <div className="flex items-center justify-between gap-2 mb-1.5">
-          <div className="flex flex-wrap items-center gap-2">
-            {isMastered ? (
-              <span
-                className={`inline-flex h-5 w-5 items-center justify-center rounded-full text-xs font-bold ${
-                  isSlate
-                    ? "bg-emerald-900 text-emerald-300"
-                    : "bg-emerald-100 text-emerald-700"
-                }`}
-              >
-                ✓
-              </span>
-            ) : isUnlocked ? (
-              <svg
-                className={`h-4 w-4 ${
-                  isSlate ? "text-indigo-400" : "text-indigo-600"
-                }`}
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-                strokeWidth={2.2}
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  d="M8 11V7a4 4 0 118 0m-4 8v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2z"
-                />
-              </svg>
-            ) : (
-              <svg
-                className="h-4 w-4 text-slate-400"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-                strokeWidth={2.2}
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"
-                />
-              </svg>
-            )}
-
-            <span
-              className={`text-xs font-bold ${
-                isSlate ? "text-indigo-200" : "text-indigo-950"
-              }`}
-            >
-              Lesson · Grade {lesson.grade}
-            </span>
-            {!isMastered &&
-              (isTeacherUnlocked ? (
-                <span
-                  data-testid="teacher-unlocked-badge"
-                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
-                    isSlate
-                      ? "bg-indigo-950/70 border-indigo-700 text-indigo-200"
-                      : "bg-indigo-50 border-indigo-200 text-indigo-800"
-                  }`}
-                >
-                  Unlocked by Teacher
-                </span>
-              ) : isUnfinishedPrereq ? (
-                <span
-                  data-testid="prerequisite-in-progress-badge"
-                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
-                    isSlate
-                      ? "bg-amber-950/70 border-amber-700 text-amber-200"
-                      : "bg-amber-50 border-amber-300 text-amber-800"
-                  }`}
-                >
-                  In Progress
-                </span>
-              ) : isUnlocked ? (
-                <span
-                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
-                    isSlate
-                      ? "bg-emerald-950/70 border-emerald-700 text-emerald-300"
-                      : "bg-emerald-50 border-emerald-300 text-emerald-700"
-                  }`}
-                >
-                  🔓 Ready
-                </span>
-              ) : (
-                <span
-                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
-                    isSlate
-                      ? "bg-slate-800 border-slate-700 text-slate-400"
-                      : "bg-slate-100 border-slate-300 text-slate-500"
-                  }`}
-                >
-                  🔒 Locked
-                </span>
-              ))}
-            {inspector && (
-              <span
-                className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold ${
-                  isSlate
-                    ? "bg-slate-800 text-slate-300"
-                    : "bg-slate-100 text-slate-600"
-                }`}
-              >
-                {lesson.node_id}
-              </span>
-            )}
-            {isPrimaryActive && (
-              <span
-                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
-                  isSlate
-                    ? "bg-indigo-950 border-indigo-700 text-indigo-300"
-                    : "bg-indigo-50 border-indigo-200 text-indigo-700"
-                }`}
-              >
-                Up Next
-              </span>
-            )}
-            {isReviewDue && (
-              <span
-                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
-                  isSlate
-                    ? "bg-amber-950/70 border-amber-700 text-amber-300"
-                    : "bg-amber-50 border-amber-300 text-amber-800"
-                }`}
-              >
-                Review Due
-              </span>
-            )}
-          </div>
-
-          <span className="text-xs font-semibold text-slate-400">
-            {lesson.xp_reward} XP
-          </span>
-        </div>
-
-        {/* Specific Lesson Concept Title */}
-        <h3
-          className={`text-base sm:text-lg font-bold ${
-            isSlate ? "text-slate-100" : "text-slate-900"
-          }`}
-        >
-          {lesson.topic_title}
-        </h3>
-
-        {/* Progress Bar */}
-        {(isPrimaryActive || lesson.progress_pct > 0 || isMastered) && (
-          <div className="mt-2.5 flex items-center gap-3">
-            <div
-              className={`flex-1 h-2 rounded-full overflow-hidden ${
-                isSlate ? "bg-slate-800" : "bg-slate-100"
-              }`}
-            >
-              <div
-                className={`h-full rounded-full transition-all duration-300 ${
-                  isMastered ? "bg-emerald-500" : "bg-indigo-600"
-                }`}
-                style={{ width: `${lesson.progress_pct}%` }}
-              />
-            </div>
-            <span
-              className={`text-xs font-semibold w-10 text-right ${
-                isSlate ? "text-slate-400" : "text-slate-500"
-              }`}
-            >
-              {lesson.progress_pct}%
-            </span>
-          </div>
-        )}
-
-        {/* Prerequisites Section */}
-        {lesson.prerequisites.length > 0 && (
-          <div
-            className={`mt-3.5 pt-3 border-t space-y-1.5 ${
-              isSlate ? "border-slate-800" : "border-slate-100"
-            }`}
-          >
-            <span
-              className={`block text-[11px] font-bold tracking-wider ${
-                isSlate ? "text-indigo-300" : "text-indigo-950"
-              }`}
-            >
-              Prerequisites
-            </span>
-            <ul className="space-y-1">
-              {lesson.prerequisites.map((prereq) => (
-                <li
-                  key={prereq.node_id}
-                  className="flex items-center gap-2 text-xs"
-                >
-                  {prereq.is_mastered ? (
-                    <span className="font-bold text-emerald-500">✓</span>
-                  ) : (
-                    <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-400 ml-1 mr-0.5" />
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => onSelectLesson(prereq.node_id, 1)}
-                    className={`hover:underline font-medium text-left cursor-pointer ${
-                      isSlate
-                        ? "text-indigo-400 hover:text-indigo-300"
-                        : "text-indigo-600 hover:text-indigo-800"
-                    }`}
-                  >
-                    {prereq.topic_title}
-                    {inspector && (
-                      <>
-                        {" "}
-                        <span className="text-slate-400 font-mono text-[11px]">
-                          ({prereq.node_id})
-                        </span>
-                      </>
-                    )}
-                  </button>
-                  {!prereq.is_mastered && (
-                    <span
-                      className={`rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${
-                        isSlate
-                          ? "border-amber-700/80 bg-amber-950/60 text-amber-300"
-                          : "border-amber-300 bg-amber-50 text-amber-800"
-                      }`}
-                    >
-                      In Progress
-                    </span>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-
-        {/* Action Button Row */}
-        <div className="mt-4 flex items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => onSelectLesson(lesson.node_id, 1)}
-            className={`inline-flex items-center justify-center rounded-lg px-4 py-2 text-xs font-semibold transition cursor-pointer ${
-              isPrimaryActive
-                ? "bg-indigo-600 text-white hover:bg-indigo-500 shadow-2xs"
-                : isMastered
-                ? isSlate
-                  ? "border border-emerald-700 bg-slate-900 text-emerald-300 hover:bg-emerald-950/60"
-                  : "border border-emerald-200 bg-white text-emerald-800 hover:bg-emerald-50"
-                : isUnlocked
-                ? isSlate
-                  ? "bg-indigo-600 text-white hover:bg-indigo-500"
-                  : "bg-slate-900 text-white hover:bg-slate-800"
-                : isSlate
-                ? "border border-slate-700 bg-slate-900 text-slate-300 hover:border-indigo-400 hover:text-white"
-                : "border border-slate-200 bg-white text-slate-600 hover:border-indigo-200 hover:text-indigo-700"
-            }`}
-          >
-            {isMastered
-              ? "Review Lesson"
-              : lesson.progress_pct > 0
-              ? "Resume Lesson"
-              : isUnlocked
-              ? "Start Lesson"
-              : inspector
-              ? "Preview in Inspector"
-              : "Preview Lesson"}
-          </button>
-
-          {isLocked && (
-            <span className="text-[11px] font-medium text-slate-400">
-              Complete prerequisites to unlock in Adaptive Mode
-            </span>
-          )}
-        </div>
-      </div>
-    );
-  };
+  const cardSurface = isSlate
+    ? "border-slate-700 bg-slate-900 text-slate-100"
+    : "border-slate-200/90 bg-white text-slate-900";
+  const mutedText = isSlate ? "text-slate-400" : "text-slate-500";
 
   return (
-    <div className="max-w-5xl mx-auto py-5 px-4 sm:px-6 space-y-5">
-      {/* Top Action Card: Up Next & Spaced Review Delivery */}
+    <div className="max-w-4xl mx-auto py-4 px-3.5 sm:px-6 space-y-4">
+      {/* =====================================================================
+          PERSONALISED HERO STRIP ("Welcome + You Are Here")
+         ===================================================================== */}
       <section
-        aria-label="Up Next"
+        aria-label="Welcome and Current Progress"
         data-testid="up-next-action-card"
-        className={`rounded-2xl border p-4 sm:p-5 shadow-2xs transition-all ${
+        className={`rounded-2xl border p-4 sm:p-5 shadow-2xs space-y-3.5 ${
           hasDueReviews
             ? isSlate
-              ? "border-amber-600/80 bg-amber-950/30"
-              : "border-amber-300 bg-amber-50/70"
-            : isSlate
-            ? "border-indigo-500/70 bg-slate-900"
-            : "border-indigo-200 bg-white"
+              ? "border-amber-600/80 bg-amber-950/25 text-slate-100"
+              : "border-amber-300 bg-amber-50/50 text-slate-900"
+            : cardSurface
         }`}
       >
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="min-w-0 space-y-1">
+        {/* Welcome Line */}
+        <div className="space-y-0.5">
+          <h1 className="text-lg sm:text-xl font-extrabold tracking-tight leading-snug">
+            Welcome back, {firstName}
+          </h1>
+          <p className={`text-xs font-medium ${mutedText}`}>
+            Grade {data.enrolled_grade} · Term {activeTerm} · Unit{" "}
+            {activeUnitNumber} of {activeTermUnitsCount}
+          </p>
+        </div>
+
+        {/* 3 Compact Inline Stat Chips on a Single Horizontal Row (360px-safe) */}
+        <div
+          className="grid grid-cols-3 gap-1.5 sm:gap-2.5"
+          data-testid="hero-stat-chips"
+        >
+          <div
+            className={`rounded-xl border px-2 py-2 sm:px-3 text-center ${
+              isSlate
+                ? "border-slate-700/90 bg-slate-800/70"
+                : "border-slate-200 bg-slate-50/90"
+            }`}
+          >
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 truncate">
+              Daily XP
+            </div>
+            <div className="text-xs sm:text-sm font-extrabold tabular-nums truncate">
+              {formatSaNumber(data.today_xp)}/{formatSaNumber(data.daily_goal_xp)}{" "}
+              XP
+            </div>
+          </div>
+
+          <div
+            className={`rounded-xl border px-2 py-2 sm:px-3 text-center ${
+              isSlate
+                ? "border-slate-700/90 bg-slate-800/70"
+                : "border-slate-200 bg-slate-50/90"
+            }`}
+          >
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 truncate">
+              Streak
+            </div>
+            <div
+              data-testid="daily-streak"
+              className="text-xs sm:text-sm font-extrabold text-orange-500 tabular-nums truncate"
+            >
+              🔥 {formatSaNumber(data.streak_days ?? 0)}d
+            </div>
+          </div>
+
+          <div
+            className={`rounded-xl border px-2 py-2 sm:px-3 text-center ${
+              isSlate
+                ? "border-slate-700/90 bg-slate-800/70"
+                : "border-slate-200 bg-slate-50/90"
+            }`}
+          >
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 truncate">
+              Mastery
+            </div>
+            <div className="text-xs sm:text-sm font-extrabold text-indigo-600 dark:text-indigo-300 tabular-nums truncate">
+              {formatSaNumber(masteredTopicsCount)}/
+              {formatSaNumber(totalTopicsCount)}
+            </div>
+          </div>
+        </div>
+
+        {/* Clean "You Are Here" Action Block */}
+        <div
+          className={`rounded-xl border p-3.5 sm:p-4 space-y-3 ${
+            isSlate
+              ? "border-indigo-500/50 bg-slate-950/70"
+              : "border-indigo-200/80 bg-indigo-50/45"
+          }`}
+        >
+          <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <span
-                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
+                className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
                   hasDueReviews
                     ? isSlate
-                      ? "border-amber-700 bg-amber-950/70 text-amber-300"
-                      : "border-amber-300 bg-amber-100/80 text-amber-900"
+                      ? "bg-amber-900 text-amber-200"
+                      : "bg-amber-200 text-amber-900"
                     : isSlate
-                    ? "border-indigo-700 bg-indigo-950/70 text-indigo-300"
-                    : "border-indigo-200 bg-indigo-50 text-indigo-700"
+                    ? "bg-indigo-900 text-indigo-200"
+                    : "bg-indigo-100 text-indigo-800"
                 }`}
               >
-                Up Next
+                {hasDueReviews ? "Review Ready" : "You Are Here"}
               </span>
-              {hasDueReviews && (
-                <span
-                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
-                    isSlate
-                      ? "border-amber-700/80 bg-slate-900 text-amber-200"
-                      : "border-amber-200 bg-white text-amber-800"
-                  }`}
-                >
-                  Review Queue
+              {upNextLesson && (
+                <span className={`text-[11px] font-medium ${mutedText}`}>
+                  Term {upNextLesson.atp_term} · {upNextLesson.atp_unit}
                 </span>
               )}
             </div>
 
-            <h2
-              className={`text-base sm:text-lg font-bold leading-snug ${
-                isSlate ? "text-slate-100" : "text-slate-900"
-              }`}
-            >
+            <h2 className="text-sm sm:text-base font-bold leading-snug">
               {hasDueReviews
                 ? `Spaced Review Due (${dueReviewCount})`
-                : upNextTopicTitle}
+                : upNextLesson?.title ?? "Your Next Mathematics Lesson"}
             </h2>
-
-            <p
-              className={`text-xs leading-relaxed ${
-                isSlate ? "text-slate-300" : "text-slate-600"
-              }`}
-            >
-              {hasDueReviews
-                ? `Complete your scheduled spaced repetition review to lock in long-term mastery${
-                    upNextNodeId && data.next_up_task_type === "REVIEW"
-                      ? ` — starting with ${upNextTopicTitle}.`
-                      : "."
-                  }`
-                : "Continue along your personalised Grade 9 CAPS learning pathway."}
-            </p>
           </div>
 
           <button
             type="button"
             onClick={handleLaunchUpNext}
-            className={`w-full sm:w-auto shrink-0 rounded-xl px-4 py-2.5 text-xs sm:text-sm font-semibold text-white shadow-2xs transition cursor-pointer ${
+            className={`w-full min-h-[46px] inline-flex items-center justify-center rounded-xl px-4 py-2.5 text-sm font-bold text-white shadow-2xs transition cursor-pointer ${
               hasDueReviews
                 ? "bg-amber-600 hover:bg-amber-500"
                 : "bg-indigo-600 hover:bg-indigo-500"
@@ -870,649 +772,673 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
               ? "Start Spaced Review →"
               : "Continue Learning →"}
           </button>
+
+          {/* Quiet One-Line Classwork Unlock Link */}
+          {featuredClassworkUnlock && (
+            <button
+              type="button"
+              onClick={() =>
+                onSelectLesson(featuredClassworkUnlock.node_id, 1)
+              }
+              className={`w-full text-left text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 pt-0.5 ${
+                isSlate
+                  ? "text-indigo-300 hover:text-indigo-200"
+                  : "text-indigo-700 hover:text-indigo-900"
+              }`}
+            >
+              <span aria-hidden="true">★</span>
+              <span className="min-w-0 flex-1 leading-snug">
+                Classwork unlocked by your teacher:{" "}
+                <span className="underline underline-offset-2">
+                  {featuredClassworkUnlock.title}
+                </span>{" "}
+                &rarr;
+              </span>
+            </button>
+          )}
         </div>
       </section>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* =================================================================
-            LEFT COLUMN (4 COLS): COURSE RING & XP VELOCITY CHART
-           ================================================================= */}
-        <div className="lg:col-span-4 space-y-5">
-          {/* 1. Module Progress Ring Card */}
+      {/* =====================================================================
+          2-TAB SEGMENTED SWITCHER: My Path | Progress & Ranks
+         ===================================================================== */}
+      <div
+        role="tablist"
+        aria-label="Learn dashboard sections"
+        className={`grid grid-cols-2 gap-1 rounded-2xl border p-1 ${
+          isSlate
+            ? "border-slate-700 bg-slate-900"
+            : "border-slate-200 bg-slate-100"
+        }`}
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "MY_PATH"}
+          onClick={() => setActiveTab("MY_PATH")}
+          className={`min-h-[40px] rounded-xl px-3 py-2 text-xs sm:text-sm font-bold transition cursor-pointer ${
+            activeTab === "MY_PATH"
+              ? "bg-indigo-600 text-white shadow-2xs"
+              : isSlate
+              ? "text-slate-300 hover:text-white"
+              : "text-slate-600 hover:text-slate-900"
+          }`}
+        >
+          My Path
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "PROGRESS_RANKS"}
+          onClick={() => setActiveTab("PROGRESS_RANKS")}
+          className={`min-h-[40px] rounded-xl px-3 py-2 text-xs sm:text-sm font-bold transition cursor-pointer ${
+            activeTab === "PROGRESS_RANKS"
+              ? "bg-indigo-600 text-white shadow-2xs"
+              : isSlate
+              ? "text-slate-300 hover:text-white"
+              : "text-slate-600 hover:text-slate-900"
+          }`}
+        >
+          Progress &amp; Ranks
+        </button>
+      </div>
+
+      {/* =====================================================================
+          TAB 1: MY PATH (Term 1-4 Bar + Collapsible CAPS Unit Accordions)
+         ===================================================================== */}
+      {activeTab === "MY_PATH" && (
+        <section
+          aria-label="My Learning Path"
+          data-testid="blueprint-curriculum-map"
+          className="space-y-3.5"
+        >
+          {/* Single-Row 4-Column Term Bar */}
           <div
-            className={`rounded-2xl border shadow-2xs p-5 flex items-center justify-between gap-4 ${
+            role="tablist"
+            aria-label="Select term"
+            className={`grid grid-cols-4 gap-1.5 rounded-xl border p-1 ${
               isSlate
-                ? "bg-slate-900 border-slate-700"
-                : "bg-white border-slate-200/90"
+                ? "border-slate-700 bg-slate-900"
+                : "border-slate-200 bg-white"
             }`}
           >
-            <div className="space-y-1">
-              <span
-                className={`text-[11px] font-bold tracking-wider ${
-                  isSlate ? "text-indigo-400" : "text-indigo-600"
-                }`}
-              >
-                Active CAPS Spine
-              </span>
-              <h2
-                className={`text-sm font-bold leading-snug ${
-                  isSlate ? "text-slate-100" : "text-slate-900"
-                }`}
-              >
-                {blueprints.length > 0
-                  ? `Grade 9 ${blueprintTermRangeLabel} — Compiled CAPS Spine`
-                  : data.module_title}
-              </h2>
-              <p className="text-xs text-slate-400">
-                {blueprints.length > 0
-                  ? `${blueprintMasteredCount} of ${blueprints.length} Nodes Mastered`
-                  : `${completedLessons.length} of ${enrichedLessons.length} Nodes Mastered`}
-              </p>
-            </div>
-
-            <div
-              className={`relative flex h-14 w-14 shrink-0 items-center justify-center rounded-full border-4 border-indigo-500 ${
-                isSlate ? "bg-indigo-950/60" : "bg-indigo-50/60"
-              }`}
-            >
-              <span
-                className={`text-xs font-extrabold ${
-                  isSlate ? "text-indigo-200" : "text-indigo-950"
-                }`}
-              >
-                {blueprints.length > 0
-                  ? blueprintCompletionPct
-                  : data.module_completion_pct}
-                %
-              </span>
-            </div>
-          </div>
-
-          {/* 2. Total Earned XP + Today Meter + Last 7 Days Bar Chart */}
-          <div
-            className={`rounded-2xl border shadow-2xs divide-y ${
-              isSlate
-                ? "bg-slate-900 border-slate-700 divide-slate-800"
-                : "bg-white border-slate-200/90 divide-slate-100"
-            }`}
-          >
-            <div className="p-5 text-center space-y-1">
-              <span className="text-xs font-semibold tracking-wide text-slate-400">
-                Total Earned
-              </span>
-              <div
-                className={`text-2xl font-extrabold tracking-tight ${
-                  isSlate ? "text-indigo-200" : "text-indigo-950"
-                }`}
-              >
-                {data.total_xp} XP
-              </div>
-            </div>
-
-            <div className="p-5 space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-slate-400">Today</span>
-                <span
-                  className={`font-bold ${
-                    isSlate ? "text-slate-200" : "text-slate-700"
+            {([1, 2, 3, 4] as const).map((termNum) => {
+              const isSelected = displayedTerm === termNum;
+              const termHasUnlock = (unitsByTerm[termNum] ?? []).some(
+                (u) => u.hasTeacherUnlock
+              );
+              return (
+                <button
+                  key={termNum}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => setSelectedTermOverride(termNum)}
+                  className={`relative min-h-[38px] rounded-lg px-2 py-1.5 text-xs font-bold transition cursor-pointer whitespace-nowrap ${
+                    isSelected
+                      ? "bg-indigo-600 text-white shadow-2xs"
+                      : isSlate
+                      ? "text-slate-300 hover:bg-slate-800 hover:text-white"
+                      : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
                   }`}
                 >
-                  {data.today_xp} / {data.daily_goal_xp} XP
-                </span>
-              </div>
-              <div
-                className={`h-3 w-full rounded-full overflow-hidden ${
-                  isSlate ? "bg-slate-800" : "bg-slate-100"
-                }`}
-              >
-                <div
-                  className="h-full rounded-full bg-emerald-500 transition-all duration-300"
-                  style={{ width: `${todayPct}%` }}
-                />
-              </div>
-              {data.streak_days !== undefined && (
-                <div className="space-y-1 pt-1" data-testid="daily-streak">
-                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
-                    <span className="font-bold text-orange-500">
-                      🔥 {data.streak_days}-Day Streak
-                    </span>
+                  <span>Term {termNum}</span>
+                  {termHasUnlock && (
                     <span
-                      className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                        data.streak_freeze_active
-                          ? isSlate
-                            ? "border-sky-700 bg-sky-950/60 text-sky-300"
-                            : "border-sky-300 bg-sky-50 text-sky-700"
-                          : isSlate
-                          ? "border-slate-700 text-slate-300"
-                          : "border-slate-200 text-slate-600"
+                      aria-label="Contains classwork unlock"
+                      className={`ml-1 inline-block text-[10px] ${
+                        isSelected ? "text-amber-300" : "text-amber-500"
                       }`}
                     >
-                      {data.streak_freeze_active
-                        ? "Streak Grace Active"
-                        : "6-Day Streak Protector"}
+                      ★
                     </span>
-                  </div>
-                  <p className="text-[11px] leading-snug text-slate-400">
-                    Passive weekend grace plus 1 earned weekday grace day per 6
-                    consecutive active days.
-                  </p>
-                </div>
-              )}
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Collapsible CAPS Unit Accordions */}
+          {displayedUnits.length === 0 ? (
+            <div
+              className={`rounded-2xl border border-dashed p-6 text-center text-xs ${
+                isSlate
+                  ? "border-slate-700 text-slate-400"
+                  : "border-slate-200 text-slate-500"
+              }`}
+            >
+              No lessons scheduled for Term {displayedTerm} yet.
             </div>
+          ) : (
+            <div className="space-y-2.5">
+              {displayedUnits.map((unit) => {
+                // Auto-expand ONLY the learner's active unit and any unit with a teacher-unlocked classwork topic
+                const defaultOpen =
+                  unit.hasActiveLesson || unit.hasTeacherUnlock;
+                const isExpanded =
+                  unit.unitKey in manualUnitToggles
+                    ? manualUnitToggles[unit.unitKey]
+                    : defaultOpen;
+                const unitPct =
+                  unit.lessons.length > 0
+                    ? Math.round(
+                        (unit.masteredCount / unit.lessons.length) * 100
+                      )
+                    : 0;
 
-            {/* Rolling 7-Day Bar Chart */}
-            <div className="p-5 space-y-4">
-              <div className="text-center space-y-0.5">
-                <span className="text-xs font-semibold tracking-wide text-slate-400">
-                  Last 7 Days
-                </span>
-                <div
-                  className={`text-base font-extrabold ${
-                    isSlate ? "text-indigo-200" : "text-indigo-950"
-                  }`}
-                >
-                  {data.week_total_xp} XP
-                </div>
-              </div>
-
-              <div className="relative pt-2">
-                <div
-                  className={`flex items-end justify-between gap-2 h-32 border-b pb-2 px-2 ${
-                    isSlate ? "border-slate-700" : "border-slate-200"
-                  }`}
-                >
-                  {data.weekly_series.map((pt, idx) => {
-                    const heightPct = Math.min(
-                      100,
-                      Math.round((pt.xp_earned / maxChartScale) * 100)
-                    );
-                    return (
-                      <div
-                        key={idx}
-                        title={`${pt.date_iso}: ${pt.xp_earned} XP (${pt.active_minutes} min, ${pt.questions_answered} items)`}
-                        className="flex-1 flex flex-col items-center justify-end h-full group"
-                      >
+                return (
+                  <div
+                    key={unit.unitKey}
+                    data-testid={`path-unit-${unit.unitKey}`}
+                    className={`rounded-2xl border transition ${
+                      unit.hasActiveLesson
+                        ? isSlate
+                          ? "border-indigo-500/80 bg-slate-900"
+                          : "border-indigo-300 bg-white shadow-2xs"
+                        : cardSurface
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      onClick={() =>
+                        setManualUnitToggles((prev) => ({
+                          ...prev,
+                          [unit.unitKey]: !isExpanded,
+                        }))
+                      }
+                      className="w-full min-h-[54px] px-4 py-3 text-left flex items-center justify-between gap-3 cursor-pointer"
+                    >
+                      <div className="min-w-0 flex-1 flex items-center gap-2.5">
                         <span
-                          className={`text-[10px] font-semibold mb-1 transition ${
-                            isSlate ? "text-slate-300" : "text-slate-600"
-                          } ${
-                            pt.xp_earned > 0
-                              ? "opacity-100"
-                              : "opacity-0 group-hover:opacity-100"
-                          }`}
+                          aria-hidden="true"
+                          className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[11px] font-bold transition-transform ${
+                            isSlate
+                              ? "bg-slate-800 text-slate-300"
+                              : "bg-slate-100 text-slate-600"
+                          } ${isExpanded ? "rotate-90" : ""}`}
                         >
-                          {pt.xp_earned > 0 ? pt.xp_earned : "0"}
+                          ▸
                         </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-sm font-bold leading-snug">
+                              {unit.unitName}
+                            </span>
+                            {unit.hasTeacherUnlock && (
+                              <span
+                                className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                  isSlate
+                                    ? "border-amber-700 bg-amber-950/70 text-amber-200"
+                                    : "border-amber-300 bg-amber-50 text-amber-800"
+                                }`}
+                              >
+                                ★ Classwork
+                              </span>
+                            )}
+                          </div>
+                          <p className={`text-[11px] ${mutedText}`}>
+                            {unit.masteredCount} of {unit.lessons.length}{" "}
+                            mastered
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
                         <div
-                          className={`w-full max-w-[16px] rounded-t-md h-24 flex items-end overflow-hidden ${
-                            isSlate ? "bg-slate-800" : "bg-slate-100"
+                          className={`hidden sm:block h-1.5 w-16 rounded-full overflow-hidden ${
+                            isSlate ? "bg-slate-800" : "bg-slate-200"
                           }`}
                         >
                           <div
-                            className={`w-full rounded-t-md transition-all duration-300 ${
-                              pt.xp_earned > 0
-                                ? "bg-amber-400"
-                                : "bg-transparent"
+                            className={`h-full rounded-full ${
+                              unitPct === 100
+                                ? "bg-emerald-500"
+                                : "bg-indigo-600"
                             }`}
-                            style={{
-                              height:
-                                pt.xp_earned > 0
-                                  ? `${Math.max(10, heightPct)}%`
-                                  : "0%",
-                            }}
+                            style={{ width: `${unitPct}%` }}
                           />
                         </div>
+                        <span className="text-xs font-bold tabular-nums text-indigo-600 dark:text-indigo-300">
+                          {unitPct}%
+                        </span>
                       </div>
-                    );
-                  })}
+                    </button>
+
+                    {/* Compact Tappable Lesson Rows (min-h-[48px]) */}
+                    {isExpanded && (
+                      <div
+                        className={`border-t divide-y ${
+                          isSlate
+                            ? "border-slate-800 divide-slate-800"
+                            : "border-slate-100 divide-slate-100"
+                        }`}
+                      >
+                        {unit.lessons.map((lesson, lessonIdxInUnit) => {
+                          const isCurrentUpNext =
+                            upNextLesson?.node_id === lesson.node_id;
+                          const isMastered = lesson.is_mastered;
+                          const isClassworkUnlock =
+                            !isMastered && lesson.teacher_unlocked;
+                          const isUnfinishedPrereq =
+                            !isMastered &&
+                            unfinishedPrereqOfTeacherUnlockedSet.has(
+                              lesson.node_id
+                            );
+                          const isActiveRow =
+                            !isMastered &&
+                            !isClassworkUnlock &&
+                            (isCurrentUpNext ||
+                              lesson.is_unlocked ||
+                              lesson.progress_pct > 0 ||
+                              isUnfinishedPrereq);
+                          const isLocked =
+                            !isMastered && !isClassworkUnlock && !isActiveRow;
+
+                          // Build short non-truncating locked helper text
+                          let lockedHint = "Complete earlier lesson first";
+                          if (isLocked && lesson.incomplete_prerequisite_ids.length > 0) {
+                            const firstPrereqId =
+                              lesson.incomplete_prerequisite_ids[0];
+                            const prereqIdxInUnit = unit.lessons.findIndex(
+                              (l) => l.node_id === firstPrereqId
+                            );
+                            if (prereqIdxInUnit >= 0) {
+                              lockedHint = `Complete Lesson ${prereqIdxInUnit + 1} first`;
+                            } else if (lessonIdxInUnit > 0) {
+                              lockedHint = `Complete Lesson ${lessonIdxInUnit} first`;
+                            }
+                          }
+
+                          return (
+                            <button
+                              key={lesson.node_id}
+                              type="button"
+                              data-testid={`blueprint-card-${lesson.node_id}`}
+                              onClick={() => onSelectLesson(lesson.node_id, 1)}
+                              className={`w-full min-h-[48px] px-4 py-3 text-left flex items-center justify-between gap-3 transition cursor-pointer ${
+                                isCurrentUpNext
+                                  ? isSlate
+                                    ? "bg-indigo-950/35 hover:bg-indigo-950/55"
+                                    : "bg-indigo-50/55 hover:bg-indigo-50"
+                                  : isSlate
+                                  ? "hover:bg-slate-800/60"
+                                  : "hover:bg-slate-50"
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1 flex items-start gap-2.5">
+                                {/* 4 Unmistakable Visual State Icons */}
+                                <span
+                                  aria-hidden="true"
+                                  className={`mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                                    isMastered
+                                      ? isSlate
+                                        ? "bg-emerald-900/90 text-emerald-300"
+                                        : "bg-emerald-100 text-emerald-700"
+                                      : isClassworkUnlock
+                                      ? isSlate
+                                        ? "bg-amber-900/80 text-amber-200"
+                                        : "bg-amber-100 text-amber-800"
+                                      : isActiveRow
+                                      ? "bg-indigo-600 text-white"
+                                      : isSlate
+                                      ? "bg-slate-800 text-slate-400"
+                                      : "bg-slate-100 text-slate-400"
+                                  }`}
+                                >
+                                  {isMastered
+                                    ? "✓"
+                                    : isClassworkUnlock
+                                    ? "★"
+                                    : isActiveRow
+                                    ? "●"
+                                    : "🔒"}
+                                </span>
+
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span
+                                      className={`text-xs sm:text-sm font-semibold leading-snug ${
+                                        isLocked ? mutedText : ""
+                                      }`}
+                                    >
+                                      {lessonIdxInUnit + 1}. {lesson.title}
+                                    </span>
+                                    {inspector && (
+                                      <span className="font-mono text-[10px] opacity-65">
+                                        {lesson.node_id}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                    {isMastered && (
+                                      <span
+                                        className={
+                                          isSlate
+                                            ? "font-semibold text-emerald-300"
+                                            : "font-semibold text-emerald-700"
+                                        }
+                                      >
+                                        Mastered
+                                      </span>
+                                    )}
+                                    {isClassworkUnlock && (
+                                      <span
+                                        data-testid="teacher-unlocked-badge"
+                                        className={
+                                          isSlate
+                                            ? "font-semibold text-amber-300"
+                                            : "font-semibold text-amber-800"
+                                        }
+                                      >
+                                        Classwork Unlock
+                                      </span>
+                                    )}
+                                    {!isMastered &&
+                                      (isUnfinishedPrereq ||
+                                        lesson.progress_pct > 0) && (
+                                        <span
+                                          data-testid="prerequisite-in-progress-badge"
+                                          className={
+                                            isSlate
+                                              ? "font-semibold text-amber-300"
+                                              : "font-semibold text-amber-700"
+                                          }
+                                        >
+                                          In Progress
+                                          {lesson.progress_pct > 0
+                                            ? ` · ${lesson.progress_pct}%`
+                                            : ""}
+                                        </span>
+                                      )}
+                                    {isActiveRow &&
+                                      !isUnfinishedPrereq &&
+                                      lesson.progress_pct === 0 && (
+                                        <span
+                                          className={
+                                            isSlate
+                                              ? "font-semibold text-indigo-300"
+                                              : "font-semibold text-indigo-700"
+                                          }
+                                        >
+                                          {isCurrentUpNext
+                                            ? "Continue"
+                                            : "Ready"}
+                                        </span>
+                                      )}
+                                    {lesson.is_review_due && (
+                                      <span
+                                        data-testid="review-due-badge"
+                                        className={
+                                          isSlate
+                                            ? "font-semibold text-amber-300"
+                                            : "font-semibold text-amber-700"
+                                        }
+                                      >
+                                        · Review Due
+                                      </span>
+                                    )}
+                                    {isLocked && (
+                                      <span className={`${mutedText} leading-snug`}>
+                                        {lockedHint}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <span
+                                className={`shrink-0 text-xs font-semibold ${
+                                  isLocked
+                                    ? "text-slate-400"
+                                    : isSlate
+                                    ? "text-indigo-300"
+                                    : "text-indigo-600"
+                                }`}
+                              >
+                                {isMastered
+                                  ? "Review"
+                                  : isLocked
+                                  ? "Preview"
+                                  : isCurrentUpNext || lesson.progress_pct > 0
+                                  ? "Continue →"
+                                  : "Start →"}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* =====================================================================
+          TAB 2: PROGRESS & RANKS (XP, Daily Goal, 7-Day Chart & Leaderboard)
+         ===================================================================== */}
+      {activeTab === "PROGRESS_RANKS" && (
+        <div className="space-y-4">
+          {/* Course Progress Ring + Total XP / Daily Goal */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* Course Progress Card */}
+            <div
+              className={`rounded-2xl border shadow-2xs p-5 flex items-center justify-between gap-4 ${cardSurface}`}
+            >
+              <div className="space-y-1">
+                <span
+                  className={`text-[11px] font-bold tracking-wider uppercase ${
+                    isSlate ? "text-indigo-400" : "text-indigo-600"
+                  }`}
+                >
+                  Grade {data.enrolled_grade} Mathematics
+                </span>
+                <h2 className="text-base font-bold leading-snug">
+                  Overall Curriculum Progress
+                </h2>
+                <p className={`text-xs ${mutedText}`}>
+                  {formatSaNumber(masteredTopicsCount)} of{" "}
+                  {formatSaNumber(totalTopicsCount)} topics mastered
+                </p>
+              </div>
+
+              <div
+                className={`relative flex h-16 w-16 shrink-0 items-center justify-center rounded-full border-4 border-indigo-500 ${
+                  isSlate ? "bg-indigo-950/60" : "bg-indigo-50/60"
+                }`}
+              >
+                <span
+                  className={`text-sm font-extrabold tabular-nums ${
+                    isSlate ? "text-indigo-200" : "text-indigo-950"
+                  }`}
+                >
+                  {overallCompletionPct}%
+                </span>
+              </div>
+            </div>
+
+            {/* Total XP + Daily Goal + Compact Streak Protector Info Popover */}
+            <div
+              className={`rounded-2xl border shadow-2xs p-5 space-y-3 ${cardSurface}`}
+            >
+              <div className="flex items-baseline justify-between gap-2">
+                <div>
+                  <span className={`text-xs font-semibold ${mutedText}`}>
+                    Total Earned
+                  </span>
+                  <div
+                    className={`text-2xl font-extrabold tracking-tight tabular-nums ${
+                      isSlate ? "text-indigo-200" : "text-indigo-950"
+                    }`}
+                  >
+                    {formatSaNumber(data.total_xp)} XP
+                  </div>
                 </div>
 
-                <div className="flex items-center justify-between px-2 pt-2 text-[11px] font-semibold text-slate-400">
-                  {data.weekly_series.map((pt, idx) => (
-                    <span
-                      key={idx}
-                      className={`flex-1 text-center ${
-                        idx === 6
-                          ? isSlate
-                            ? "text-indigo-400 font-bold"
-                            : "text-indigo-700 font-bold"
-                          : ""
+                {data.streak_days !== undefined && (
+                  <div className="relative flex items-center gap-1.5">
+                    <span className="text-xs font-bold text-orange-500">
+                      🔥 {formatSaNumber(data.streak_days)}-Day Streak
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Streak Protector information"
+                      aria-expanded={showStreakInfo}
+                      onClick={() => setShowStreakInfo((v) => !v)}
+                      className={`inline-flex h-5 w-5 items-center justify-center rounded-full border text-[11px] font-bold transition cursor-pointer ${
+                        isSlate
+                          ? "border-slate-600 bg-slate-800 text-slate-300 hover:border-indigo-400"
+                          : "border-slate-300 bg-slate-50 text-slate-600 hover:border-indigo-400"
                       }`}
                     >
-                      {pt.day_short}
-                    </span>
-                  ))}
+                      i
+                    </button>
+                    {showStreakInfo && (
+                      <div
+                        role="tooltip"
+                        className={`absolute right-0 top-7 z-20 w-64 rounded-xl border p-3 text-[11px] leading-relaxed shadow-lg ${
+                          isSlate
+                            ? "border-slate-600 bg-slate-800 text-slate-200"
+                            : "border-slate-200 bg-white text-slate-700"
+                        }`}
+                      >
+                        <p className="font-bold mb-1">
+                          {data.streak_freeze_active
+                            ? "Streak Grace Active"
+                            : "6-Day Streak Protector"}
+                        </p>
+                        <p>
+                          Includes automatic weekend grace plus 1 earned weekday
+                          grace day for every 6 consecutive active days.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className={`font-semibold ${mutedText}`}>
+                    Daily Goal
+                  </span>
+                  <span className="font-bold tabular-nums">
+                    {formatSaNumber(data.today_xp)} /{" "}
+                    {formatSaNumber(data.daily_goal_xp)} XP
+                  </span>
+                </div>
+                <div
+                  className={`h-2.5 w-full rounded-full overflow-hidden ${
+                    isSlate ? "bg-slate-800" : "bg-slate-100"
+                  }`}
+                >
+                  <div
+                    className="h-full rounded-full bg-emerald-500 transition-all duration-300"
+                    style={{ width: `${todayPct}%` }}
+                  />
                 </div>
               </div>
             </div>
           </div>
-        </div>
 
-        {/* =================================================================
-            RIGHT COLUMN (8 COLS): UNIFIED GRADE 9 CURRICULUM MAP
-           ================================================================= */}
-        <div className="lg:col-span-8 space-y-5">
-          {/* Grade 9 Compiled Blueprint Nodes (from /v1/curriculum/blueprints) */}
-          {blueprints.length > 0 && (
-            <section
-              aria-label={`Grade 9 ${blueprintTermRangeLabel} Compiled Curriculum Map`}
-              data-testid="blueprint-curriculum-map"
-              className="space-y-3"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-                <div>
-                  <h3
-                    className={`text-xs font-extrabold tracking-wider ${
-                      isSlate ? "text-indigo-300" : "text-indigo-700"
-                    }`}
-                  >
-                    Grade 9 {blueprintTermRangeLabel} Curriculum Map ({blueprints.length} Compiled
-                    Nodes)
-                  </h3>
-                  <p className="text-[11px] text-slate-400">
-                    Launch any Grade 9 topic directly for full lesson
-                    notes, interactive practice, and trap diagnostics.
-                  </p>
-                </div>
-              </div>
+          {/* Last 7 Days XP Bar Chart */}
+          <div
+            className={`rounded-2xl border shadow-2xs p-4 sm:p-5 space-y-3 ${cardSurface}`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-bold">Last 7 Days</span>
+              <span
+                className={`text-sm font-extrabold tabular-nums ${
+                  isSlate ? "text-indigo-300" : "text-indigo-700"
+                }`}
+              >
+                {formatSaNumber(data.week_total_xp)} XP
+              </span>
+            </div>
 
-              {/* Topic Filter Pills */}
-              <div className="flex flex-wrap gap-1.5 px-0.5">
-                <button
-                  type="button"
-                  onClick={() => setBlueprintTopicFilter("ALL")}
-                  className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
-                    blueprintTopicFilter === "ALL"
-                      ? "border-indigo-500 bg-indigo-600 text-white"
-                      : isSlate
-                      ? "border-slate-700 bg-slate-900 text-slate-300 hover:border-indigo-500"
-                      : "border-slate-200 bg-white text-slate-600 hover:border-indigo-300"
-                  }`}
-                >
-                  All ({blueprints.length})
-                </button>
-                {allTopicGroups.map((group) => {
-                  const active = blueprintTopicFilter === group.topic;
-                  return (
-                    <button
-                      key={group.topic}
-                      type="button"
-                      onClick={() => setBlueprintTopicFilter(group.topic)}
-                      className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
-                        active
-                          ? "border-indigo-500 bg-indigo-600 text-white"
-                          : isSlate
-                          ? "border-slate-700 bg-slate-900 text-slate-300 hover:border-indigo-500"
-                          : "border-slate-200 bg-white text-slate-600 hover:border-indigo-300"
-                      }`}
-                    >
-                      {group.topic} ({group.nodes.length})
-                    </button>
+            <div className="relative pt-1">
+              <div
+                className={`flex items-end justify-between gap-2 h-32 border-b pb-2 px-2 ${
+                  isSlate ? "border-slate-700" : "border-slate-200"
+                }`}
+              >
+                {data.weekly_series.map((pt, idx) => {
+                  const heightPct = Math.min(
+                    100,
+                    Math.round((pt.xp_earned / maxChartScale) * 100)
                   );
-                })}
-              </div>
-
-              <div className="space-y-4">
-                {visibleTopicGroups.map((group) => {
-                  const groupMastered = group.nodes.filter(
-                    (bp) => (localProgressByNode[bp.node_id] || 0) >= 100
-                  ).length;
                   return (
                     <div
-                      key={group.topic}
-                      data-testid={`blueprint-topic-group-${group.topic
-                        .toLowerCase()
-                        .replace(/[^a-z0-9]+/g, "-")}`}
-                      className="space-y-2.5"
+                      key={idx}
+                      title={`${pt.date_iso}: ${pt.xp_earned} XP (${pt.active_minutes} min, ${pt.questions_answered} items)`}
+                      className="flex-1 flex flex-col items-center justify-end h-full group"
                     >
-                      <div
-                        className={`flex flex-wrap items-center justify-between gap-2 border-b pb-1.5 px-0.5 ${
-                          isSlate ? "border-slate-800" : "border-slate-200/80"
+                      <span
+                        className={`text-[10px] font-semibold mb-1 transition tabular-nums ${
+                          isSlate ? "text-slate-300" : "text-slate-600"
+                        } ${
+                          pt.xp_earned > 0
+                            ? "opacity-100"
+                            : "opacity-0 group-hover:opacity-100"
                         }`}
                       >
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h4
-                            className={`text-xs font-extrabold tracking-wide ${
-                              isSlate ? "text-slate-100" : "text-slate-900"
-                            }`}
-                          >
-                            {group.topic}
-                          </h4>
-                          {group.macroStrand && (
-                            <span
-                              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                                isSlate
-                                  ? "border-indigo-800/70 bg-indigo-950/60 text-indigo-300"
-                                  : "border-indigo-200 bg-indigo-50/70 text-indigo-700"
-                              }`}
-                            >
-                              {group.macroStrand}
-                            </span>
-                          )}
-                        </div>
-                        <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
-                          {groupMastered} / {group.nodes.length} Mastered
-                        </span>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        {group.nodes.map((bp) => {
-                          const pct = localProgressByNode[bp.node_id] || 0;
-                          const isMastered = pct >= 100;
-                          const effectiveTerm = resolveBlueprintTerm(bp);
-                          const effectiveTitle = resolveBlueprintTitle(bp);
-                          const calcAllowed =
-                            bp.calculator_policy?.toLowerCase() === "allowed";
-                          const isMultiPart =
-                            bp.working_mode === "multi_part_scenario";
-                          const isGuidedSteps =
-                            bp.working_mode === "guided_steps" ||
-                            bp.working_mode === "multi_line_steps";
-                          const isSoftDecrement =
-                            bp.streak_reset_policy === "soft_decrement";
-                          const lessonMeta = lessonByNodeId[bp.node_id];
-                          const frontierMeta = frontierByNode[bp.node_id];
-                          const isTeacherUnlocked = Boolean(
-                            lessonMeta?.teacher_unlocked ||
-                              frontierMeta?.teacher_unlocked
-                          );
-                          const hasIncompletePrereqs = Boolean(
-                            lessonMeta?.has_incomplete_prerequisites ||
-                              frontierMeta?.has_incomplete_prerequisites ||
-                              bp.prerequisite_ids.some(
-                                (pid) => (localProgressByNode[pid] || 0) < 100
-                              )
-                          );
-                          const isUnfinishedPrereq =
-                            !isMastered &&
-                            unfinishedPrereqOfTeacherUnlockedSet.has(bp.node_id);
-                          const prereqsMastered =
-                            bp.prerequisite_ids.length > 0 &&
-                            !hasIncompletePrereqs &&
-                            bp.prerequisite_ids.every(
-                              (pid) => (localProgressByNode[pid] || 0) >= 100
-                            );
-                          return (
-                            <div
-                              key={bp.node_id}
-                              data-testid={`blueprint-card-${bp.node_id}`}
-                              className={`flex flex-col justify-between rounded-2xl border p-4 transition-all ${
-                                isMastered
-                                  ? isSlate
-                                    ? "border-emerald-700/80 bg-emerald-950/20 hover:border-emerald-500"
-                                    : "border-emerald-300/90 bg-emerald-50/20 hover:border-emerald-400 shadow-2xs"
-                                  : isSlate
-                                  ? "border-slate-700 bg-slate-900 hover:border-indigo-500"
-                                  : "border-slate-200/90 bg-white hover:border-indigo-300 shadow-2xs"
-                              }`}
-                            >
-                              <div className="space-y-2">
-                                <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    {inspector && (
-                                      <span
-                                        className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold ${
-                                          isSlate
-                                            ? "bg-indigo-950 text-indigo-300 border border-indigo-800"
-                                            : "bg-indigo-50 text-indigo-700 border border-indigo-200/80"
-                                        }`}
-                                      >
-                                        {bp.node_id}
-                                      </span>
-                                    )}
-                                    {dueReviewNodeSet.has(bp.node_id) && (
-                                      <span
-                                        data-testid="review-due-badge"
-                                        className={`inline-flex items-center gap-0.5 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
-                                          isSlate
-                                            ? "border-amber-700 bg-amber-950/70 text-amber-300"
-                                            : "border-amber-300 bg-amber-50 text-amber-800"
-                                        }`}
-                                      >
-                                        Review Due
-                                      </span>
-                                    )}
-                                    {bp.is_diagnostic_anchor && (
-                                      <span
-                                        data-testid="diagnostic-anchor-badge"
-                                        title="Diagnostic anchor node used to calibrate prerequisite readiness"
-                                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
-                                          isSlate
-                                            ? "border-amber-700/80 bg-amber-950/60 text-amber-300"
-                                            : "border-amber-300 bg-amber-50 text-amber-800"
-                                        }`}
-                                      >
-                                        Diagnostic Anchor
-                                      </span>
-                                    )}
-                                    {isMastered && (
-                                      <span
-                                        className={`inline-flex items-center gap-0.5 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
-                                          isSlate
-                                            ? "border-emerald-700 bg-emerald-950 text-emerald-300"
-                                            : "border-emerald-300 bg-emerald-50 text-emerald-700"
-                                        }`}
-                                      >
-                                        ✓ Mastered
-                                      </span>
-                                    )}
-                                    {!isMastered && isTeacherUnlocked && (
-                                      <span
-                                        data-testid="blueprint-teacher-unlocked-badge"
-                                        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                                          isSlate
-                                            ? "border-indigo-700 bg-indigo-950/70 text-indigo-200"
-                                            : "border-indigo-200 bg-indigo-50 text-indigo-800"
-                                        }`}
-                                      >
-                                        Unlocked by Teacher
-                                      </span>
-                                    )}
-                                    {!isMastered &&
-                                      (isUnfinishedPrereq || pct > 0) && (
-                                        <span
-                                          data-testid="blueprint-in-progress-badge"
-                                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                                            isSlate
-                                              ? "border-amber-700/80 bg-amber-950/60 text-amber-200"
-                                              : "border-amber-300 bg-amber-50 text-amber-800"
-                                          }`}
-                                        >
-                                          In Progress
-                                        </span>
-                                      )}
-                                  </div>
-                                  <span
-                                    className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
-                                      calcAllowed
-                                        ? isSlate
-                                          ? "border-emerald-700/80 bg-emerald-950/60 text-emerald-300"
-                                          : "border-emerald-300 bg-emerald-50 text-emerald-800"
-                                        : isSlate
-                                        ? "border-rose-700/80 bg-rose-950/60 text-rose-300"
-                                        : "border-rose-300 bg-rose-50 text-rose-800"
-                                    }`}
-                                  >
-                                    {calcAllowed
-                                      ? "Calculator Allowed"
-                                      : "No Calculator"}
-                                  </span>
-                                </div>
-
-                                <h4
-                                  className={`text-sm font-bold leading-snug ${
-                                    isSlate ? "text-slate-100" : "text-slate-900"
-                                  }`}
-                                >
-                                  {effectiveTitle}
-                                </h4>
-
-                                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
-                                  {effectiveTerm > 0 && (
-                                    <>
-                                      <span>Term {effectiveTerm}</span>
-                                      <span>·</span>
-                                    </>
-                                  )}
-                                  <span>{resolveBlueprintTopic(bp)}</span>
-                                  <span>·</span>
-                                  <span
-                                    className="font-semibold"
-                                    title={
-                                      isSoftDecrement
-                                        ? "Soft decrement: a missed scenario steps the streak back by 1 instead of resetting to 0."
-                                        : undefined
-                                    }
-                                  >
-                                    {bp.mastery_streak_required}-streak
-                                    {isMultiPart
-                                      ? " · Multi-Part"
-                                      : isGuidedSteps
-                                      ? " · Guided Steps"
-                                      : ""}
-                                    {isSoftDecrement ? " · Soft Decrement" : ""}
-                                  </span>
-                                </div>
-
-                                {pct > 0 && (
-                                  <div className="flex items-center gap-2 pt-0.5">
-                                    <div
-                                      className={`flex-1 h-1.5 rounded-full overflow-hidden ${
-                                        isSlate ? "bg-slate-800" : "bg-slate-100"
-                                      }`}
-                                    >
-                                      <div
-                                        className={`h-full rounded-full ${
-                                          isMastered
-                                            ? "bg-emerald-500"
-                                            : "bg-indigo-600"
-                                        }`}
-                                        style={{ width: `${pct}%` }}
-                                      />
-                                    </div>
-                                    <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
-                                      {pct}%
-                                    </span>
-                                  </div>
-                                )}
-                              </div>
-
-                              <div className="mt-3 pt-2.5 border-t border-current/10 flex items-center justify-between gap-2">
-                                {bp.prerequisite_ids.length > 0 ? (
-                                  <span
-                                    className={`text-[11px] truncate ${
-                                      prereqsMastered
-                                        ? isSlate
-                                          ? "text-emerald-400"
-                                          : "text-emerald-700"
-                                        : isTeacherUnlocked &&
-                                          hasIncompletePrereqs
-                                        ? isSlate
-                                          ? "text-amber-300"
-                                          : "text-amber-800"
-                                        : "text-slate-400"
-                                    }`}
-                                    title={`Prerequisites${
-                                      prereqsMastered
-                                        ? " (Met)"
-                                        : " (In Progress)"
-                                    }: ${bp.prerequisite_ids
-                                      .map(
-                                        (pid) =>
-                                          blueprintTitleById[pid] ||
-                                          BLUEPRINT_NODE_METADATA[pid]?.title ||
-                                          pid
-                                      )
-                                      .join(", ")}`}
-                                  >
-                                    {prereqsMastered
-                                      ? "✓ Prereq: "
-                                      : isTeacherUnlocked &&
-                                        hasIncompletePrereqs
-                                      ? "In Progress: "
-                                      : "Prereq (In Progress): "}
-                                    {bp.prerequisite_ids
-                                      .map(
-                                        (pid) =>
-                                          blueprintTitleById[pid] ||
-                                          BLUEPRINT_NODE_METADATA[pid]?.title ||
-                                          pid
-                                      )
-                                      .join(", ")}
-                                  </span>
-                                ) : (
-                                  <span className="text-[11px] font-semibold text-emerald-500">
-                                    Term {effectiveTerm || 1} Entry Node
-                                  </span>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => onSelectLesson(bp.node_id, 1)}
-                                  className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 cursor-pointer"
-                                >
-                                  {isMastered
-                                    ? "Review"
-                                    : pct > 0
-                                    ? "Resume"
-                                    : "Launch"}{" "}
-                                  &rarr;
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
+                        {pt.xp_earned > 0 ? pt.xp_earned : "0"}
+                      </span>
+                      <div
+                        className={`w-full max-w-[18px] rounded-t-md h-24 flex items-end overflow-hidden ${
+                          isSlate ? "bg-slate-800" : "bg-slate-100"
+                        }`}
+                      >
+                        <div
+                          className={`w-full rounded-t-md transition-all duration-300 ${
+                            pt.xp_earned > 0
+                              ? "bg-amber-400"
+                              : "bg-transparent"
+                          }`}
+                          style={{
+                            height:
+                              pt.xp_earned > 0
+                                ? `${Math.max(10, heightPct)}%`
+                                : "0%",
+                          }}
+                        />
                       </div>
                     </div>
                   );
                 })}
               </div>
-            </section>
-          )}
 
-          {/* Fallback Legacy Lessons (only shown when compiled blueprints are unavailable) */}
-          {blueprints.length === 0 && activeAndUpcomingLessons.length > 0 && (
-            <div className="space-y-3.5">
-              <div className="flex items-center justify-between px-1">
-                <h3 className="text-xs font-bold tracking-wider text-slate-400">
-                  Up Next & Active Lessons (
-                  {activeAndUpcomingLessons.length})
-                </h3>
+              <div className="flex items-center justify-between px-2 pt-2 text-[11px] font-semibold text-slate-400">
+                {data.weekly_series.map((pt, idx) => (
+                  <span
+                    key={idx}
+                    className={`flex-1 text-center ${
+                      idx === 6
+                        ? isSlate
+                          ? "text-indigo-400 font-bold"
+                          : "text-indigo-700 font-bold"
+                        : ""
+                    }`}
+                  >
+                    {pt.day_short}
+                  </span>
+                ))}
               </div>
-              {activeAndUpcomingLessons.map((lesson) =>
-                renderLessonCard(lesson)
-              )}
             </div>
-          )}
+          </div>
 
-          {/* Completed (100% Mastered) Lessons (fallback only when compiled blueprints are unavailable) */}
-          {blueprints.length === 0 && completedLessons.length > 0 && (
-            <div className="space-y-3.5 pt-2">
-              <div className="flex items-center justify-between px-1">
-                <h3
-                  className={`text-xs font-bold tracking-wider ${
-                    isSlate ? "text-emerald-400" : "text-emerald-700"
-                  }`}
-                >
-                  Completed Lessons ({completedLessons.length})
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => setShowCompletedLessons(!showCompletedLessons)}
-                  className={`text-xs font-semibold cursor-pointer ${
-                    isSlate
-                      ? "text-indigo-400 hover:text-indigo-300"
-                      : "text-indigo-600 hover:text-indigo-800"
-                  }`}
-                >
-                  {showCompletedLessons ? "Hide Completed" : "Show Completed"}
-                </button>
-              </div>
-              {showCompletedLessons &&
-                completedLessons.map((lesson) => renderLessonCard(lesson))}
-            </div>
-          )}
+          {/* 3-Window Learner Leaderboard (Top 5 + Private Personal Standing) */}
+          <LearnerLeaderboardCard
+            learnerId={data.learner_id}
+            grade={data.enrolled_grade}
+            theme={theme}
+          />
         </div>
-      </div>
+      )}
     </div>
   );
 };

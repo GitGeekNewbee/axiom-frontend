@@ -1,5 +1,9 @@
 import { getApiBaseUrl } from "./api";
 import { getAuthHeaders, handleUnauthorizedResponse } from "./auth";
+import {
+  formatCapsStrandLabel,
+  type SharedLeaderboardWindow,
+} from "./capsStrand";
 import type {
   LearnerDashboardData,
   ModuleLessonCard,
@@ -60,6 +64,40 @@ export interface CurriculumFrontierResponse {
   by_node: Record<string, CurriculumFrontierNode>;
 }
 
+export interface PracticeLeaderboardEntry {
+  rank: number;
+  learner_id?: string;
+  display_name: string;
+  mastered_nodes: number;
+  xp: number;
+  xp_sa?: string | null;
+  accuracy: number | null;
+  accuracy_sa?: string | null;
+  streak_days: number;
+  daily_streak: number;
+  socratic_recoveries: number;
+  is_current_learner: boolean;
+}
+
+export interface PracticeLeaderboardPersonalStanding {
+  rank: number | null;
+  mastered_nodes: number;
+  xp: number;
+  xp_sa?: string | null;
+  accuracy: number | null;
+  accuracy_sa?: string | null;
+  nodes_behind_top_5: number;
+  xp_behind_top_5: number;
+  in_top_5: boolean;
+}
+
+export interface PracticeLeaderboardResponse {
+  window: SharedLeaderboardWindow;
+  academic_year: number;
+  entries: PracticeLeaderboardEntry[];
+  personal_standing: PracticeLeaderboardPersonalStanding | null;
+}
+
 export type DashboardPayload = LearnerDashboardData & {
   kp_passes_by_node?: Record<string, Record<string, number>>;
   kp_targets_by_node?: Record<string, Record<string, number>>;
@@ -83,6 +121,21 @@ function asString(v: unknown, fallback = ""): string {
 
 function asNullableString(v: unknown): string | null {
   return typeof v === "string" && v.trim().length > 0 ? v : null;
+}
+
+function asNumber(v: unknown, fallback = 0): number {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim() !== "") {
+    const parsed = Number(v);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+function asNullableNumber(v: unknown): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
 }
 
 function asStringArray(v: unknown): string[] {
@@ -112,9 +165,14 @@ export function normaliseProblemBundle(
     asNullableString(rec.input_mode) ??
     undefined;
 
+  const rawStrand = asNullableString(rec.strand);
   return {
     ...(rec as unknown as GeneratedProblemBundle),
     ...(uiInputType ? { ui_input_type: uiInputType } : {}),
+    atp_term: asNullableNumber(rec.atp_term),
+    atp_unit: asNullableString(rec.atp_unit),
+    atp_order: asNullableNumber(rec.atp_order),
+    strand: rawStrand ? formatCapsStrandLabel(rawStrand, nodeId, 9) : null,
     allow_direct_final_answer:
       rec.allow_direct_final_answer !== undefined
         ? Boolean(rec.allow_direct_final_answer)
@@ -223,14 +281,30 @@ export function normaliseDashboardPayload(
         ? Boolean(l.has_incomplete_prerequisites)
         : incompleteIds.length > 0;
 
+    const nodeId = asString(l.node_id);
+    const rawStrand = asNullableString(l.strand);
+    const rawMacro = asString(l.macro_strand);
     return {
       ...(l as unknown as ModuleLessonCard),
+      macro_strand: formatCapsStrandLabel(rawMacro, nodeId, 9) || rawMacro,
+      strand: rawStrand ? formatCapsStrandLabel(rawStrand, nodeId, 9) : null,
+      atp_term: asNullableNumber(l.atp_term ?? l.term),
+      atp_unit: asNullableString(l.atp_unit),
+      atp_order: asNullableNumber(l.atp_order),
       prerequisites,
       teacher_unlocked: Boolean(l.teacher_unlocked),
       has_incomplete_prerequisites: hasIncomplete,
       incomplete_prerequisite_ids: incompleteIds,
     };
   });
+
+  if (lessons.some((l) => l.atp_order !== null && l.atp_order !== undefined)) {
+    lessons.sort((a, b) => {
+      const ao = a.atp_order ?? Number.MAX_SAFE_INTEGER;
+      const bo = b.atp_order ?? Number.MAX_SAFE_INTEGER;
+      return ao - bo;
+    });
+  }
 
   return {
     ...(rec as unknown as DashboardPayload),
@@ -351,4 +425,92 @@ export async function submitPracticeRetryChoice(params: {
 
   const raw = await res.json();
   return normalisePracticeRetryChoiceResponse(raw, params.problemInstanceId);
+}
+
+export async function fetchPracticeLeaderboard(params: {
+  learnerId: string;
+  window: SharedLeaderboardWindow;
+  grade?: number;
+  signal?: AbortSignal;
+}): Promise<PracticeLeaderboardResponse> {
+  const qs = new URLSearchParams({
+    learner_id: params.learnerId,
+    window: params.window,
+  });
+  if (params.grade !== undefined) {
+    qs.set("grade", String(params.grade));
+  }
+  const apiBase = getApiBaseUrl();
+  const res = await fetch(
+    `${apiBase}/v1/practice/leaderboard?${qs.toString()}`,
+    {
+      method: "GET",
+      headers: getAuthHeaders({ Accept: "application/json" }),
+      cache: "no-store",
+      signal: params.signal,
+    }
+  );
+  if (handleUnauthorizedResponse(res.status)) {
+    throw new Error("Your session has expired. Please sign in again.");
+  }
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof errBody?.detail === "string" && errBody.detail.trim()
+        ? errBody.detail.trim()
+        : `Could not load leaderboard (HTTP ${res.status}).`
+    );
+  }
+  const raw = await res.json();
+  const rec = asRecord(raw);
+  const rawEntries = asArray(
+    rec.entries ?? rec.top_5 ?? rec.leaderboard ?? rec.learners
+  );
+  const entries: PracticeLeaderboardEntry[] = rawEntries.map((item, idx) => {
+    const e = asRecord(item);
+    const streak = asNumber(e.daily_streak ?? e.streak_days, 0);
+    const acc = asNullableNumber(e.accuracy ?? e.accuracy_pct);
+    return {
+      rank: asNumber(e.rank, idx + 1),
+      learner_id: asNullableString(e.learner_id ?? e.id) ?? undefined,
+      display_name: asString(e.display_name ?? e.name, "Learner"),
+      mastered_nodes: asNumber(e.mastered_nodes ?? e.mastered_count, 0),
+      xp: asNumber(e.xp ?? e.total_xp ?? e.window_xp, 0),
+      xp_sa: asNullableString(e.xp_sa),
+      accuracy: acc,
+      accuracy_sa: asNullableString(e.accuracy_sa),
+      streak_days: streak,
+      daily_streak: streak,
+      socratic_recoveries: asNumber(e.socratic_recoveries ?? e.recoveries, 0),
+      is_current_learner: Boolean(e.is_current_learner),
+    };
+  });
+
+  let personal_standing: PracticeLeaderboardPersonalStanding | null = null;
+  if (rec.personal_standing && typeof rec.personal_standing === "object") {
+    const ps = asRecord(rec.personal_standing);
+    personal_standing = {
+      rank: asNullableNumber(ps.rank),
+      mastered_nodes: asNumber(ps.mastered_nodes, 0),
+      xp: asNumber(ps.xp, 0),
+      xp_sa: asNullableString(ps.xp_sa),
+      accuracy: asNullableNumber(ps.accuracy ?? ps.accuracy_pct),
+      accuracy_sa: asNullableString(ps.accuracy_sa),
+      nodes_behind_top_5: asNumber(ps.nodes_behind_top_5, 0),
+      xp_behind_top_5: asNumber(ps.xp_behind_top_5, 0),
+      in_top_5: Boolean(ps.in_top_5),
+    };
+  }
+
+  const academicYear = asNumber(
+    rec.academic_year ?? rec.active_year ?? rec.year,
+    2027
+  );
+
+  return {
+    window: (asString(rec.window, params.window) as SharedLeaderboardWindow) || params.window,
+    academic_year: academicYear,
+    entries,
+    personal_standing,
+  };
 }

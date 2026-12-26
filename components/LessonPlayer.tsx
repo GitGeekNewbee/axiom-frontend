@@ -22,6 +22,7 @@ import {
   type PracticeSubmitRequest,
 } from "../lib/practiceApi";
 import { fetchTeacherGodModeAnswer } from "../lib/teacherApi";
+import { formatCapsStrandLabel } from "../lib/capsStrand";
 
 export type {
   PracticeRetryChoiceRequest,
@@ -144,6 +145,10 @@ export interface GeneratedProblemBundle {
   node_id: string;
   node_uuid?: string | null;
   macro_strand?: string | null;
+  strand?: string | null;
+  atp_term?: number | null;
+  atp_unit?: string | null;
+  atp_order?: number | null;
   cognitive_level: number;
   fsm_state?: string;
   prompt_sa_latex: string;
@@ -264,12 +269,21 @@ type StageMode = "lesson" | "practice";
 // Formatting Helpers (Title Case Only — Never Forced All-Caps)
 // ---------------------------------------------------------------------------
 
-function formatMacroStrand(raw?: string | null): string {
-  if (!raw) return "";
-  return raw
-    .toLowerCase()
-    .replace(/_/g, " ")
-    .replace(/\b\w/g, (c) => c.toUpperCase());
+function formatMacroStrand(raw?: string | null, nodeId?: string): string {
+  return formatCapsStrandLabel(raw, nodeId, 9);
+}
+
+function isDesktopFinePointer(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: fine)").matches
+  );
+}
+
+function focusDesktopOnly(el: HTMLElement | null | undefined): void {
+  if (!el || !isDesktopFinePointer()) return;
+  el.focus();
 }
 
 function formatFsmState(fsm: FSMState | string): string {
@@ -1327,8 +1341,8 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
   ];
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5 w-full max-w-full min-w-0">
-      <span className="text-[11px] font-medium text-slate-400 mr-1">
+    <div className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-1 md:flex-wrap md:overflow-visible md:pb-0 w-full max-w-full min-w-0">
+      <span className="shrink-0 text-[11px] font-medium text-slate-400 mr-1">
         Maths Symbols:
       </span>
       {buttons.map((btn, idx) => (
@@ -1340,7 +1354,7 @@ const MathInputToolbar: React.FC<MathToolbarProps> = ({
           title={btn.title}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => onInsertSnippet(btn.snippet, btn.offset)}
-          className={`inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border px-2 text-xs font-medium shadow-2xs transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
+          className={`shrink-0 inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border px-2 text-xs font-medium shadow-2xs transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
             btn.snippet === "°"
               ? dark
                 ? "border-indigo-500/80 bg-indigo-950/70 text-indigo-100 hover:border-indigo-400 hover:bg-indigo-900/70 text-sm font-bold"
@@ -4427,6 +4441,7 @@ function computeNodeProgressStats(params: {
 interface NodeProgressHeaderProps {
   nodeId: string;
   macroStrand?: string | null;
+  strand?: string | null;
   activeKp: number;
   highestUnlockedKp: number;
   kpPassesByKp?: Record<number, number>;
@@ -4449,6 +4464,7 @@ interface NodeProgressHeaderProps {
 const NodeProgressHeader: React.FC<NodeProgressHeaderProps> = ({
   nodeId,
   macroStrand,
+  strand,
   activeKp,
   highestUnlockedKp,
   kpPassesByKp,
@@ -4492,15 +4508,63 @@ const NodeProgressHeader: React.FC<NodeProgressHeaderProps> = ({
     kpQuestionsCompleted + (currentRoundCorrect ? 1 : 0)
   );
 
+  const resolvedStrandLabel = formatMacroStrand(
+    strand || macroStrand,
+    nodeId
+  );
+
   return (
     <header
-      className={`rounded-2xl border shadow-2xs px-4 py-3 space-y-2 ${
+      className={`rounded-2xl border shadow-2xs px-3.5 py-2.5 sm:px-4 sm:py-3 space-y-2 ${
         dark
           ? "bg-slate-900 border-slate-700 text-slate-100"
           : "bg-white border-slate-200/90 text-slate-900"
       }`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* Mobile Compact Single-Line Progress Strip (< md) */}
+      <div className="md:hidden space-y-1.5" data-testid="mobile-stage-strip">
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-1.5 min-w-0 truncate">
+            <span
+              className={`font-bold ${
+                dark ? "text-indigo-300" : "text-indigo-700"
+              }`}
+            >
+              {inspector ? `KP ${activeKp}` : `Stage ${activeKp}`}
+            </span>
+            <span className="text-slate-400">·</span>
+            <span className="font-semibold truncate">
+              {stage === "STAGE_2_FADED_STEP"
+                ? "Example"
+                : `Q${qNum} of ${kpQuestionsTarget}`}
+            </span>
+            <span className="text-slate-400">·</span>
+            <span
+              className={`font-bold tabular-nums ${
+                dark ? "text-indigo-300" : "text-indigo-600"
+              }`}
+            >
+              {completionPct}%
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <CalculatorPolicyBadge policy={calculatorPolicy} dark={dark} />
+          </div>
+        </div>
+        <div
+          className={`h-1.5 w-full rounded-full overflow-hidden ${
+            dark ? "bg-slate-800" : "bg-slate-200"
+          }`}
+        >
+          <div
+            className="h-full rounded-full bg-indigo-600 transition-all duration-300"
+            style={{ width: `${completionPct}%` }}
+          />
+        </div>
+      </div>
+
+      {/* Desktop Header Metadata Row (md+) */}
+      <div className="hidden md:flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           {inspector && (
             <span
@@ -4511,13 +4575,13 @@ const NodeProgressHeader: React.FC<NodeProgressHeaderProps> = ({
               {nodeId}
             </span>
           )}
-          {macroStrand && (
+          {resolvedStrandLabel && (
             <span
               className={`text-xs font-medium ${
                 dark ? "text-slate-400" : "text-slate-500"
               }`}
             >
-              {formatMacroStrand(macroStrand)}
+              {resolvedStrandLabel}
             </span>
           )}
           <span
@@ -4611,8 +4675,8 @@ const NodeProgressHeader: React.FC<NodeProgressHeaderProps> = ({
         </div>
       </div>
 
-      {/* 4-KP Segmented Progress Bar */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+      {/* 4-KP Segmented Progress Bar (Desktop md+ only) */}
+      <div className="hidden md:grid md:grid-cols-4 gap-2">
         {[1, 2, 3, 4].map((kpNum) => {
           const isCurrentKp = kpNum === activeKp;
           const storedPasses = kpPassesByKp?.[kpNum];
@@ -5149,6 +5213,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
   const problemStartTimeRef = useRef<number | null>(null);
   const timedProblemKeyRef = useRef<string | null>(null);
+  const scrolledProblemKeyRef = useRef<string | null>(null);
+  const practiceCardRef = useRef<HTMLElement | null>(null);
   const fadedInputRef = useRef<HTMLInputElement | null>(null);
   const startPracticeBtnRef = useRef<HTMLButtonElement | null>(null);
   const practiceInputRef = useRef<HTMLInputElement | null>(null);
@@ -5417,27 +5483,44 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       Boolean(activeDisplayedWorkedExample) &&
       !hasFadedChoices
     ) {
-      timerId = setTimeout(() => {
-        fadedInputRef.current?.focus();
-      }, 60);
+      if (isDesktopFinePointer()) {
+        timerId = setTimeout(() => {
+          focusDesktopOnly(fadedInputRef.current);
+        }, 60);
+      }
     } else if (stage === "STAGE_3_PRACTICE") {
-      if (timedProblemKeyRef.current !== problemKey) {
+      const isFreshProblem = timedProblemKeyRef.current !== problemKey;
+      if (isFreshProblem) {
         timedProblemKeyRef.current = problemKey;
         problemStartTimeRef.current = Date.now();
       }
-      timerId = setTimeout(() => {
-        if (uiInputType === "two_box_bounds") {
-          lowerBoundInputRef.current?.focus();
-        } else if (uiInputType === "multi_part_inputs") {
-          firstMultiPartRef.current?.focus();
-        } else if (uiInputType === "multi_line_steps") {
-          (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
-        } else if (uiInputType === "statement_reason_picker") {
-          firstStatementReasonInputRef.current?.focus();
-        } else if (uiInputType === "math_input") {
-          (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
-        }
-      }, 60);
+      if (isDesktopFinePointer()) {
+        timerId = setTimeout(() => {
+          if (uiInputType === "two_box_bounds") {
+            focusDesktopOnly(lowerBoundInputRef.current);
+          } else if (uiInputType === "multi_part_inputs") {
+            focusDesktopOnly(firstMultiPartRef.current);
+          } else if (uiInputType === "multi_line_steps") {
+            focusDesktopOnly(
+              practiceTextareaRef.current ?? practiceInputRef.current
+            );
+          } else if (uiInputType === "statement_reason_picker") {
+            focusDesktopOnly(firstStatementReasonInputRef.current);
+          } else if (uiInputType === "math_input") {
+            focusDesktopOnly(
+              practiceTextareaRef.current ?? practiceInputRef.current
+            );
+          }
+        }, 60);
+      } else if (scrolledProblemKeyRef.current !== problemKey) {
+        scrolledProblemKeyRef.current = problemKey;
+        timerId = setTimeout(() => {
+          practiceCardRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "start",
+          });
+        }, 60);
+      }
     }
     return () => {
       if (timerId !== null) clearTimeout(timerId);
@@ -5493,10 +5576,12 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     }
 
     setVal(nextValue);
-    setTimeout(() => {
-      el.focus();
-      el.setSelectionRange(nextCursorPos, nextCursorPos);
-    }, 0);
+    if (isDesktopFinePointer()) {
+      setTimeout(() => {
+        el.focus();
+        el.setSelectionRange(nextCursorPos, nextCursorPos);
+      }, 0);
+    }
   };
 
   const handleSelectExampleTab = async (k: number) => {
@@ -5716,7 +5801,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       }
       setFadedStatus("CORRECT");
       setTimeout(() => {
-        startPracticeBtnRef.current?.focus();
+        focusDesktopOnly(startPracticeBtnRef.current);
       }, 50);
     } else {
       setFadedStatus("INCORRECT");
@@ -6255,11 +6340,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       if (data.evaluation_status === "CORRECT") {
         setFadedStatus("CORRECT");
         setTimeout(() => {
-          nextProblemBtnRef.current?.focus();
+          focusDesktopOnly(nextProblemBtnRef.current);
         }, 60);
       } else if (revealedSolutionAndLocked) {
         setTimeout(() => {
-          nextProblemBtnRef.current?.focus();
+          focusDesktopOnly(nextProblemBtnRef.current);
         }, 60);
       } else if (shouldOpenSlipFork) {
         // Keep the learner's previous input visible while they pick Path A or Path B.
@@ -6270,7 +6355,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           uiInputType !== "multi_line_steps")
       ) {
         setTimeout(() => {
-          firstStatementReasonInputRef.current?.focus();
+          focusDesktopOnly(firstStatementReasonInputRef.current);
         }, 60);
       } else if (data.sub_step_verified) {
         if (uiInputType !== "statement_reason_picker") {
@@ -6278,23 +6363,27 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         }
         setTimeout(() => {
           if (isStepByStepEligibleInput) {
-            (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
+            focusDesktopOnly(
+              practiceTextareaRef.current ?? practiceInputRef.current
+            );
           } else if (uiInputType === "statement_reason_picker") {
-            firstStatementReasonInputRef.current?.focus();
+            focusDesktopOnly(firstStatementReasonInputRef.current);
           } else {
-            practiceInputRef.current?.focus();
+            focusDesktopOnly(practiceInputRef.current);
           }
         }, 60);
       } else if (uiInputType === "statement_reason_picker") {
         // Preserve entered statement(s) and selected reason(s) across S1/S2 retries
         // so learners can fix just the mismatched piece (REASON_MISMATCH or STATEMENT_MISMATCH).
         setTimeout(() => {
-          firstStatementReasonInputRef.current?.focus();
+          focusDesktopOnly(firstStatementReasonInputRef.current);
         }, 60);
       } else if (isStepByStepEligibleInput) {
         // Preserve multi-line or direct working so the learner can inspect and edit in place.
         setTimeout(() => {
-          (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
+          focusDesktopOnly(
+            practiceTextareaRef.current ?? practiceInputRef.current
+          );
         }, 60);
       }
     } catch (err) {
@@ -6373,32 +6462,34 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           )
         );
         setTimeout(() => {
-          firstStatementReasonInputRef.current?.focus();
+          focusDesktopOnly(firstStatementReasonInputRef.current);
         }, 60);
       } else if (isStepByStepEligibleInput) {
         setActiveMultiLineRetryHint(nextWorkingPrompt?.prompt_hint ?? null);
         setShowAttempt1Steps(true);
         setTimeout(() => {
-          (practiceTextareaRef.current ?? practiceInputRef.current)?.focus();
+          focusDesktopOnly(
+            practiceTextareaRef.current ?? practiceInputRef.current
+          );
         }, 60);
       } else if (uiInputType === "multi_part_inputs") {
         setShowAttempt1Steps(true);
         setTimeout(() => {
           const multilinePartIdx = multiPartFields.findIndex((f) => f.multiline);
           if (multilinePartIdx >= 0) {
-            multiPartInputRefs.current[multilinePartIdx]?.focus();
+            focusDesktopOnly(multiPartInputRefs.current[multilinePartIdx]);
           } else {
-            firstMultiPartRef.current?.focus();
+            focusDesktopOnly(firstMultiPartRef.current);
           }
         }, 60);
       } else {
         setTimeout(() => {
           if (uiInputType === "two_box_bounds") {
-            lowerBoundInputRef.current?.focus();
+            focusDesktopOnly(lowerBoundInputRef.current);
           } else if (uiInputType === "statement_reason_picker") {
-            firstStatementReasonInputRef.current?.focus();
+            focusDesktopOnly(firstStatementReasonInputRef.current);
           } else {
-            practiceInputRef.current?.focus();
+            focusDesktopOnly(practiceInputRef.current);
           }
         }, 60);
       }
@@ -6455,13 +6546,13 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     problemStartTimeRef.current = Date.now();
     setTimeout(() => {
       if (uiInputType === "two_box_bounds") {
-        lowerBoundInputRef.current?.focus();
+        focusDesktopOnly(lowerBoundInputRef.current);
       } else if (uiInputType === "multi_part_inputs") {
-        firstMultiPartRef.current?.focus();
+        focusDesktopOnly(firstMultiPartRef.current);
       } else if (uiInputType === "statement_reason_picker") {
-        firstStatementReasonInputRef.current?.focus();
+        focusDesktopOnly(firstStatementReasonInputRef.current);
       } else {
-        practiceInputRef.current?.focus();
+        focusDesktopOnly(practiceInputRef.current);
       }
     }, 40);
   };
@@ -6710,7 +6801,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
           };
         });
         setTimeout(() => {
-          firstStatementReasonInputRef.current?.focus();
+          focusDesktopOnly(firstStatementReasonInputRef.current);
         }, 0);
         return;
       }
@@ -6720,16 +6811,18 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     if (!trimmedEnd.endsWith("°")) {
       setPracticeInput(`${trimmedEnd}°`);
     }
-    setTimeout(() => {
-      const el = isMultiLineWorkingTextareaOpen
-        ? practiceTextareaRef.current
-        : practiceInputRef.current;
-      if (el) {
-        el.focus();
-        const pos = `${trimmedEnd}°`.length;
-        el.setSelectionRange(pos, pos);
-      }
-    }, 0);
+    if (isDesktopFinePointer()) {
+      setTimeout(() => {
+        const el = isMultiLineWorkingTextareaOpen
+          ? practiceTextareaRef.current
+          : practiceInputRef.current;
+        if (el) {
+          el.focus();
+          const pos = `${trimmedEnd}°`.length;
+          el.setSelectionRange(pos, pos);
+        }
+      }, 0);
+    }
   };
 
   const handleMultiPartToolbarInsert = (
@@ -6776,7 +6869,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       return copy;
     });
 
-    if (el) {
+    if (el && isDesktopFinePointer()) {
       setTimeout(() => {
         el.focus();
         el.setSelectionRange(nextCursorPos, nextCursorPos);
@@ -7034,6 +7127,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         <NodeProgressHeader
           nodeId={bundle.node_id}
           macroStrand={bundle.macro_strand}
+          strand={bundle.strand}
           activeKp={bundle.cognitive_level}
           highestUnlockedKp={highestUnlockedKp}
           kpPassesByKp={kpPassesByKp}
@@ -8030,8 +8124,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
             ) : (
               /* Primary Active Practice Card */
               <section
+                ref={practiceCardRef}
                 aria-label="Practice Question"
-                className={`min-w-0 rounded-2xl border shadow-xs p-4 sm:p-5 space-y-4 ${
+                className={`min-w-0 scroll-mt-16 rounded-2xl border shadow-xs p-4 sm:p-5 space-y-4 ${
                   isSlate
                     ? "bg-slate-900 border-slate-700 text-slate-100"
                     : "bg-white border-slate-200/90 text-slate-900"
@@ -8908,9 +9003,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                                 onClick={() => {
                                                   setShowAttempt1Steps(true);
                                                   setTimeout(() => {
-                                                    multiPartInputRefs.current[
-                                                      idx
-                                                    ]?.focus();
+                                                    focusDesktopOnly(
+                                                      multiPartInputRefs
+                                                        .current[idx]
+                                                    );
                                                   }, 30);
                                                 }}
                                                 className={`inline-flex items-center rounded-lg border px-3 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
@@ -9191,7 +9287,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                         onClick={() => {
                                           setShowAttempt1Steps(true);
                                           setTimeout(() => {
-                                            practiceTextareaRef.current?.focus();
+                                            focusDesktopOnly(
+                                              practiceTextareaRef.current
+                                            );
                                           }, 30);
                                         }}
                                         className={`inline-flex items-center rounded-lg border px-3 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
@@ -9359,7 +9457,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                                             );
                                           }
                                           setTimeout(() => {
-                                            practiceInputRef.current?.focus();
+                                            focusDesktopOnly(
+                                              practiceInputRef.current
+                                            );
                                           }, 30);
                                         }}
                                         className={`text-xs font-semibold underline underline-offset-2 transition disabled:opacity-40 cursor-pointer ${

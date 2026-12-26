@@ -356,6 +356,7 @@ function AxiomPracticeContent() {
 
   const [inspectorMode, setInspectorMode] = useState<boolean>(false);
   const [teacherGodMode, setTeacherGodMode] = useState<boolean>(false);
+  const [headerMenuOpen, setHeaderMenuOpen] = useState<boolean>(false);
   const [teacherResetBusy, setTeacherResetBusy] = useState<boolean>(false);
   const [teacherResetNotice, setTeacherResetNotice] = useState<string | null>(
     null
@@ -386,6 +387,37 @@ function AxiomPracticeContent() {
   const [lastSubmitResponse, setLastSubmitResponse] =
     useState<PracticeSubmitResponse | null>(null);
   const [copiedSnapshot, setCopiedSnapshot] = useState<boolean>(false);
+  const headerMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!headerMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setHeaderMenuOpen(false);
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        headerMenuRef.current &&
+        !headerMenuRef.current.contains(e.target as Node)
+      ) {
+        setHeaderMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [headerMenuOpen]);
+
+  const userDisplayName =
+    authUser?.display_name || dashboardData?.display_name || "Learner";
+  const userInitials = useMemo(() => {
+    const parts = userDisplayName.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return "AX";
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  }, [userDisplayName]);
 
   // Strict in-flight request guards: switching nodes cancels any pending
   // /v1/practice/next call and prevents duplicate concurrent DB collisions.
@@ -1291,14 +1323,26 @@ function AxiomPracticeContent() {
           : "flex-1 bg-[#FAFAFA] text-slate-900"
       }
     >
-      <div className="bg-slate-900 text-slate-100 border-b border-slate-800 px-3 sm:px-4 py-2 text-xs">
-        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
-            <span className="font-bold tracking-wide text-indigo-400">
+      {/* Slim Single-Row Mobile & Desktop Header (56px / h-14) */}
+      <header className="sticky top-0 z-30 h-14 bg-slate-900 text-slate-100 border-b border-slate-800 px-3.5 sm:px-6 text-xs">
+        <div className="max-w-7xl mx-auto h-full flex items-center justify-between gap-3">
+          {/* Left: Axiom Wordmark (+ desktop view switcher) */}
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => {
+                pendingCorrectKeyRef.current = null;
+                pendingResetKeyRef.current = null;
+                setActiveView("DASHBOARD");
+                setHeaderMenuOpen(false);
+                fetchDashboard();
+              }}
+              className="font-extrabold tracking-wide text-indigo-400 text-base hover:text-indigo-300 transition cursor-pointer"
+            >
               Axiom
-            </span>
+            </button>
 
-            <div className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700">
+            <div className="hidden md:inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700">
               <button
                 type="button"
                 onClick={() => {
@@ -1332,164 +1376,270 @@ function AxiomPracticeContent() {
                 Active Lesson
               </button>
             </div>
+          </div>
 
-            {isAuthenticatedEducator && (
-              <Link
-                href="/teacher"
-                className="rounded-lg border border-emerald-500/60 bg-emerald-950/70 px-2.5 py-1 font-semibold text-emerald-200 transition hover:bg-emerald-900/80 hover:text-white"
+          {/* Right: Compact Initials + Hamburger Menu Trigger */}
+          <div className="relative flex items-center gap-2" ref={headerMenuRef}>
+            <button
+              type="button"
+              aria-label="Open account and settings menu"
+              aria-expanded={headerMenuOpen}
+              onClick={() => setHeaderMenuOpen((open) => !open)}
+              className="inline-flex h-9 items-center gap-2 rounded-full border border-slate-700 bg-slate-800/95 px-3 text-xs font-bold text-slate-100 transition hover:border-indigo-500/70 hover:bg-slate-800 cursor-pointer"
+            >
+              <span className="tracking-wide">{userInitials}</span>
+              <span aria-hidden="true" className="text-sm leading-none">
+                ☰
+              </span>
+            </button>
+
+            {/* Clean Slide-Down / Popover Menu */}
+            {headerMenuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 top-11 z-40 w-64 rounded-2xl border border-slate-700 bg-slate-900 p-3 text-xs text-slate-100 shadow-2xl space-y-3"
               >
-                Teacher Dashboard
-              </Link>
-            )}
+                <div className="border-b border-slate-800 pb-2.5">
+                  <p className="font-bold text-sm text-white truncate">
+                    {userDisplayName}
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    {isAuthenticatedEducator
+                      ? "Harvest Combined School · Teacher"
+                      : "Grade 9 Learner"}
+                  </p>
+                </div>
 
-            {isAuthenticatedEducator && (
+                {/* Mobile View Navigation */}
+                <div className="grid grid-cols-2 gap-1.5 md:hidden">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      pendingCorrectKeyRef.current = null;
+                      pendingResetKeyRef.current = null;
+                      setActiveView("DASHBOARD");
+                      setHeaderMenuOpen(false);
+                      fetchDashboard();
+                    }}
+                    className={`rounded-lg px-2.5 py-2 font-semibold transition cursor-pointer ${
+                      activeView === "DASHBOARD"
+                        ? "bg-indigo-600 text-white"
+                        : "bg-slate-800 text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    Dashboard
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveView("LESSON");
+                      setHeaderMenuOpen(false);
+                      if (!bundle && !loading) {
+                        handleAutoRoutePractice();
+                      }
+                    }}
+                    className={`rounded-lg px-2.5 py-2 font-semibold transition cursor-pointer ${
+                      activeView === "LESSON"
+                        ? "bg-indigo-600 text-white"
+                        : "bg-slate-800 text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    Active Lesson
+                  </button>
+                </div>
+
+                {/* Theme Toggle */}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-300">Theme</span>
+                  <div
+                    className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700"
+                    role="group"
+                    aria-label="Workspace theme"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setTheme("light")}
+                      className={`rounded-md px-2.5 py-1 font-semibold transition cursor-pointer ${
+                        theme === "light"
+                          ? "bg-slate-100 text-slate-900"
+                          : "text-slate-300 hover:text-white"
+                      }`}
+                    >
+                      Light
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTheme("slate")}
+                      className={`rounded-md px-2.5 py-1 font-semibold transition cursor-pointer ${
+                        theme === "slate"
+                          ? "bg-indigo-600 text-white"
+                          : "text-slate-300 hover:text-white"
+                      }`}
+                    >
+                      Slate
+                    </button>
+                  </div>
+                </div>
+
+                {/* Teacher-Only Tools */}
+                {isAuthenticatedEducator && (
+                  <div className="space-y-1.5 border-t border-slate-800 pt-2.5">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Teacher Tools
+                    </p>
+                    <Link
+                      href="/teacher"
+                      onClick={() => setHeaderMenuOpen(false)}
+                      className="block w-full rounded-lg border border-emerald-500/50 bg-emerald-950/60 px-3 py-2 text-center font-semibold text-emerald-200 transition hover:bg-emerald-900/70 hover:text-white"
+                    >
+                      Teacher Dashboard
+                    </Link>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTeacherGodMode((prev) => !prev);
+                        setHeaderMenuOpen(false);
+                      }}
+                      className={`w-full rounded-lg px-3 py-2 font-semibold transition cursor-pointer ${
+                        effectiveTeacherGodMode
+                          ? "bg-amber-600 text-white"
+                          : "bg-slate-800 border border-slate-700 text-slate-200 hover:border-amber-500/60"
+                      }`}
+                    >
+                      {effectiveTeacherGodMode
+                        ? "Teacher God Mode: On"
+                        : "Teacher God Mode: Off"}
+                    </button>
+                  </div>
+                )}
+
+                {/* Dev Inspector Tools */}
+                {canUseInspector && !isAuthenticatedEducator && (
+                  <div className="space-y-2 border-t border-slate-800 pt-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectorMode((prev) => !prev);
+                        setHeaderMenuOpen(false);
+                      }}
+                      className={`w-full rounded-lg px-3 py-1.5 font-semibold transition cursor-pointer ${
+                        effectiveInspectorMode
+                          ? "bg-indigo-600 text-white"
+                          : "bg-slate-800 text-slate-300 hover:text-white"
+                      }`}
+                    >
+                      {effectiveInspectorMode
+                        ? "Inspector: On"
+                        : "Inspector: Off"}
+                    </button>
+
+                    {!authUser && (
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-slate-400">
+                          Sandbox Profile
+                        </span>
+                        <select
+                          value={learnerId}
+                          onChange={(e) => {
+                            const nextLearner = e.target.value;
+                            setDevLearnerId(nextLearner);
+                            setReviewReturnKp(null);
+                            setHeaderMenuOpen(false);
+                            if (activeView === "LESSON") {
+                              fetchProblem(
+                                selectedNodeId,
+                                selectedKp,
+                                seedInput,
+                                nextLearner,
+                                effectiveInspectorMode
+                              );
+                            }
+                            fetchDashboard(nextLearner);
+                          }}
+                          className="w-full rounded-lg bg-slate-800 border border-slate-700 px-2 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
+                        >
+                          {LEARNER_PROFILES.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                  </div>
+                )}
+
+                {/* Sign Out / Sign In */}
+                <div className="border-t border-slate-800 pt-2.5">
+                  {authUser ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        handleSignOut();
+                      }}
+                      className="w-full rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-2 font-semibold text-slate-200 transition cursor-pointer"
+                    >
+                      Sign Out
+                    </button>
+                  ) : (
+                    !authRequired &&
+                    Boolean(googleClientId) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          setShowOptionalSignIn(true);
+                        }}
+                        className="w-full rounded-lg border border-indigo-500/60 bg-indigo-950/70 px-3 py-2 font-semibold text-indigo-200 transition hover:bg-indigo-900/80 cursor-pointer"
+                      >
+                        Sign In
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Thin Single-Line Teacher Preview Banner (Teachers Only) */}
+      {isAuthenticatedEducator && (
+        <div
+          data-testid="teacher-preview-banner"
+          className="border-b border-indigo-900/60 bg-indigo-950/90 text-indigo-100 px-3.5 sm:px-6 py-1.5 text-xs"
+        >
+          <div className="max-w-7xl mx-auto flex items-center justify-between gap-2 overflow-x-auto whitespace-nowrap">
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="font-semibold">Teacher Preview</span>
+              <span className="text-indigo-400">·</span>
               <button
                 type="button"
                 onClick={() => setTeacherGodMode((prev) => !prev)}
-                className={`rounded px-2.5 py-1 font-semibold transition cursor-pointer ${
+                className={`rounded px-2 py-0.5 text-[11px] font-bold transition cursor-pointer ${
                   effectiveTeacherGodMode
-                    ? "bg-amber-600 text-white shadow-2xs"
-                    : "bg-slate-800 border border-slate-700 text-slate-300 hover:border-amber-500/60 hover:text-amber-200"
+                    ? "bg-amber-600 text-white"
+                    : "bg-indigo-900/90 text-indigo-200 hover:bg-indigo-800"
                 }`}
               >
-                {effectiveTeacherGodMode
-                  ? "Teacher God Mode: On"
-                  : "Teacher God Mode: Off"}
-              </button>
-            )}
-
-            {canUseInspector && !isAuthenticatedEducator && (
-              <button
-                type="button"
-                onClick={() => setInspectorMode(!inspectorMode)}
-                className={`rounded px-2 py-1 font-semibold transition cursor-pointer ${
-                  effectiveInspectorMode
-                    ? "bg-slate-800 border border-indigo-500/60 text-indigo-300"
-                    : "bg-slate-800 text-slate-400 hover:text-white"
-                }`}
-              >
-                {effectiveInspectorMode ? "Inspector: On" : "Inspector: Off"}
-              </button>
-            )}
-
-            <div
-              className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700"
-              role="group"
-              aria-label="Workspace theme"
-            >
-              <button
-                type="button"
-                onClick={() => setTheme("light")}
-                className={`rounded-md px-2 py-0.5 font-semibold transition cursor-pointer ${
-                  theme === "light"
-                    ? "bg-slate-100 text-slate-900"
-                    : "text-slate-300 hover:text-white"
-                }`}
-              >
-                Light
-              </button>
-              <button
-                type="button"
-                onClick={() => setTheme("slate")}
-                className={`rounded-md px-2 py-0.5 font-semibold transition cursor-pointer ${
-                  theme === "slate"
-                    ? "bg-indigo-600 text-white"
-                    : "text-slate-300 hover:text-white"
-                }`}
-              >
-                Slate
+                God Mode: {effectiveTeacherGodMode ? "On" : "Off"}
               </button>
             </div>
-
-            {canUseInspector && !authUser && (
-              <label className="flex items-center gap-1">
-                <span className="text-slate-400">Profile:</span>
-                <select
-                  value={learnerId}
-                  onChange={(e) => {
-                    const nextLearner = e.target.value;
-                    setDevLearnerId(nextLearner);
-                    setReviewReturnKp(null);
-                    if (activeView === "LESSON") {
-                      fetchProblem(
-                        selectedNodeId,
-                        selectedKp,
-                        seedInput,
-                        nextLearner,
-                        effectiveInspectorMode
-                      );
-                    }
-                    fetchDashboard(nextLearner);
-                  }}
-                  className="rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
-                >
-                  {LEARNER_PROFILES.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-
-            {canUseInspector && !effectiveInspectorMode && blueprints.length > 0 && (
-              <label className="flex items-center gap-1">
-                <span className="text-slate-400">Grade 9:</span>
-                <select
-                  aria-label="Grade 9 topic selector"
-                  value={blueprintById[activeNodeId] ? activeNodeId : ""}
-                  onChange={(e) => {
-                    const nextNode = e.target.value;
-                    if (!nextNode) return;
-                    handleSelectLessonFromDashboard(nextNode, 1);
-                  }}
-                  className="max-w-[230px] rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
-                >
-                  <option value="">Jump to Grade 9 node...</option>
-                  {groupedBlueprints.map((group) => (
-                    <optgroup
-                      key={group.topic}
-                      label={`${group.topic} (${group.nodes.length})`}
-                    >
-                      {group.nodes.map((bp) => (
-                        <option key={bp.node_id} value={bp.node_id}>
-                          {bp.node_id} — {resolveBlueprintTitle(bp)}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
-              </label>
-            )}
+            <Link
+              href="/teacher"
+              className="shrink-0 font-semibold text-indigo-200 hover:text-white underline underline-offset-2"
+            >
+              &larr; Back to Teacher Dashboard
+            </Link>
           </div>
+        </div>
+      )}
 
-          <div className="flex flex-wrap items-center gap-2">
-            {authUser ? (
-              <div className="inline-flex max-w-full items-center gap-2 rounded-full border border-slate-700 bg-slate-800/90 px-2.5 py-1">
-                <span className="max-w-[140px] sm:max-w-[200px] truncate font-semibold text-slate-100">
-                  {authUser.display_name}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleSignOut}
-                  className="shrink-0 rounded-full bg-slate-700 px-2 py-0.5 text-[11px] font-semibold text-slate-200 transition hover:bg-slate-600 hover:text-white cursor-pointer"
-                >
-                  Sign Out
-                </button>
-              </div>
-            ) : (
-              !authRequired &&
-              Boolean(googleClientId) && (
-                <button
-                  type="button"
-                  onClick={() => setShowOptionalSignIn(true)}
-                  className="rounded-lg border border-indigo-500/60 bg-indigo-950/70 px-2.5 py-1 font-semibold text-indigo-200 transition hover:bg-indigo-900/80 cursor-pointer"
-                >
-                  Sign In
-                </button>
-              )
-            )}
-
+      {/* Teacher God Mode / Inspector Node Controls Bar (Only When Active) */}
+      {(effectiveInspectorMode || teacherResetNotice) && (
+        <div className="bg-slate-900/95 text-slate-100 border-b border-slate-800 px-3.5 sm:px-6 py-2 text-xs">
+          <div className="max-w-7xl mx-auto space-y-1.5">
             {effectiveInspectorMode && (
               <form
                 onSubmit={(e) => {
@@ -1518,7 +1668,7 @@ function AxiomPracticeContent() {
                       setActiveView("LESSON");
                       fetchProblem(nextNode, 1, seedInput, learnerId, true);
                     }}
-                    className="max-w-[280px] rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
+                    className="max-w-[260px] rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
                   >
                     {groupedBlueprints.map((group) => (
                       <optgroup
@@ -1616,14 +1766,14 @@ function AxiomPracticeContent() {
                 )}
               </form>
             )}
+            {teacherResetNotice && (
+              <div className="rounded-md border border-emerald-700/60 bg-emerald-950/70 px-3 py-1 text-[11px] font-medium text-emerald-200">
+                {teacherResetNotice}
+              </div>
+            )}
           </div>
         </div>
-        {teacherResetNotice && (
-          <div className="max-w-7xl mx-auto mt-1.5 rounded-md border border-emerald-700/60 bg-emerald-950/70 px-3 py-1 text-[11px] font-medium text-emerald-200">
-            {teacherResetNotice}
-          </div>
-        )}
-      </div>
+      )}
 
       {activeView === "DASHBOARD" ? (
         dashboardData ? (

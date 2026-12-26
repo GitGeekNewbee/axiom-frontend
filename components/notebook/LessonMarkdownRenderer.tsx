@@ -714,8 +714,9 @@ export function parseGeometryDiagramSpec(
     };
   }
   const hasDots = Array.isArray(dots) && dots.length > 0;
+  const hasCaptions = Array.isArray(captions) && captions.length > 0;
   const points =
-    obj.points === undefined && hasDots ? {} : obj.points;
+    obj.points === undefined && (hasDots || hasCaptions) ? {} : obj.points;
   if (!points || typeof points !== "object" || Array.isArray(points)) {
     return {
       ok: false,

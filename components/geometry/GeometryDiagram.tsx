@@ -205,6 +205,17 @@ export function GeometryDiagram({
   const dots: DiagramDot[] = spec.dots ?? [];
   const captions: DiagramCaption[] = spec.captions ?? [];
 
+  if (
+    Object.keys(pointsMap).length === 0 &&
+    segments.length === 0 &&
+    polygons.length === 0 &&
+    angles.length === 0 &&
+    dots.length === 0 &&
+    captions.length === 0
+  ) {
+    return null;
+  }
+
   const isSlateCanvas = theme === "slate";
   const defaultDotFill = isSlateCanvas
     ? DEFAULT_DOT_FILL_SLATE
@@ -730,10 +741,14 @@ export function GeometryDiagram({
     >
       <svg
         viewBox={`0 0 ${spec.viewBox.width} ${spec.viewBox.height}`}
+        width="100%"
         preserveAspectRatio="xMidYMid meet"
         role="img"
         aria-label={spec.altText}
-        style={{ maxWidth: `min(100%, ${maxSvgWidth}px)` }}
+        style={{
+          maxWidth: `min(100%, ${maxSvgWidth}px)`,
+          aspectRatio: `${spec.viewBox.width} / ${spec.viewBox.height}`,
+        }}
         className="w-full h-auto max-w-full mx-auto block select-none"
       >
         {/* Layer 1: Polygons */}
@@ -802,12 +817,16 @@ export function GeometryDiagram({
             {dots.map((dot, index) => {
               const dotFill = dot.fill || defaultDotFill;
               const dotStroke = dot.stroke || defaultDotStroke;
+              const dotRadius =
+                typeof dot.r === "number" && Number.isFinite(dot.r) && dot.r > 0
+                  ? dot.r
+                  : DEFAULT_DOT_RADIUS;
               return (
                 <circle
                   key={`pattern-dot-${index}`}
                   cx={fmt(dot.x)}
                   cy={fmt(dot.y)}
-                  r={fmt(dot.r ?? DEFAULT_DOT_RADIUS)}
+                  r={fmt(dotRadius)}
                   fill={dotFill}
                   stroke={dotStroke}
                   strokeWidth={dotStroke === "none" ? 0 : 1.25}

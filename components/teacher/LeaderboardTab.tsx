@@ -10,6 +10,10 @@ import {
   type LeaderboardWindow,
   type TeacherLeaderboardResponse,
 } from "../../lib/teacherApi";
+import {
+  LEADERBOARD_WINDOW_HELPER_COPY,
+  LEADERBOARD_WINDOW_LABELS,
+} from "../../lib/capsStrand";
 
 interface LeaderboardTabProps {
   grade: number;
@@ -17,10 +21,12 @@ interface LeaderboardTabProps {
   onOpenLearner: (learnerId: string) => void;
 }
 
+const WINDOW_OPTIONS: LeaderboardWindow[] = ["weekly", "term", "year"];
+
 const METRIC_OPTIONS: { value: LeaderboardSortBy; label: string }[] = [
   { value: "mastered_nodes", label: "Mastered Nodes" },
   { value: "socratic_recoveries", label: "Socratic Recoveries" },
-  { value: "streak_days", label: "Daily Streak" },
+  { value: "daily_streak", label: "Daily Streak" },
   { value: "xp", label: "XP" },
 ];
 
@@ -30,12 +36,17 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
   onOpenLearner,
 }) => {
   const isSlate = theme === "slate";
-  const [windowScope, setWindowScope] = useState<LeaderboardWindow>("week");
-  const [sortBy, setSortBy] = useState<LeaderboardSortBy>("mastered_nodes");
+  const [windowScope, setWindowScope] = useState<LeaderboardWindow>("weekly");
+  const [sortBy, setSortBy] = useState<LeaderboardSortBy>("xp");
   const [data, setData] = useState<TeacherLeaderboardResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState<number>(0);
+
+  const handleSelectWindow = (nextWindow: LeaderboardWindow) => {
+    setWindowScope(nextWindow);
+    setSortBy(nextWindow === "weekly" ? "xp" : "mastered_nodes");
+  };
 
   useEffect(() => {
     const controller = new AbortController();
@@ -85,82 +96,88 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
     ? "border-slate-700 bg-slate-900 text-slate-100"
     : "border-slate-200 bg-white text-slate-900";
   const mutedText = isSlate ? "text-slate-400" : "text-slate-500";
+  const windowLabel = LEADERBOARD_WINDOW_LABELS[windowScope];
 
   return (
     <div className="space-y-5">
       {/* Controls Bar */}
       <div
-        className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-4 shadow-2xs ${cardSurface}`}
+        className={`rounded-2xl border p-4 shadow-2xs space-y-3 ${cardSurface}`}
       >
-        <div className="flex flex-wrap items-center gap-3">
-          {/* Weekly / Term Toggle */}
-          <div
-            className={`inline-flex rounded-xl border p-0.5 ${
-              isSlate
-                ? "border-slate-700 bg-slate-800"
-                : "border-slate-200 bg-slate-100"
-            }`}
-            role="group"
-            aria-label="Leaderboard timeframe"
-          >
-            {(
-              [
-                ["week", "Weekly"],
-                ["term", "Term"],
-              ] as const
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => setWindowScope(val)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
-                  windowScope === val
-                    ? "bg-indigo-600 text-white shadow-2xs"
-                    : isSlate
-                    ? "text-slate-300 hover:text-white"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Weekly / Term / Year Toggle */}
+            <div
+              className={`inline-flex rounded-xl border p-0.5 ${
+                isSlate
+                  ? "border-slate-700 bg-slate-800"
+                  : "border-slate-200 bg-slate-100"
+              }`}
+              role="group"
+              aria-label="Leaderboard timeframe"
+            >
+              {WINDOW_OPTIONS.map((val) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => handleSelectWindow(val)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                    windowScope === val
+                      ? "bg-indigo-600 text-white shadow-2xs"
+                      : isSlate
+                      ? "text-slate-300 hover:text-white"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  {LEADERBOARD_WINDOW_LABELS[val]}
+                </button>
+              ))}
+            </div>
+
+            {/* Metric Selector */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className={`text-xs font-semibold ${mutedText}`}>
+                Rank by:
+              </span>
+              {METRIC_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setSortBy(opt.value)}
+                  className={`rounded-full border px-3 py-1 text-xs font-semibold transition cursor-pointer ${
+                    sortBy === opt.value
+                      ? "border-indigo-500 bg-indigo-600 text-white"
+                      : isSlate
+                      ? "border-slate-700 bg-slate-800 text-slate-300 hover:border-indigo-400"
+                      : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-indigo-50"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
 
-          {/* Metric Selector */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className={`text-xs font-semibold ${mutedText}`}>
-              Rank by:
-            </span>
-            {METRIC_OPTIONS.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => setSortBy(opt.value)}
-                className={`rounded-full border px-3 py-1 text-xs font-semibold transition cursor-pointer ${
-                  sortBy === opt.value
-                    ? "border-indigo-500 bg-indigo-600 text-white"
-                    : isSlate
-                    ? "border-slate-700 bg-slate-800 text-slate-300 hover:border-indigo-400"
-                    : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-indigo-50"
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          <button
+            type="button"
+            onClick={() => setRefreshTick((n) => n + 1)}
+            className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+              isSlate
+                ? "border-slate-700 bg-slate-800 text-slate-200 hover:border-indigo-400"
+                : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+            }`}
+          >
+            Refresh
+          </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setRefreshTick((n) => n + 1)}
-          className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
-            isSlate
-              ? "border-slate-700 bg-slate-800 text-slate-200 hover:border-indigo-400"
-              : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-          }`}
+        {/* Pedagogical Helper Copy directly beneath window selector */}
+        <p
+          data-testid="leaderboard-window-helper"
+          className={`text-xs leading-relaxed ${mutedText}`}
         >
-          Refresh
-        </button>
+          {LEADERBOARD_WINDOW_HELPER_COPY[windowScope]}
+        </p>
       </div>
 
       {/* Teacher Roster View Notice */}
@@ -177,8 +194,8 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
           </span>
           <span>
             Full Grade {grade} class roster for internal teacher review only.
-            Learners only see an opt-in Top 5 summary — never full class
-            rankings.
+            Learners only see an opt-in Top 5 summary plus their own private
+            standing.
           </span>
         </div>
       </div>
@@ -187,8 +204,7 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
         <div
           className={`rounded-2xl border p-10 text-center text-sm ${cardSurface} ${mutedText}`}
         >
-          Loading {windowScope === "week" ? "Weekly" : "Term"} Teacher Roster
-          View...
+          Loading {windowLabel} Teacher Roster View...
         </div>
       ) : error ? (
         <div
@@ -216,8 +232,7 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-bold">
-                Teacher Roster View —{" "}
-                {windowScope === "week" ? "Weekly" : "Term"} Standings
+                Teacher Roster View — {windowLabel} Standings
               </h2>
               <p className={`text-xs ${mutedText}`}>
                 Sorted by{" "}
@@ -245,7 +260,9 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
                   <th className="py-2 px-2 font-semibold">Learner</th>
                   <th
                     className={`py-2 px-2 text-right font-semibold ${
-                      sortBy === "mastered_nodes" ? "text-indigo-600 dark:text-indigo-400" : ""
+                      sortBy === "mastered_nodes"
+                        ? "text-indigo-600 dark:text-indigo-400"
+                        : ""
                     }`}
                   >
                     Mastered Nodes
@@ -261,14 +278,18 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
                   </th>
                   <th
                     className={`py-2 px-2 text-right font-semibold ${
-                      sortBy === "streak_days" ? "text-indigo-600 dark:text-indigo-400" : ""
+                      sortBy === "daily_streak"
+                        ? "text-indigo-600 dark:text-indigo-400"
+                        : ""
                     }`}
                   >
                     Daily Streak
                   </th>
                   <th
                     className={`py-2 px-2 text-right font-semibold ${
-                      sortBy === "xp" ? "text-indigo-600 dark:text-indigo-400" : ""
+                      sortBy === "xp"
+                        ? "text-indigo-600 dark:text-indigo-400"
+                        : ""
                     }`}
                   >
                     XP
@@ -293,70 +314,82 @@ export const LeaderboardTab: React.FC<LeaderboardTabProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  data.entries.map((entry) => (
-                    <tr
-                      key={entry.learner_id}
-                      onClick={() => onOpenLearner(entry.learner_id)}
-                      className={`transition cursor-pointer ${
-                        isSlate
-                          ? "hover:bg-slate-800/70"
-                          : "hover:bg-indigo-50/50"
-                      }`}
-                    >
-                      <td className="py-2.5 pr-3 font-bold">
-                        <span
-                          className={`inline-flex h-6 w-6 items-center justify-center rounded-full text-xs ${
-                            entry.rank <= 3
-                              ? isSlate
-                                ? "bg-indigo-900 text-indigo-200"
-                                : "bg-indigo-100 text-indigo-800"
-                              : mutedText
+                  data.entries.map((entry) => {
+                    const accDisplay =
+                      entry.accuracy_sa ||
+                      (entry.accuracy_pct !== null &&
+                      entry.accuracy_pct !== undefined
+                        ? formatSaPercent(entry.accuracy_pct, 0)
+                        : entry.accuracy !== null &&
+                          entry.accuracy !== undefined
+                        ? formatSaPercent(entry.accuracy, 0)
+                        : "—");
+                    const xpDisplay = entry.xp_sa || formatSaNumber(entry.xp);
+                    return (
+                      <tr
+                        key={entry.learner_id || `${entry.rank}-${entry.display_name}`}
+                        onClick={() =>
+                          entry.learner_id && onOpenLearner(entry.learner_id)
+                        }
+                        className={`transition cursor-pointer ${
+                          isSlate
+                            ? "hover:bg-slate-800/70"
+                            : "hover:bg-indigo-50/50"
+                        }`}
+                      >
+                        <td className="py-2.5 pr-3 font-bold">
+                          <span
+                            className={`inline-flex h-6 w-6 items-center justify-center rounded-full text-xs ${
+                              entry.rank <= 3
+                                ? isSlate
+                                  ? "bg-indigo-900 text-indigo-200"
+                                  : "bg-indigo-100 text-indigo-800"
+                                : mutedText
+                            }`}
+                          >
+                            {entry.rank}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-2 font-semibold">
+                          <span className="hover:underline">
+                            {entry.display_name}
+                          </span>
+                        </td>
+                        <td
+                          className={`py-2.5 px-2 text-right ${
+                            sortBy === "mastered_nodes" ? "font-bold" : ""
                           }`}
                         >
-                          {entry.rank}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-2 font-semibold">
-                        <span className="hover:underline">
-                          {entry.display_name}
-                        </span>
-                      </td>
-                      <td
-                        className={`py-2.5 px-2 text-right ${
-                          sortBy === "mastered_nodes" ? "font-bold" : ""
-                        }`}
-                      >
-                        {formatSaNumber(entry.mastered_nodes)}
-                      </td>
-                      <td
-                        className={`py-2.5 px-2 text-right ${
-                          sortBy === "socratic_recoveries" ? "font-bold" : ""
-                        }`}
-                      >
-                        {formatSaNumber(entry.socratic_recoveries)}
-                      </td>
-                      <td
-                        className={`py-2.5 px-2 text-right ${
-                          sortBy === "streak_days" ? "font-bold" : ""
-                        }`}
-                      >
-                        {formatSaNumber(entry.streak_days ?? entry.daily_streak)} d
-                      </td>
-                      <td
-                        className={`py-2.5 px-2 text-right ${
-                          sortBy === "xp" ? "font-bold" : ""
-                        }`}
-                      >
-                        {formatSaNumber(entry.xp)}
-                      </td>
-                      <td className="py-2.5 pl-2 text-right">
-                        {entry.accuracy_pct !== null &&
-                        entry.accuracy_pct !== undefined
-                          ? formatSaPercent(entry.accuracy_pct, 0)
-                          : "—"}
-                      </td>
-                    </tr>
-                  ))
+                          {formatSaNumber(entry.mastered_nodes)}
+                        </td>
+                        <td
+                          className={`py-2.5 px-2 text-right ${
+                            sortBy === "socratic_recoveries" ? "font-bold" : ""
+                          }`}
+                        >
+                          {formatSaNumber(entry.socratic_recoveries)}
+                        </td>
+                        <td
+                          className={`py-2.5 px-2 text-right ${
+                            sortBy === "daily_streak" ? "font-bold" : ""
+                          }`}
+                        >
+                          {formatSaNumber(
+                            entry.daily_streak ?? entry.streak_days
+                          )}{" "}
+                          d
+                        </td>
+                        <td
+                          className={`py-2.5 px-2 text-right ${
+                            sortBy === "xp" ? "font-bold" : ""
+                          }`}
+                        >
+                          {xpDisplay}
+                        </td>
+                        <td className="py-2.5 pl-2 text-right">{accDisplay}</td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

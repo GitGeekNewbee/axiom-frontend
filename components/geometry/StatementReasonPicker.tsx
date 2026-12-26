@@ -853,7 +853,12 @@ export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
 
     applyValue(nextValue);
     setActiveRowId(targetRowId);
-    if (el) {
+    if (
+      el &&
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(pointer: fine)").matches
+    ) {
       setTimeout(() => {
         el.focus();
         el.setSelectionRange(nextCursorPos, nextCursorPos);
@@ -920,9 +925,15 @@ export const StatementReasonPicker: React.FC<StatementReasonPickerProps> = ({
       const next = [...retrySteps, newStep];
       onRetryStepsChange(next);
       setActiveRowId(newId);
-      setTimeout(() => {
-        inputRefs.current[newId]?.focus();
-      }, 20);
+      if (
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(pointer: fine)").matches
+      ) {
+        setTimeout(() => {
+          inputRefs.current[newId]?.focus();
+        }, 20);
+      }
     };
 
     const handleRemoveWorkingStep = (rowId: string) => {

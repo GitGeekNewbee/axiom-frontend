@@ -16,6 +16,7 @@ import type {
   VisualPayload,
 } from "../components/LessonPlayer";
 import type { DiagramSpec } from "./geometryTypes";
+import { formatCapsStrandLabel } from "./capsStrand";
 
 // ---------------------------------------------------------------------------
 // Role Guard Helpers
@@ -258,6 +259,7 @@ export interface TeacherOverviewResponse {
 
 export interface StrandProgressItem {
   macro_strand: string;
+  strand?: string | null;
   label: string;
   exam_paper?: "Paper 1" | "Paper 2" | string | null;
   total_nodes: number;
@@ -277,6 +279,11 @@ export interface TroubleSpotItem {
   node_id: string;
   title: string;
   macro_strand?: string | null;
+  macro_strand_label?: string | null;
+  strand?: string | null;
+  atp_term?: number | null;
+  atp_unit?: string | null;
+  atp_order?: number | null;
   exam_paper?: string | null;
   stuck_learner_count: number;
   stuck_learners: { learner_id: string; display_name: string; failed_attempts?: number }[];
@@ -299,7 +306,12 @@ export interface MasteryHeatmapNode {
   title: string;
   topic?: string | null;
   macro_strand?: string | null;
+  macro_strand_label?: string | null;
+  strand?: string | null;
   term?: number | null;
+  atp_term?: number | null;
+  atp_unit?: string | null;
+  atp_order?: number | null;
   exam_paper?: string | null;
   teacher_unlocked: boolean;
 }
@@ -307,18 +319,26 @@ export interface MasteryHeatmapNode {
 export interface ClassUnlockNodeItem {
   node_id: string;
   title?: string | null;
+  grade?: number | null;
   topic?: string | null;
   macro_strand?: string | null;
+  strand?: string | null;
   term?: number | null;
+  atp_term?: number | null;
+  atp_unit?: string | null;
+  atp_order?: number | null;
   teacher_unlocked: boolean;
   unlocked_at?: string | null;
+  updated_at?: string | null;
   unlocked_by?: string | null;
+  unlocked_by_teacher_id?: string | null;
 }
 
 export interface TeacherClassUnlocksResponse {
   grade: number;
   cohort_key: string;
   unlocked_node_ids: string[];
+  topics: ClassUnlockNodeItem[];
   nodes: ClassUnlockNodeItem[];
   unlocks_by_node: Record<string, boolean>;
 }
@@ -415,11 +435,11 @@ export interface TeacherActivityResponse {
 // 4. Leaderboard Types
 // ---------------------------------------------------------------------------
 
-export type LeaderboardWindow = "week" | "term";
+export type LeaderboardWindow = "weekly" | "term" | "year";
 export type LeaderboardSortBy =
   | "mastered_nodes"
   | "socratic_recoveries"
-  | "streak_days"
+  | "daily_streak"
   | "xp";
 
 export interface LeaderboardRow {
@@ -431,8 +451,12 @@ export interface LeaderboardRow {
   daily_streak: number;
   streak_days: number;
   xp: number;
+  xp_sa?: string | null;
+  accuracy?: number | null;
+  accuracy_sa?: string | null;
   accuracy_pct?: number | null;
   active_minutes?: number | null;
+  is_current_learner?: boolean;
 }
 
 export interface TeacherLeaderboardResponse {
@@ -463,7 +487,7 @@ export const GRADE_OVERRIDE_STRAND_OPTIONS: {
   { value: "NUMBERS_ALGEBRA", label: "Numbers & Algebra" },
   {
     value: "FUNCTIONS_PATTERNS_CALCULUS",
-    label: "Functions, Patterns & Calculus",
+    label: "Patterns, Functions and Algebra",
   },
   {
     value: "EUCLIDEAN_GEOMETRY_MEASUREMENT",
@@ -597,8 +621,12 @@ export interface CurriculumNodePackResponse {
   title: string;
   grade: number;
   term?: number | null;
+  atp_term?: number | null;
+  atp_unit?: string | null;
+  atp_order?: number | null;
   topic?: string | null;
   macro_strand?: string | null;
+  strand?: string | null;
   kp: number;
   kp_counts?: Record<string, number>;
   seed: number;
@@ -808,9 +836,12 @@ function normaliseMastery(raw: unknown, grade: number): TeacherMasteryResponse {
   ).map((item) => {
     const s = asRecord(item);
     const macro = asString(s.macro_strand ?? s.strand ?? s.id, "CAPS");
+    const strand = asString(s.strand) || null;
+    const rawLabel = asString(s.label ?? s.title ?? s.name, macro);
     return {
       macro_strand: macro,
-      label: asString(s.label ?? s.title ?? s.name, macro),
+      strand: strand ? formatCapsStrandLabel(strand, undefined, grade) : null,
+      label: formatCapsStrandLabel(rawLabel, undefined, grade) || rawLabel,
       exam_paper: asString(s.exam_paper ?? s.paper) || null,
       total_nodes: asNumber(s.total_nodes ?? s.node_count, 0),
       avg_mastery_pct: asNumber(
@@ -855,10 +886,19 @@ function normaliseMastery(raw: unknown, grade: number): TeacherMasteryResponse {
     });
 
     const nodeId = asString(t.node_id);
+    const rawMacroLabel = asString(t.macro_strand_label) || null;
+    const rawStrand = asString(t.strand) || null;
     return {
       node_id: nodeId,
       title: asString(t.title ?? t.topic_title, nodeId),
       macro_strand: asString(t.macro_strand) || null,
+      macro_strand_label: rawMacroLabel
+        ? formatCapsStrandLabel(rawMacroLabel, nodeId, grade)
+        : null,
+      strand: rawStrand ? formatCapsStrandLabel(rawStrand, nodeId, grade) : null,
+      atp_term: asNullableNumber(t.atp_term ?? t.term),
+      atp_unit: asString(t.atp_unit) || null,
+      atp_order: asNullableNumber(t.atp_order),
       exam_paper: asString(t.exam_paper ?? t.paper) || null,
       stuck_learner_count: asNumber(
         t.stuck_learners_count ?? t.stuck_learner_count ?? t.learner_count,
@@ -892,16 +932,33 @@ function normaliseMastery(raw: unknown, grade: number): TeacherMasteryResponse {
         n.unlocked_for_class ??
         topUnlockedSet.has(nodeId)
     );
+    const rawMacroLabel = asString(n.macro_strand_label) || null;
+    const rawStrand = asString(n.strand) || null;
     return {
       node_id: nodeId,
       title: asString(n.title ?? n.topic_title, nodeId),
       topic: asString(n.topic) || null,
       macro_strand: asString(n.macro_strand) || null,
+      macro_strand_label: rawMacroLabel
+        ? formatCapsStrandLabel(rawMacroLabel, nodeId, grade)
+        : null,
+      strand: rawStrand ? formatCapsStrandLabel(rawStrand, nodeId, grade) : null,
       term: asNullableNumber(n.term),
+      atp_term: asNullableNumber(n.atp_term ?? n.term),
+      atp_unit: asString(n.atp_unit) || null,
+      atp_order: asNullableNumber(n.atp_order),
       exam_paper: asString(n.exam_paper ?? n.paper) || null,
       teacher_unlocked: isUnlocked,
     };
   });
+
+  if (nodes.some((n) => n.atp_order !== null && n.atp_order !== undefined)) {
+    nodes.sort((a, b) => {
+      const ao = a.atp_order ?? Number.MAX_SAFE_INTEGER;
+      const bo = b.atp_order ?? Number.MAX_SAFE_INTEGER;
+      return ao - bo;
+    });
+  }
 
   const matrix: MasteryHeatmapRow[] = asArray(
     rec.matrix ?? rec.heatmap ?? rec.learner_rows ?? rec.learners
@@ -1031,7 +1088,8 @@ function normaliseLeaderboard(
   );
   const entries: LeaderboardRow[] = rawEntries.map((item, idx) => {
     const r = asRecord(item);
-    const streakDays = asNumber(r.streak_days ?? r.daily_streak, 0);
+    const streakDays = asNumber(r.daily_streak ?? r.streak_days, 0);
+    const accVal = asNullableNumber(r.accuracy_pct ?? r.accuracy);
     return {
       rank: asNumber(r.rank, idx + 1),
       learner_id: asString(r.learner_id ?? r.id),
@@ -1041,8 +1099,12 @@ function normaliseLeaderboard(
       daily_streak: streakDays,
       streak_days: streakDays,
       xp: asNumber(r.xp ?? r.total_xp ?? r.window_xp, 0),
-      accuracy_pct: asNullableNumber(r.accuracy_pct),
+      xp_sa: asString(r.xp_sa) || null,
+      accuracy: accVal,
+      accuracy_sa: asString(r.accuracy_sa) || null,
+      accuracy_pct: accVal,
       active_minutes: asNullableNumber(r.active_minutes),
+      is_current_learner: Boolean(r.is_current_learner),
     };
   });
 
@@ -1051,7 +1113,7 @@ function normaliseLeaderboard(
   return {
     window: asString(rec.window, window),
     ...(windowDays !== null ? { window_days: windowDays } : {}),
-    sort_by: asString(rec.sort_by, sortBy),
+    sort_by: asString(rec.sort_by ?? rec.rank_by, sortBy),
     grade: asNumber(rec.grade, grade),
     roster_label: asString(rec.roster_label, "Teacher Roster View"),
     entries,
@@ -1407,13 +1469,21 @@ function normaliseNodePack(
     kp_counts = derivedCounts;
   }
 
+  const resolvedGrade = asNumber(rec.grade, 9);
+  const rawStrand = asString(rec.strand) || null;
   return {
     node_id: asString(rec.node_id, nodeId),
     title: asString(rec.title ?? rec.topic_title, nodeId),
-    grade: asNumber(rec.grade, 9),
+    grade: resolvedGrade,
     term: asNullableNumber(rec.term),
+    atp_term: asNullableNumber(rec.atp_term ?? rec.term),
+    atp_unit: asString(rec.atp_unit) || null,
+    atp_order: asNullableNumber(rec.atp_order),
     topic: asString(rec.topic) || null,
     macro_strand: asString(rec.macro_strand) || null,
+    strand: rawStrand
+      ? formatCapsStrandLabel(rawStrand, nodeId, resolvedGrade)
+      : null,
     kp: asNumber(rec.kp ?? rec.cognitive_level, kp),
     kp_counts,
     seed: asNumber(rec.seed, seed),
@@ -1489,8 +1559,9 @@ export async function fetchTeacherLeaderboard(params: {
   grade?: number;
   signal?: AbortSignal;
 } = {}): Promise<TeacherLeaderboardResponse> {
-  const window = params.window ?? "week";
-  const sortBy = params.sort_by ?? "mastered_nodes";
+  const window: LeaderboardWindow = params.window ?? "weekly";
+  const sortBy: LeaderboardSortBy =
+    params.sort_by ?? (window === "weekly" ? "xp" : "mastered_nodes");
   const grade = params.grade ?? 9;
   const qs = new URLSearchParams({
     window,
@@ -1711,10 +1782,11 @@ function normaliseClassUnlocks(
     unlocksByNode[nid] = true;
   }
 
+  // Prefer `topics[]` (all 53 Grade 9 CAPS topics sorted by atp_order), then fallback lists
   const rawList = Array.isArray(raw)
     ? raw
     : asArray(
-        rec.nodes ?? rec.unlocks ?? rec.class_unlocks ?? rec.items
+        rec.topics ?? rec.nodes ?? rec.unlocks ?? rec.class_unlocks ?? rec.items
       );
 
   for (const item of rawList) {
@@ -1737,18 +1809,50 @@ function normaliseClassUnlocks(
         ? Boolean(entry.unlocked)
         : Boolean(unlocksByNode[nid]);
     unlocksByNode[nid] = isUnlocked;
+    const rawStrand = asString(entry.strand) || null;
     if (!seenNodeIds.has(nid)) {
       seenNodeIds.add(nid);
       nodes.push({
         node_id: nid,
         title: asString(entry.title ?? entry.topic_title) || null,
+        grade: asNullableNumber(entry.grade),
         topic: asString(entry.topic) || null,
         macro_strand: asString(entry.macro_strand) || null,
+        strand: rawStrand ? formatCapsStrandLabel(rawStrand, nid, grade) : null,
         term: asNullableNumber(entry.term),
+        atp_term: asNullableNumber(entry.atp_term ?? entry.term),
+        atp_unit: asString(entry.atp_unit) || null,
+        atp_order: asNullableNumber(entry.atp_order),
         teacher_unlocked: isUnlocked,
         unlocked_at: asString(entry.unlocked_at ?? entry.updated_at) || null,
-        unlocked_by: asString(entry.unlocked_by ?? entry.teacher_id) || null,
+        updated_at: asString(entry.updated_at ?? entry.unlocked_at) || null,
+        unlocked_by:
+          asString(entry.unlocked_by ?? entry.unlocked_by_teacher_id ?? entry.teacher_id) ||
+          null,
+        unlocked_by_teacher_id:
+          asString(entry.unlocked_by_teacher_id ?? entry.unlocked_by ?? entry.teacher_id) ||
+          null,
       });
+    }
+  }
+
+  // Merge secondary `unlocks[]` records when `topics[]` was primary
+  if (Array.isArray(rec.topics) && Array.isArray(rec.unlocks)) {
+    for (const item of asArray(rec.unlocks)) {
+      const entry = asRecord(item);
+      const nid = asString(entry.node_id ?? entry.id).trim();
+      if (!nid) continue;
+      const isUnlocked =
+        entry.teacher_unlocked !== undefined
+          ? Boolean(entry.teacher_unlocked)
+          : entry.unlocked !== undefined
+          ? Boolean(entry.unlocked)
+          : true;
+      unlocksByNode[nid] = isUnlocked;
+      const existing = nodes.find((n) => n.node_id === nid);
+      if (existing) {
+        existing.teacher_unlocked = isUnlocked;
+      }
     }
   }
 
@@ -1770,7 +1874,10 @@ function normaliseClassUnlocks(
               asRecord(val).teacher_unlocked ?? asRecord(val).unlocked ?? val
             );
       unlocksByNode[nid] = isUnlocked;
-      if (!seenNodeIds.has(nid)) {
+      const existing = nodes.find((n) => n.node_id === nid);
+      if (existing) {
+        existing.teacher_unlocked = isUnlocked;
+      } else if (!seenNodeIds.has(nid)) {
         seenNodeIds.add(nid);
         nodes.push({ node_id: nid, teacher_unlocked: isUnlocked });
       }
@@ -1778,10 +1885,21 @@ function normaliseClassUnlocks(
   }
 
   for (const nid of explicitUnlockedIds) {
-    if (!seenNodeIds.has(nid)) {
+    const existing = nodes.find((n) => n.node_id === nid);
+    if (existing) {
+      existing.teacher_unlocked = true;
+    } else if (!seenNodeIds.has(nid)) {
       seenNodeIds.add(nid);
       nodes.push({ node_id: nid, teacher_unlocked: true });
     }
+  }
+
+  if (nodes.some((n) => n.atp_order !== null && n.atp_order !== undefined)) {
+    nodes.sort((a, b) => {
+      const ao = a.atp_order ?? Number.MAX_SAFE_INTEGER;
+      const bo = b.atp_order ?? Number.MAX_SAFE_INTEGER;
+      return ao - bo;
+    });
   }
 
   const unlockedNodeIds = Object.entries(unlocksByNode)
@@ -1792,6 +1910,7 @@ function normaliseClassUnlocks(
     grade: asNumber(rec.grade, grade),
     cohort_key: asString(rec.cohort_key, cohortKey),
     unlocked_node_ids: unlockedNodeIds,
+    topics: nodes,
     nodes,
     unlocks_by_node: unlocksByNode,
   };

@@ -4,18 +4,22 @@ import React, { useEffect, useMemo, useState } from "react";
 import type { WorkspaceTheme } from "../notebook/theme";
 import {
   type CompiledBlueprintSummary,
-  formatStrandLabel,
+  resolveBlueprintTerm,
   resolveBlueprintTitle,
+  resolveBlueprintTopic,
 } from "../LearnerDashboard";
 import {
+  type ClassUnlockNodeItem,
   fetchTeacherClassUnlocks,
   fetchTeacherMastery,
   formatSaNumber,
   formatSaPercent,
   type HeatmapCellStatus,
+  type MasteryHeatmapNode,
   type TeacherMasteryResponse,
   updateTeacherClassUnlock,
 } from "../../lib/teacherApi";
+import { formatCapsStrandLabel } from "../../lib/capsStrand";
 
 interface MasteryTabProps {
   grade: number;
@@ -23,6 +27,35 @@ interface MasteryTabProps {
   blueprints: CompiledBlueprintSummary[];
   onOpenLearner: (learnerId: string) => void;
   onOpenPrintStudio: (nodeId: string, kp?: number) => void;
+}
+
+type AtpTermTab = 1 | 2 | 3 | 4 | "FULL_YEAR";
+type UnlockTermFilter = "ALL" | 1 | 2 | 3 | 4;
+
+interface EnrichedNodeItem {
+  node_id: string;
+  title: string;
+  topic: string | null;
+  atp_term: number;
+  atp_unit: string;
+  atp_order: number;
+  macro_strand: string | null;
+  strand_label: string;
+  exam_paper: string;
+  teacher_unlocked: boolean;
+}
+
+interface AtpUnitGroup {
+  unitKey: string;
+  term: number;
+  unitName: string;
+  nodes: EnrichedNodeItem[];
+  classMasteryPct: number;
+  learnersMasteredUnitCount: number;
+  totalLearners: number;
+  stuckLearnersCount: number;
+  hasStuck: boolean;
+  unlockedCount: number;
 }
 
 function inferExamPaper(macroStrand?: string | null, nodeId?: string): string {
@@ -48,6 +81,11 @@ function normaliseCellStatus(status?: HeatmapCellStatus): string {
   const s = (status || "LOCKED").toUpperCase();
   if (s === "REVIEW_DUE") return "DUE_REVIEW";
   return s;
+}
+
+function isMasteredStatus(status?: HeatmapCellStatus): boolean {
+  const norm = normaliseCellStatus(status);
+  return norm === "MASTERED" || norm === "DUE_REVIEW";
 }
 
 function cellLabel(status?: HeatmapCellStatus): string {
@@ -93,18 +131,35 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
 }) => {
   const isSlate = theme === "slate";
   const [data, setData] = useState<TeacherMasteryResponse | null>(null);
+  const [unlockTopics, setUnlockTopics] = useState<ClassUnlockNodeItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Workstream A state: Term-by-Term CAPS ATP Pacing View + secondary Paper filter
+  const [selectedAtpTab, setSelectedAtpTab] = useState<AtpTermTab>(1);
+  const [userPickedAtpTab, setUserPickedAtpTab] = useState<boolean>(false);
   const [paperFilter, setPaperFilter] = useState<"ALL" | "Paper 1" | "Paper 2">(
     "ALL"
   );
-  const [strandFilter, setStrandFilter] = useState<string>("ALL");
+  const [expandedPacingUnits, setExpandedPacingUnits] = useState<
+    Record<string, boolean>
+  >({});
+
+  // Workstream B state: Grouped Class Topic Unlocks
+  const [unlockTermFilter, setUnlockTermFilter] =
+    useState<UnlockTermFilter>("ALL");
   const [unlockSearch, setUnlockSearch] = useState<string>("");
   const [showUnlockedOnly, setShowUnlockedOnly] = useState<boolean>(false);
+  const [expandedUnlockUnits, setExpandedUnlockUnits] = useState<
+    Record<string, boolean>
+  >({});
   const [classUnlocksByNode, setClassUnlocksByNode] = useState<
     Record<string, boolean>
   >({});
   const [unlockSavingByNode, setUnlockSavingByNode] = useState<
+    Record<string, boolean>
+  >({});
+  const [unlockSavingByUnit, setUnlockSavingByUnit] = useState<
     Record<string, boolean>
   >({});
   const [unlockNotice, setUnlockNotice] = useState<{
@@ -145,6 +200,9 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
             )) {
               mergedUnlocks[nid] = Boolean(unlocked);
             }
+            setUnlockTopics(classUnlocksRes.topics ?? classUnlocksRes.nodes ?? []);
+          } else {
+            setUnlockTopics([]);
           }
           setClassUnlocksByNode(mergedUnlocks);
           setData({
@@ -182,6 +240,424 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
     };
   }, [grade, refreshTick]);
 
+  const blueprintById = useMemo(() => {
+    const map: Record<string, CompiledBlueprintSummary> = {};
+    for (const bp of blueprints) {
+      map[bp.node_id] = bp;
+    }
+    return map;
+  }, [blueprints]);
+
+  const masteryNodeById = useMemo(() => {
+    const map: Record<string, MasteryHeatmapNode> = {};
+    for (const n of data?.nodes ?? []) {
+      map[n.node_id] = n;
+    }
+    return map;
+  }, [data]);
+
+  const troubleSpotByNode = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const spot of data?.trouble_spots ?? []) {
+      map[spot.node_id] = Math.max(
+        map[spot.node_id] ?? 0,
+        spot.stuck_learner_count
+      );
+    }
+    return map;
+  }, [data]);
+
+  // Unified ATP-ordered nodes for Mastery Pacing & Heatmap
+  const allMasteryNodes: EnrichedNodeItem[] = useMemo(() => {
+    const sourceNodes: MasteryHeatmapNode[] =
+      data && data.nodes.length > 0
+        ? data.nodes
+        : blueprints.map((bp, idx) => ({
+            node_id: bp.node_id,
+            title: resolveBlueprintTitle(bp),
+            topic: bp.topic,
+            macro_strand: bp.macro_strand,
+            strand: formatCapsStrandLabel(bp.macro_strand, bp.node_id, grade),
+            term: resolveBlueprintTerm(bp),
+            atp_term: bp.atp_term ?? resolveBlueprintTerm(bp),
+            atp_unit: bp.atp_unit ?? resolveBlueprintTopic(bp),
+            atp_order: bp.atp_order ?? idx + 1,
+            exam_paper: inferExamPaper(bp.macro_strand, bp.node_id),
+            teacher_unlocked: Boolean(classUnlocksByNode[bp.node_id]),
+          }));
+
+    return sourceNodes
+      .map((n, idx) => {
+        const bp = blueprintById[n.node_id];
+        const termVal =
+          n.atp_term ??
+          n.term ??
+          bp?.atp_term ??
+          (bp ? resolveBlueprintTerm(bp) : 0);
+        const resolvedTerm = termVal >= 1 && termVal <= 4 ? termVal : 1;
+        const unitName =
+          n.atp_unit?.trim() ||
+          bp?.atp_unit?.trim() ||
+          n.topic?.trim() ||
+          (bp ? resolveBlueprintTopic(bp) : "") ||
+          `Term ${resolvedTerm} Topics`;
+        const strandLabel =
+          formatCapsStrandLabel(
+            n.strand || n.macro_strand_label || n.macro_strand || bp?.macro_strand,
+            n.node_id,
+            grade
+          ) || "CAPS Mathematics";
+        const paper =
+          n.exam_paper || inferExamPaper(strandLabel || n.macro_strand, n.node_id);
+
+        return {
+          node_id: n.node_id,
+          title: n.title || (bp ? resolveBlueprintTitle(bp) : n.node_id),
+          topic: n.topic ?? bp?.topic ?? null,
+          atp_term: resolvedTerm,
+          atp_unit: unitName,
+          atp_order: n.atp_order ?? bp?.atp_order ?? idx + 1,
+          macro_strand: n.macro_strand ?? bp?.macro_strand ?? null,
+          strand_label: strandLabel,
+          exam_paper: paper,
+          teacher_unlocked: Boolean(
+            classUnlocksByNode[n.node_id] ?? n.teacher_unlocked
+          ),
+        };
+      })
+      .sort((a, b) => a.atp_order - b.atp_order);
+  }, [data, blueprints, blueprintById, classUnlocksByNode, grade]);
+
+  // Unified ATP-ordered topics for Class Topic Unlocks (consuming `topics[]` from GET /v1/teacher/class-unlocks)
+  const allUnlockTopicItems: EnrichedNodeItem[] = useMemo(() => {
+    if (unlockTopics.length === 0) {
+      return allMasteryNodes;
+    }
+    return unlockTopics
+      .map((t, idx) => {
+        const bp = blueprintById[t.node_id];
+        const mn = masteryNodeById[t.node_id];
+        const termVal =
+          t.atp_term ??
+          t.term ??
+          mn?.atp_term ??
+          mn?.term ??
+          bp?.atp_term ??
+          (bp ? resolveBlueprintTerm(bp) : 0);
+        const resolvedTerm = termVal >= 1 && termVal <= 4 ? termVal : 1;
+        const unitName =
+          t.atp_unit?.trim() ||
+          mn?.atp_unit?.trim() ||
+          bp?.atp_unit?.trim() ||
+          t.topic?.trim() ||
+          (bp ? resolveBlueprintTopic(bp) : "") ||
+          `Term ${resolvedTerm} Topics`;
+        const strandLabel =
+          formatCapsStrandLabel(
+            t.strand ||
+              t.macro_strand ||
+              mn?.strand ||
+              mn?.macro_strand_label ||
+              bp?.macro_strand,
+            t.node_id,
+            grade
+          ) || "CAPS Mathematics";
+        const paper =
+          mn?.exam_paper || inferExamPaper(strandLabel || t.macro_strand, t.node_id);
+
+        return {
+          node_id: t.node_id,
+          title:
+            t.title?.trim() ||
+            mn?.title ||
+            (bp ? resolveBlueprintTitle(bp) : t.node_id),
+          topic: t.topic ?? mn?.topic ?? bp?.topic ?? null,
+          atp_term: resolvedTerm,
+          atp_unit: unitName,
+          atp_order: t.atp_order ?? mn?.atp_order ?? bp?.atp_order ?? idx + 1,
+          macro_strand: t.macro_strand ?? mn?.macro_strand ?? bp?.macro_strand ?? null,
+          strand_label: strandLabel,
+          exam_paper: paper,
+          teacher_unlocked: Boolean(
+            classUnlocksByNode[t.node_id] ?? t.teacher_unlocked
+          ),
+        };
+      })
+      .sort((a, b) => a.atp_order - b.atp_order);
+  }, [unlockTopics, allMasteryNodes, blueprintById, masteryNodeById, classUnlocksByNode, grade]);
+
+  // Auto-select the active term (the term with the most recent / highest class activity, defaulting to Term 1)
+  const inferredActiveTerm: 1 | 2 | 3 | 4 = useMemo(() => {
+    const matrixRows = data?.matrix ?? [];
+    if (allMasteryNodes.length === 0) return 1;
+    const activityByTerm: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
+    for (const node of allMasteryNodes) {
+      let activeLearners = 0;
+      for (const row of matrixRows) {
+        const st = normaliseCellStatus(row.cells[node.node_id]?.status);
+        if (
+          st === "IN_PROGRESS" ||
+          st === "STRUGGLING" ||
+          st === "MASTERED" ||
+          st === "DUE_REVIEW"
+        ) {
+          activeLearners += 1;
+        }
+      }
+      if (activeLearners > 0) {
+        activityByTerm[node.atp_term] =
+          (activityByTerm[node.atp_term] ?? 0) + activeLearners;
+      }
+    }
+    // Prefer the highest term that has active/in-progress learners, else Term 1
+    for (const t of [4, 3, 2, 1] as const) {
+      if ((activityByTerm[t] ?? 0) > 0) return t;
+    }
+    return 1;
+  }, [data, allMasteryNodes]);
+
+  const effectiveAtpTab: AtpTermTab = userPickedAtpTab
+    ? selectedAtpTab
+    : inferredActiveTerm;
+
+  // Per-node class mastery metrics from `data.matrix`
+  const nodeStatsById = useMemo(() => {
+    const matrixRows = data?.matrix ?? [];
+    const totalLearners = matrixRows.length;
+    const stats: Record<
+      string,
+      {
+        masteredCount: number;
+        strugglingCount: number;
+        inProgressCount: number;
+        masteryPct: number;
+        stuckCount: number;
+      }
+    > = {};
+
+    for (const node of allMasteryNodes) {
+      let masteredCount = 0;
+      let strugglingCount = 0;
+      let inProgressCount = 0;
+
+      for (const row of matrixRows) {
+        const st = normaliseCellStatus(row.cells[node.node_id]?.status);
+        if (st === "MASTERED" || st === "DUE_REVIEW") {
+          masteredCount += 1;
+        } else if (st === "STRUGGLING") {
+          strugglingCount += 1;
+        } else if (st === "IN_PROGRESS") {
+          inProgressCount += 1;
+        }
+      }
+
+      const stuckCount = Math.max(
+        troubleSpotByNode[node.node_id] ?? 0,
+        strugglingCount
+      );
+      const masteryPct =
+        totalLearners > 0
+          ? Math.round((masteredCount / totalLearners) * 100)
+          : 0;
+
+      stats[node.node_id] = {
+        masteredCount,
+        strugglingCount,
+        inProgressCount,
+        masteryPct,
+        stuckCount,
+      };
+    }
+
+    return stats;
+  }, [data, allMasteryNodes, troubleSpotByNode]);
+
+  // Filtered nodes for the active Term tab + secondary Paper 1/2 filter
+  const pacingFilteredNodes = useMemo(() => {
+    return allMasteryNodes.filter((n) => {
+      if (effectiveAtpTab !== "FULL_YEAR" && n.atp_term !== effectiveAtpTab) {
+        return false;
+      }
+      if (paperFilter !== "ALL" && n.exam_paper !== paperFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [allMasteryNodes, effectiveAtpTab, paperFilter]);
+
+  // Group pacing nodes into horizontal CAPS Unit Progress Rows in exact atp_order
+  const pacingUnitGroups: AtpUnitGroup[] = useMemo(() => {
+    const matrixRows = data?.matrix ?? [];
+    const totalLearners = matrixRows.length;
+    const groups: AtpUnitGroup[] = [];
+    const byKey = new Map<string, EnrichedNodeItem[]>();
+    const metaByKey = new Map<string, { term: number; unitName: string }>();
+
+    for (const node of pacingFilteredNodes) {
+      const key = `T${node.atp_term}__${node.atp_unit}`;
+      let list = byKey.get(key);
+      if (!list) {
+        list = [];
+        byKey.set(key, list);
+        metaByKey.set(key, { term: node.atp_term, unitName: node.atp_unit });
+      }
+      list.push(node);
+    }
+
+    for (const [unitKey, nodes] of byKey.entries()) {
+      const meta = metaByKey.get(unitKey)!;
+      const totalCells = totalLearners * nodes.length;
+      let masteredCells = 0;
+      let learnersMasteredUnitCount = 0;
+
+      if (totalLearners > 0 && nodes.length > 0) {
+        for (const row of matrixRows) {
+          let learnerMasteredAll = true;
+          for (const n of nodes) {
+            if (isMasteredStatus(row.cells[n.node_id]?.status)) {
+              masteredCells += 1;
+            } else {
+              learnerMasteredAll = false;
+            }
+          }
+          if (learnerMasteredAll) {
+            learnersMasteredUnitCount += 1;
+          }
+        }
+      }
+
+      const classMasteryPct =
+        totalCells > 0 ? Math.round((masteredCells / totalCells) * 100) : 0;
+
+      const stuckLearnersCount = nodes.reduce(
+        (sum, n) => sum + (nodeStatsById[n.node_id]?.stuckCount ?? 0),
+        0
+      );
+      const unlockedCount = nodes.filter((n) => n.teacher_unlocked).length;
+
+      groups.push({
+        unitKey,
+        term: meta.term,
+        unitName: meta.unitName,
+        nodes,
+        classMasteryPct,
+        learnersMasteredUnitCount,
+        totalLearners,
+        stuckLearnersCount,
+        hasStuck: stuckLearnersCount > 0,
+        unlockedCount,
+      });
+    }
+
+    return groups;
+  }, [pacingFilteredNodes, data, nodeStatsById]);
+
+  const filteredTroubleSpots = useMemo(() => {
+    return (data?.trouble_spots ?? []).filter((t) => {
+      const bp = blueprintById[t.node_id];
+      const mn = masteryNodeById[t.node_id];
+      const termVal =
+        t.atp_term ??
+        mn?.atp_term ??
+        mn?.term ??
+        (bp ? resolveBlueprintTerm(bp) : 1);
+      if (effectiveAtpTab !== "FULL_YEAR" && termVal !== effectiveAtpTab) {
+        return false;
+      }
+      const strand =
+        t.strand || t.macro_strand_label || t.macro_strand || bp?.macro_strand || "";
+      const paper = t.exam_paper || inferExamPaper(strand, t.node_id);
+      if (paperFilter !== "ALL" && paper !== paperFilter) return false;
+      return true;
+    });
+  }, [data, blueprintById, masteryNodeById, effectiveAtpTab, paperFilter]);
+
+  // Workstream B: Grouped Class Topic Unlocks filtering & unit accordions
+  const totalUnlockedCount = useMemo(
+    () => allUnlockTopicItems.filter((n) => n.teacher_unlocked).length,
+    [allUnlockTopicItems]
+  );
+
+  const unlockUnitGroups = useMemo(() => {
+    const query = unlockSearch.trim().toLowerCase();
+    const filtered = allUnlockTopicItems.filter((n) => {
+      if (unlockTermFilter !== "ALL" && n.atp_term !== unlockTermFilter) {
+        return false;
+      }
+      if (showUnlockedOnly && !n.teacher_unlocked) return false;
+      if (!query) return true;
+      return (
+        n.title.toLowerCase().includes(query) ||
+        n.node_id.toLowerCase().includes(query) ||
+        n.atp_unit.toLowerCase().includes(query) ||
+        (n.topic || "").toLowerCase().includes(query) ||
+        n.strand_label.toLowerCase().includes(query)
+      );
+    });
+
+    const byKey = new Map<
+      string,
+      {
+        unitKey: string;
+        term: number;
+        unitName: string;
+        nodes: EnrichedNodeItem[];
+      }
+    >();
+
+    for (const node of filtered) {
+      const unitKey = `T${node.atp_term}__${node.atp_unit}`;
+      let group = byKey.get(unitKey);
+      if (!group) {
+        group = {
+          unitKey,
+          term: node.atp_term,
+          unitName: node.atp_unit,
+          nodes: [],
+        };
+        byKey.set(unitKey, group);
+      }
+      group.nodes.push(node);
+    }
+
+    return Array.from(byKey.values());
+  }, [allUnlockTopicItems, unlockTermFilter, showUnlockedOnly, unlockSearch]);
+
+  // All nodes in a unit (ignoring Unlocked Only/search) for accurate unit-level Unlock/Lock toggle
+  const fullNodesByUnlockUnitKey = useMemo(() => {
+    const map = new Map<string, EnrichedNodeItem[]>();
+    for (const node of allUnlockTopicItems) {
+      const unitKey = `T${node.atp_term}__${node.atp_unit}`;
+      const list = map.get(unitKey);
+      if (list) list.push(node);
+      else map.set(unitKey, [node]);
+    }
+    return map;
+  }, [allUnlockTopicItems]);
+
+  const applyUnlockStateLocally = (updates: Record<string, boolean>) => {
+    setClassUnlocksByNode((prev) => ({ ...prev, ...updates }));
+    setUnlockTopics((prev) =>
+      prev.map((t) =>
+        t.node_id in updates
+          ? { ...t, teacher_unlocked: updates[t.node_id] }
+          : t
+      )
+    );
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            nodes: prev.nodes.map((n) =>
+              n.node_id in updates
+                ? { ...n, teacher_unlocked: updates[n.node_id] }
+                : n
+            ),
+          }
+        : prev
+    );
+  };
+
   const handleToggleClassUnlock = async (
     nodeId: string,
     nodeTitle: string,
@@ -192,19 +668,7 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
 
     setUnlockSavingByNode((prev) => ({ ...prev, [nodeId]: true }));
     setUnlockNotice(null);
-    setClassUnlocksByNode((prev) => ({ ...prev, [nodeId]: nextUnlocked }));
-    setData((prev) =>
-      prev
-        ? {
-            ...prev,
-            nodes: prev.nodes.map((n) =>
-              n.node_id === nodeId
-                ? { ...n, teacher_unlocked: nextUnlocked }
-                : n
-            ),
-          }
-        : prev
-    );
+    applyUnlockStateLocally({ [nodeId]: nextUnlocked });
 
     try {
       const res = await updateTeacherClassUnlock({
@@ -214,19 +678,7 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
         cohortKey,
       });
       const confirmed = Boolean(res.teacher_unlocked);
-      setClassUnlocksByNode((prev) => ({ ...prev, [nodeId]: confirmed }));
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              nodes: prev.nodes.map((n) =>
-                n.node_id === nodeId
-                  ? { ...n, teacher_unlocked: confirmed }
-                  : n
-              ),
-            }
-          : prev
-      );
+      applyUnlockStateLocally({ [nodeId]: confirmed });
       setUnlockNotice({
         type: "success",
         message:
@@ -236,19 +688,7 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
             : `${nodeTitle} has returned to standard prerequisite order for Grade ${grade}.`),
       });
     } catch (err) {
-      setClassUnlocksByNode((prev) => ({ ...prev, [nodeId]: prevUnlocked }));
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              nodes: prev.nodes.map((n) =>
-                n.node_id === nodeId
-                  ? { ...n, teacher_unlocked: prevUnlocked }
-                  : n
-              ),
-            }
-          : prev
-      );
+      applyUnlockStateLocally({ [nodeId]: prevUnlocked });
       setUnlockNotice({
         type: "error",
         message:
@@ -261,96 +701,90 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
     }
   };
 
-  const blueprintById = useMemo(() => {
-    const map: Record<string, CompiledBlueprintSummary> = {};
-    for (const bp of blueprints) {
-      map[bp.node_id] = bp;
-    }
-    return map;
-  }, [blueprints]);
+  const handleToggleUnitUnlock = async (
+    unitKey: string,
+    unitName: string,
+    unitNodes: EnrichedNodeItem[],
+    targetUnlocked: boolean
+  ) => {
+    if (unlockSavingByUnit[unitKey]) return;
+    const nodesToChange = unitNodes.filter(
+      (n) => Boolean(classUnlocksByNode[n.node_id] ?? n.teacher_unlocked) !== targetUnlocked
+    );
+    if (nodesToChange.length === 0) return;
 
-  const strandOptions = useMemo(() => {
-    const set = new Map<string, string>();
-    for (const s of data?.strands ?? []) {
-      const label = formatStrandLabel(s.label || s.macro_strand);
-      if (label) set.set(s.macro_strand, label);
-    }
-    for (const n of data?.nodes ?? []) {
-      if (n.macro_strand && !set.has(n.macro_strand)) {
-        set.set(n.macro_strand, formatStrandLabel(n.macro_strand, n.node_id));
-      }
-    }
-    return Array.from(set.entries()).map(([key, label]) => ({ key, label }));
-  }, [data]);
-
-  const filteredStrands = useMemo(() => {
-    return (data?.strands ?? []).filter((s) => {
-      const paper = s.exam_paper || inferExamPaper(s.macro_strand);
-      if (paperFilter !== "ALL" && paper !== paperFilter) return false;
-      if (strandFilter !== "ALL" && s.macro_strand !== strandFilter) return false;
-      return true;
-    });
-  }, [data, paperFilter, strandFilter]);
-
-  const filteredTroubleSpots = useMemo(() => {
-    return (data?.trouble_spots ?? []).filter((t) => {
-      const bp = blueprintById[t.node_id];
-      const strand = t.macro_strand || bp?.macro_strand || "";
-      const paper = t.exam_paper || inferExamPaper(strand, t.node_id);
-      if (paperFilter !== "ALL" && paper !== paperFilter) return false;
-      if (strandFilter !== "ALL" && strand !== strandFilter) return false;
-      return true;
-    });
-  }, [data, blueprintById, paperFilter, strandFilter]);
-
-  const filteredNodes = useMemo(() => {
-    const sourceNodes =
-      data && data.nodes.length > 0
-        ? data.nodes
-        : blueprints.map((bp) => ({
-            node_id: bp.node_id,
-            title: resolveBlueprintTitle(bp),
-            topic: bp.topic,
-            macro_strand: bp.macro_strand,
-            term: bp.term,
-            exam_paper: inferExamPaper(bp.macro_strand, bp.node_id),
-            teacher_unlocked: Boolean(classUnlocksByNode[bp.node_id]),
-          }));
-
-    return sourceNodes
-      .map((n) => ({
-        ...n,
-        teacher_unlocked: Boolean(
-          classUnlocksByNode[n.node_id] ?? n.teacher_unlocked
-        ),
-      }))
-      .filter((n) => {
-        const bp = blueprintById[n.node_id];
-        const strand = n.macro_strand || bp?.macro_strand || "";
-        const paper = n.exam_paper || inferExamPaper(strand, n.node_id);
-        if (paperFilter !== "ALL" && paper !== paperFilter) return false;
-        if (strandFilter !== "ALL" && strand !== strandFilter) return false;
-        return true;
-      });
-  }, [data, blueprints, blueprintById, classUnlocksByNode, paperFilter, strandFilter]);
-
-  const unlockedNodesCount = useMemo(
-    () => filteredNodes.filter((n) => n.teacher_unlocked).length,
-    [filteredNodes]
-  );
-
-  const visibleUnlockNodes = useMemo(() => {
-    const query = unlockSearch.trim().toLowerCase();
-    return filteredNodes.filter((n) => {
-      if (showUnlockedOnly && !n.teacher_unlocked) return false;
-      if (!query) return true;
-      return (
-        n.title.toLowerCase().includes(query) ||
-        n.node_id.toLowerCase().includes(query) ||
-        (n.topic || "").toLowerCase().includes(query)
+    setUnlockSavingByUnit((prev) => ({ ...prev, [unitKey]: true }));
+    setUnlockNotice(null);
+    const savingPatch: Record<string, boolean> = {};
+    const optimisticPatch: Record<string, boolean> = {};
+    const prevPatch: Record<string, boolean> = {};
+    for (const n of nodesToChange) {
+      savingPatch[n.node_id] = true;
+      optimisticPatch[n.node_id] = targetUnlocked;
+      prevPatch[n.node_id] = Boolean(
+        classUnlocksByNode[n.node_id] ?? n.teacher_unlocked
       );
-    });
-  }, [filteredNodes, showUnlockedOnly, unlockSearch]);
+    }
+    setUnlockSavingByNode((prev) => ({ ...prev, ...savingPatch }));
+    applyUnlockStateLocally(optimisticPatch);
+
+    try {
+      const results = await Promise.allSettled(
+        nodesToChange.map((n) =>
+          updateTeacherClassUnlock({
+            nodeId: n.node_id,
+            unlocked: targetUnlocked,
+            grade,
+            cohortKey,
+          })
+        )
+      );
+
+      const confirmedPatch: Record<string, boolean> = {};
+      let failedCount = 0;
+
+      results.forEach((result, idx) => {
+        const node = nodesToChange[idx];
+        if (result.status === "fulfilled") {
+          confirmedPatch[node.node_id] = Boolean(result.value.teacher_unlocked);
+        } else {
+          failedCount += 1;
+          confirmedPatch[node.node_id] = prevPatch[node.node_id];
+        }
+      });
+
+      applyUnlockStateLocally(confirmedPatch);
+
+      if (failedCount === 0) {
+        setUnlockNotice({
+          type: "success",
+          message: targetUnlocked
+            ? `Unlocked ${formatSaNumber(nodesToChange.length)} topic${
+                nodesToChange.length === 1 ? "" : "s"
+              } in "${unitName}" for Grade ${grade}.`
+            : `Returned ${formatSaNumber(nodesToChange.length)} topic${
+                nodesToChange.length === 1 ? "" : "s"
+              } in "${unitName}" to standard prerequisite order.`,
+        });
+      } else {
+        setUnlockNotice({
+          type: "error",
+          message: `Updated ${formatSaNumber(
+            nodesToChange.length - failedCount
+          )} of ${formatSaNumber(
+            nodesToChange.length
+          )} topics in "${unitName}". Please try again for the remaining topics.`,
+        });
+      }
+    } finally {
+      const clearSaving: Record<string, boolean> = {};
+      for (const n of nodesToChange) {
+        clearSaving[n.node_id] = false;
+      }
+      setUnlockSavingByNode((prev) => ({ ...prev, ...clearSaving }));
+      setUnlockSavingByUnit((prev) => ({ ...prev, [unitKey]: false }));
+    }
+  };
 
   const cardSurface = isSlate
     ? "border-slate-700 bg-slate-900 text-slate-100"
@@ -391,7 +825,8 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
       <div
         className={`rounded-2xl border p-10 text-center text-sm ${cardSurface} ${mutedText}`}
       >
-        Loading Grade {grade} CAPS mastery matrix and trouble spots...
+        Loading Grade {grade} CAPS ATP pacing roadmap, class unlocks, and trouble
+        spots...
       </div>
     );
   }
@@ -418,135 +853,330 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
     );
   }
 
+  const autoExpandUnlocks =
+    unlockSearch.trim().length > 0 || showUnlockedOnly;
+
   return (
     <div className="space-y-5">
-      {/* Strand & Exam Paper Filter Bar */}
-      <div
-        className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-4 shadow-2xs ${cardSurface}`}
-      >
-        <div className="flex flex-wrap items-center gap-2">
-          <span className={`text-xs font-semibold ${mutedText}`}>
-            Exam Paper:
-          </span>
-          {(["ALL", "Paper 1", "Paper 2"] as const).map((paper) => (
-            <button
-              key={paper}
-              type="button"
-              onClick={() => setPaperFilter(paper)}
-              className={`rounded-full border px-3 py-1 text-xs font-semibold transition cursor-pointer ${
-                paperFilter === paper
-                  ? "border-indigo-500 bg-indigo-600 text-white"
-                  : isSlate
-                  ? "border-slate-700 bg-slate-800 text-slate-300 hover:border-indigo-400"
-                  : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-indigo-50"
-              }`}
-            >
-              {paper === "ALL" ? "All Papers" : paper}
-            </button>
-          ))}
-        </div>
-
-        <label className="flex items-center gap-2 text-xs font-semibold">
-          <span className={mutedText}>CAPS Strand:</span>
-          <select
-            value={strandFilter}
-            onChange={(e) => setStrandFilter(e.target.value)}
-            className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium focus:border-indigo-500 focus:outline-hidden ${
-              isSlate
-                ? "border-slate-700 bg-slate-800 text-slate-100"
-                : "border-slate-300 bg-white text-slate-900"
-            }`}
-          >
-            <option value="ALL">All CAPS Strands</option>
-            {strandOptions.map((opt) => (
-              <option key={opt.key} value={opt.key}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
-
-      {/* CAPS Strand Progress Bars (ATP Pacing Overview) */}
+      {/* Workstream A: Term-by-Term CAPS ATP Pacing View */}
       <section
-        aria-label="CAPS Strand Progress"
-        className={`rounded-2xl border p-4 sm:p-5 shadow-2xs space-y-3.5 ${cardSurface}`}
+        aria-label="CAPS ATP Pacing Roadmap"
+        className={`rounded-2xl border p-4 sm:p-5 shadow-2xs space-y-4 ${cardSurface}`}
       >
-        <div>
-          <h2 className="text-base font-bold">
-            CAPS Strand Progress (ATP Pacing Overview)
-          </h2>
-          <p className={`text-xs ${mutedText}`}>
-            Class-wide mastery percentage across Grade {grade} CAPS strands
-          </p>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold">
+              Grade {grade} CAPS ATP Pacing Roadmap
+            </h2>
+            <p className={`text-xs ${mutedText}`}>
+              Term-by-term unit mastery in exact CAPS ATP sequence. Select any
+              unit to inspect individual topics.
+            </p>
+          </div>
+
+          {/* Secondary Revision Filter: Paper 1 / Paper 2 */}
+          <div
+            className="flex flex-wrap items-center gap-1.5"
+            role="group"
+            aria-label="Revision exam paper filter"
+          >
+            <span className={`text-[11px] font-semibold mr-0.5 ${mutedText}`}>
+              Revision Filter:
+            </span>
+            {(["ALL", "Paper 1", "Paper 2"] as const).map((paper) => (
+              <button
+                key={paper}
+                type="button"
+                onClick={() => setPaperFilter(paper)}
+                className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                  paperFilter === paper
+                    ? "border-indigo-500 bg-indigo-600 text-white"
+                    : isSlate
+                    ? "border-slate-700 bg-slate-800 text-slate-300 hover:border-indigo-400"
+                    : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-indigo-50"
+                }`}
+              >
+                {paper === "ALL" ? "All Papers" : paper}
+              </button>
+            ))}
+          </div>
         </div>
 
-        {filteredStrands.length === 0 ? (
-          <p className={`text-xs ${mutedText}`}>
-            No strand pacing records match the selected filters.
-          </p>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-            {filteredStrands.map((strand) => {
-              const pct = Math.min(100, Math.max(0, strand.avg_mastery_pct));
-              const paper =
-                strand.exam_paper || inferExamPaper(strand.macro_strand);
-              return (
-                <div
-                  key={strand.macro_strand}
-                  className={`rounded-xl border p-3.5 space-y-2 ${
-                    isSlate
-                      ? "border-slate-700 bg-slate-800/60"
-                      : "border-slate-200 bg-slate-50/70"
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <p className="text-sm font-bold">
-                        {formatStrandLabel(strand.label || strand.macro_strand)}
-                      </p>
-                      <p className={`text-[11px] ${mutedText}`}>
-                        {paper} · {formatSaNumber(strand.total_nodes)} CAPS
-                        topic{strand.total_nodes === 1 ? "" : "s"}
-                      </p>
-                    </div>
-                    <span className="text-sm font-bold text-indigo-600 dark:text-indigo-400 tabular-nums">
-                      {formatSaPercent(pct, 0)}
-                    </span>
-                  </div>
-                  <div
-                    className={`relative h-2.5 w-full rounded-full overflow-hidden ${
-                      isSlate ? "bg-slate-700" : "bg-slate-200"
+        {/* Term Tabs: Term 1 | Term 2 | Term 3 | Term 4 | Full Year */}
+        <div
+          role="tablist"
+          aria-label="CAPS ATP Term tabs"
+          className={`flex flex-wrap items-center gap-1 rounded-xl border p-1 ${
+            isSlate
+              ? "border-slate-700 bg-slate-800/80"
+              : "border-slate-200 bg-slate-100/90"
+          }`}
+        >
+          {(
+            [
+              { id: 1 as const, label: "Term 1" },
+              { id: 2 as const, label: "Term 2" },
+              { id: 3 as const, label: "Term 3" },
+              { id: 4 as const, label: "Term 4" },
+              { id: "FULL_YEAR" as const, label: "Full Year" },
+            ] as const
+          ).map((tab) => {
+            const active = effectiveAtpTab === tab.id;
+            const termCount =
+              tab.id === "FULL_YEAR"
+                ? allMasteryNodes.length
+                : allMasteryNodes.filter((n) => n.atp_term === tab.id).length;
+            return (
+              <button
+                key={String(tab.id)}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => {
+                  setSelectedAtpTab(tab.id);
+                  setUserPickedAtpTab(true);
+                }}
+                className={`flex-1 min-w-[78px] rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                  active
+                    ? "bg-indigo-600 text-white shadow-2xs"
+                    : isSlate
+                    ? "text-slate-300 hover:bg-slate-800 hover:text-white"
+                    : "text-slate-600 hover:bg-white hover:text-slate-900"
+                }`}
+              >
+                {tab.label}
+                {termCount > 0 && (
+                  <span
+                    className={`ml-1.5 text-[10px] font-bold ${
+                      active ? "text-indigo-100" : "opacity-65"
                     }`}
                   >
-                    <div
-                      className="h-full rounded-full bg-indigo-600 transition-all"
-                      style={{ width: `${pct}%` }}
-                    />
-                    {strand.expected_atp_pct !== null &&
-                      strand.expected_atp_pct !== undefined && (
+                    ({termCount})
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Compact Horizontal CAPS Unit Progress Rows */}
+        {pacingUnitGroups.length === 0 ? (
+          <div
+            className={`rounded-xl border border-dashed p-6 text-center text-xs ${
+              isSlate
+                ? "border-slate-700 text-slate-400"
+                : "border-slate-200 text-slate-500"
+            }`}
+          >
+            No CAPS units match the selected term and paper filter.
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {pacingUnitGroups.map((unit) => {
+              const isExpanded = Boolean(expandedPacingUnits[unit.unitKey]);
+              const pct = Math.min(100, Math.max(0, unit.classMasteryPct));
+
+              return (
+                <div
+                  key={unit.unitKey}
+                  data-testid={`atp-unit-row-${unit.unitKey}`}
+                  className={`rounded-xl border transition ${
+                    isSlate
+                      ? "border-slate-700/90 bg-slate-800/45"
+                      : "border-slate-200 bg-slate-50/60"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    aria-expanded={isExpanded}
+                    onClick={() =>
+                      setExpandedPacingUnits((prev) => ({
+                        ...prev,
+                        [unit.unitKey]: !prev[unit.unitKey],
+                      }))
+                    }
+                    className="w-full px-3.5 py-3 text-left flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-4 cursor-pointer"
+                  >
+                    {/* Left: Chevron + Unit Name + Topic Count + Badges */}
+                    <div className="min-w-0 flex-1 flex items-start sm:items-center gap-2.5">
+                      <span
+                        aria-hidden="true"
+                        className={`mt-0.5 sm:mt-0 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[11px] font-bold transition-transform ${
+                          isSlate
+                            ? "bg-slate-800 text-slate-300"
+                            : "bg-white border border-slate-200 text-slate-600"
+                        } ${isExpanded ? "rotate-90" : ""}`}
+                      >
+                        ▸
+                      </span>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {effectiveAtpTab === "FULL_YEAR" && (
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                isSlate
+                                  ? "bg-slate-700 text-slate-200"
+                                  : "bg-slate-200/80 text-slate-700"
+                              }`}
+                            >
+                              T{unit.term}
+                            </span>
+                          )}
+                          <span className="text-sm font-bold leading-snug">
+                            {unit.unitName}
+                          </span>
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                              isSlate
+                                ? "border-slate-700 bg-slate-900 text-slate-300"
+                                : "border-slate-200 bg-white text-slate-600"
+                            }`}
+                          >
+                            {formatSaNumber(unit.nodes.length)} topic
+                            {unit.nodes.length === 1 ? "" : "s"}
+                          </span>
+                          {unit.hasStuck && (
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                                isSlate
+                                  ? "border-rose-700 bg-rose-950/70 text-rose-200"
+                                  : "border-rose-300 bg-rose-50 text-rose-800"
+                              }`}
+                            >
+                              Stuck
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Right: Progress bar + Mastery % + Learners mastered */}
+                    <div className="flex items-center gap-3 pl-7 sm:pl-0 sm:w-80 shrink-0">
+                      <div className="flex-1 min-w-[90px] space-y-1">
                         <div
-                          title={`ATP pacing target: ${formatSaPercent(
-                            strand.expected_atp_pct,
-                            0
-                          )}`}
-                          className="absolute top-0 bottom-0 w-0.5 bg-amber-500"
-                          style={{
-                            left: `${Math.min(
-                              100,
-                              Math.max(0, strand.expected_atp_pct)
-                            )}%`,
-                          }}
-                        />
-                      )}
-                  </div>
-                  {strand.expected_atp_pct !== null &&
-                    strand.expected_atp_pct !== undefined && (
-                      <p className={`text-[11px] ${mutedText}`}>
-                        ATP pacing marker:{" "}
-                        {formatSaPercent(strand.expected_atp_pct, 0)}
-                      </p>
-                    )}
+                          className={`h-2 w-full rounded-full overflow-hidden ${
+                            isSlate ? "bg-slate-700" : "bg-slate-200"
+                          }`}
+                        >
+                          <div
+                            className={`h-full rounded-full transition-all ${
+                              pct >= 80
+                                ? "bg-emerald-500"
+                                : pct > 0
+                                ? "bg-indigo-600"
+                                : "bg-transparent"
+                            }`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      <span className="w-10 text-right text-xs font-bold tabular-nums text-indigo-600 dark:text-indigo-400">
+                        {formatSaPercent(pct, 0)}
+                      </span>
+
+                      <span
+                        className={`w-28 text-right text-[11px] font-medium tabular-nums ${mutedText}`}
+                        title="Learners who have mastered every topic in this unit"
+                      >
+                        {formatSaNumber(unit.learnersMasteredUnitCount)}/
+                        {formatSaNumber(unit.totalLearners)} mastered
+                      </span>
+                    </div>
+                  </button>
+
+                  {/* Expanded Accordion: Individual Nodes in atp_order */}
+                  {isExpanded && (
+                    <div
+                      className={`border-t px-3.5 py-2.5 divide-y ${
+                        isSlate
+                          ? "border-slate-700/80 divide-slate-800"
+                          : "border-slate-200 divide-slate-200/70"
+                      }`}
+                    >
+                      {unit.nodes.map((node) => {
+                        const ns = nodeStatsById[node.node_id];
+                        const totalLearners = data?.matrix.length ?? 0;
+                        const masteredCount = ns?.masteredCount ?? 0;
+                        const nodePct = ns?.masteryPct ?? 0;
+                        const stuckCount = ns?.stuckCount ?? 0;
+
+                        return (
+                          <div
+                            key={node.node_id}
+                            className="py-2 first:pt-1 last:pb-1 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                    isSlate
+                                      ? "bg-slate-900 text-slate-400"
+                                      : "bg-white border border-slate-200 text-slate-500"
+                                  }`}
+                                >
+                                  #{node.atp_order}
+                                </span>
+                                <span className="text-xs sm:text-sm font-semibold">
+                                  {node.title}
+                                </span>
+                                {node.teacher_unlocked && (
+                                  <span
+                                    className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                      isSlate
+                                        ? "border-indigo-700 bg-indigo-950/70 text-indigo-200"
+                                        : "border-indigo-200 bg-indigo-50 text-indigo-800"
+                                    }`}
+                                  >
+                                    Unlocked for Class
+                                  </span>
+                                )}
+                                {stuckCount > 0 && (
+                                  <span
+                                    className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                                      isSlate
+                                        ? "border-rose-700 bg-rose-950 text-rose-200"
+                                        : "border-rose-300 bg-rose-50 text-rose-800"
+                                    }`}
+                                  >
+                                    {formatSaNumber(stuckCount)} stuck
+                                  </span>
+                                )}
+                              </div>
+                              <p className={`text-[11px] ${mutedText}`}>
+                                {node.strand_label} · {node.exam_paper} ·{" "}
+                                <span className="font-mono">{node.node_id}</span>
+                              </p>
+                            </div>
+
+                            <div className="flex items-center gap-3 shrink-0">
+                              <div className="text-right tabular-nums">
+                                <span className="text-xs font-bold">
+                                  {formatSaPercent(nodePct, 0)}
+                                </span>
+                                <span className={`ml-1.5 text-[11px] ${mutedText}`}>
+                                  ({formatSaNumber(masteredCount)}/
+                                  {formatSaNumber(totalLearners)})
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => onOpenPrintStudio(node.node_id, 1)}
+                                className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                                  isSlate
+                                    ? "border-slate-600 bg-slate-900 text-indigo-300 hover:border-indigo-400"
+                                    : "border-slate-300 bg-white text-indigo-700 hover:bg-indigo-50"
+                                }`}
+                              >
+                                Print Studio
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -589,125 +1219,139 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
                 : "border-slate-200 text-slate-500"
             }`}
           >
-            No active trouble spots in this strand filter.
+            No active trouble spots in this term and paper filter.
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-            {filteredTroubleSpots.map((spot) => (
-              <div
-                key={spot.node_id}
-                className={`rounded-xl border p-4 space-y-3 ${
-                  isSlate
-                    ? "border-rose-800/70 bg-rose-950/20"
-                    : "border-rose-200 bg-rose-50/35"
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span
-                        className={`rounded-full border px-2 py-0.5 text-[11px] font-bold ${
-                          isSlate
-                            ? "border-rose-700 bg-rose-950 text-rose-200"
-                            : "border-rose-300 bg-rose-100 text-rose-900"
-                        }`}
-                      >
-                        {formatSaNumber(spot.stuck_learner_count)} stuck learner
-                        {spot.stuck_learner_count === 1 ? "" : "s"}
-                      </span>
-                      {spot.accuracy_pct !== null && (
-                        <span className={`text-xs font-semibold ${mutedText}`}>
-                          Accuracy: {formatSaPercent(spot.accuracy_pct, 0)}
-                        </span>
-                      )}
-                      <span className="font-mono text-[11px] opacity-70">
-                        {spot.node_id}
-                      </span>
-                    </div>
-                    <h3 className="mt-1 text-sm font-bold leading-snug">
-                      {spot.title}
-                    </h3>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onOpenPrintStudio(spot.node_id, spot.recommended_kp ?? 1)
-                    }
-                    className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white transition hover:bg-indigo-500 cursor-pointer"
-                  >
-                    Board Reteach
-                  </button>
-                </div>
-
-                {/* Common wrong answers */}
-                {spot.common_wrong_answers.length > 0 && (
-                  <div className="space-y-1.5">
-                    <p className={`text-[11px] font-semibold ${mutedText}`}>
-                      Most common wrong answers:
-                    </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {spot.common_wrong_answers.slice(0, 5).map((wa, idx) => (
+            {filteredTroubleSpots.map((spot) => {
+              const spotStrand = formatCapsStrandLabel(
+                spot.strand || spot.macro_strand_label || spot.macro_strand,
+                spot.node_id,
+                grade
+              );
+              return (
+                <div
+                  key={spot.node_id}
+                  className={`rounded-xl border p-4 space-y-3 ${
+                    isSlate
+                      ? "border-rose-800/70 bg-rose-950/20"
+                      : "border-rose-200 bg-rose-50/35"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span
-                          key={`${spot.node_id}-wa-${idx}`}
-                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
+                          className={`rounded-full border px-2 py-0.5 text-[11px] font-bold ${
                             isSlate
-                              ? "border-slate-700 bg-slate-900 text-amber-200"
-                              : "border-amber-200 bg-white text-slate-900"
+                              ? "border-rose-700 bg-rose-950 text-rose-200"
+                              : "border-rose-300 bg-rose-100 text-rose-900"
                           }`}
                         >
-                          <code className="font-mono font-semibold">
-                            {wa.raw_input}
-                          </code>
+                          {formatSaNumber(spot.stuck_learner_count)} stuck learner
+                          {spot.stuck_learner_count === 1 ? "" : "s"}
+                        </span>
+                        {spot.accuracy_pct !== null && (
+                          <span className={`text-xs font-semibold ${mutedText}`}>
+                            Accuracy: {formatSaPercent(spot.accuracy_pct, 0)}
+                          </span>
+                        )}
+                        <span className="font-mono text-[11px] opacity-70">
+                          {spot.node_id}
+                        </span>
+                      </div>
+                      <h3 className="mt-1 text-sm font-bold leading-snug">
+                        {spot.title}
+                      </h3>
+                      {(spot.atp_unit || spotStrand) && (
+                        <p className={`text-[11px] ${mutedText}`}>
+                          {spot.atp_term ? `Term ${spot.atp_term} · ` : ""}
+                          {spot.atp_unit ? `${spot.atp_unit} · ` : ""}
+                          {spotStrand}
+                        </p>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenPrintStudio(spot.node_id, spot.recommended_kp ?? 1)
+                      }
+                      className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white transition hover:bg-indigo-500 cursor-pointer"
+                    >
+                      Board Reteach
+                    </button>
+                  </div>
+
+                  {/* Common wrong answers */}
+                  {spot.common_wrong_answers.length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className={`text-[11px] font-semibold ${mutedText}`}>
+                        Most common wrong answers:
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {spot.common_wrong_answers.slice(0, 5).map((wa, idx) => (
                           <span
-                            className={`rounded px-1 text-[10px] font-bold ${
+                            key={`${spot.node_id}-wa-${idx}`}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
                               isSlate
-                                ? "bg-slate-800 text-slate-300"
-                                : "bg-slate-100 text-slate-600"
+                                ? "border-slate-700 bg-slate-900 text-amber-200"
+                                : "border-amber-200 bg-white text-slate-900"
                             }`}
                           >
-                            ×{formatSaNumber(wa.count)}
-                          </span>
-                          {wa.error_category && (
-                            <span className={`text-[10px] ${mutedText}`}>
-                              ({wa.error_category})
+                            <code className="font-mono font-semibold">
+                              {wa.raw_input}
+                            </code>
+                            <span
+                              className={`rounded px-1 text-[10px] font-bold ${
+                                isSlate
+                                  ? "bg-slate-800 text-slate-300"
+                                  : "bg-slate-100 text-slate-600"
+                              }`}
+                            >
+                              ×{formatSaNumber(wa.count)}
                             </span>
-                          )}
-                        </span>
+                            {wa.error_category && (
+                              <span className={`text-[10px] ${mutedText}`}>
+                                ({wa.error_category})
+                              </span>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Stuck learners list */}
+                  {spot.stuck_learners.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      <span className={`text-[11px] font-semibold ${mutedText}`}>
+                        Learners:
+                      </span>
+                      {spot.stuck_learners.map((sl) => (
+                        <button
+                          key={sl.learner_id}
+                          type="button"
+                          onClick={() => onOpenLearner(sl.learner_id)}
+                          className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold transition cursor-pointer ${
+                            isSlate
+                              ? "border-slate-700 bg-slate-900 text-indigo-300 hover:border-indigo-400"
+                              : "border-slate-200 bg-white text-indigo-700 hover:border-indigo-300 hover:bg-indigo-50"
+                          }`}
+                        >
+                          {sl.display_name}
+                        </button>
                       ))}
                     </div>
-                  </div>
-                )}
-
-                {/* Stuck learners list */}
-                {spot.stuck_learners.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    <span className={`text-[11px] font-semibold ${mutedText}`}>
-                      Learners:
-                    </span>
-                    {spot.stuck_learners.map((sl) => (
-                      <button
-                        key={sl.learner_id}
-                        type="button"
-                        onClick={() => onOpenLearner(sl.learner_id)}
-                        className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold transition cursor-pointer ${
-                          isSlate
-                            ? "border-slate-700 bg-slate-900 text-indigo-300 hover:border-indigo-400"
-                            : "border-slate-200 bg-white text-indigo-700 hover:border-indigo-300 hover:bg-indigo-50"
-                        }`}
-                      >
-                        {sl.display_name}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ))}
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
 
-      {/* Class-Level Teacher Topic Unlocks (Separate from Teacher God Mode) */}
+      {/* Workstream B: Grouped Class Topic Unlocks (Term Pills + Collapsible CAPS Unit Accordions) */}
       <section
         aria-label="Class Topic Unlocks"
         data-testid="class-unlocks-section"
@@ -719,7 +1363,7 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
               <h2 className="text-base font-bold">Class Topic Unlocks</h2>
               <span
                 className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tabular-nums ${
-                  unlockedNodesCount > 0
+                  totalUnlockedCount > 0
                     ? isSlate
                       ? "border-indigo-700 bg-indigo-950/70 text-indigo-200"
                       : "border-indigo-200 bg-indigo-50 text-indigo-800"
@@ -728,14 +1372,14 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
                     : "border-slate-200 bg-slate-100 text-slate-600"
                 }`}
               >
-                {formatSaNumber(unlockedNodesCount)} unlocked for Grade {grade}
+                {formatSaNumber(totalUnlockedCount)} unlocked for Grade {grade}
               </span>
             </div>
             <p className={`text-xs leading-relaxed ${mutedText}`}>
-              Open any Grade {grade} CAPS topic for your whole class ahead of
-              its prerequisites so learners can practise what you are teaching
-              this week. Unfinished prerequisites stay visibly In Progress
-              (never marked mastered).
+              Open any Grade {grade} CAPS topic or unit for your whole class
+              ahead of its prerequisites so learners can practise what you are
+              teaching this week. Unfinished prerequisites stay visibly In
+              Progress (never marked mastered).
             </p>
           </div>
 
@@ -744,9 +1388,9 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
               type="search"
               value={unlockSearch}
               onChange={(e) => setUnlockSearch(e.target.value)}
-              placeholder="Filter topics..."
+              placeholder="Search topics or units..."
               aria-label="Filter curriculum topics for class unlock"
-              className={`flex-1 sm:w-48 rounded-lg border px-2.5 py-1.5 text-xs focus:border-indigo-500 focus:outline-hidden ${
+              className={`flex-1 sm:w-52 rounded-lg border px-2.5 py-1.5 text-xs focus:border-indigo-500 focus:outline-hidden ${
                 isSlate
                   ? "border-slate-700 bg-slate-800 text-slate-100 placeholder:text-slate-400"
                   : "border-slate-300 bg-white text-slate-900 placeholder:text-slate-400"
@@ -768,6 +1412,41 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
           </div>
         </div>
 
+        {/* Term Filter Pills: All Terms, Term 1–4 */}
+        <div
+          className="flex flex-wrap items-center gap-1.5"
+          role="group"
+          aria-label="Class unlocks term filter"
+        >
+          {(
+            [
+              { id: "ALL" as const, label: "All Terms" },
+              { id: 1 as const, label: "Term 1" },
+              { id: 2 as const, label: "Term 2" },
+              { id: 3 as const, label: "Term 3" },
+              { id: 4 as const, label: "Term 4" },
+            ] as const
+          ).map((pill) => {
+            const active = unlockTermFilter === pill.id;
+            return (
+              <button
+                key={String(pill.id)}
+                type="button"
+                onClick={() => setUnlockTermFilter(pill.id)}
+                className={`rounded-full border px-3 py-1 text-xs font-semibold transition cursor-pointer ${
+                  active
+                    ? "border-indigo-500 bg-indigo-600 text-white"
+                    : isSlate
+                    ? "border-slate-700 bg-slate-800 text-slate-300 hover:border-indigo-400"
+                    : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-indigo-50"
+                }`}
+              >
+                {pill.label}
+              </button>
+            );
+          })}
+        </div>
+
         {unlockNotice && (
           <div
             role="status"
@@ -786,7 +1465,7 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
           </div>
         )}
 
-        {visibleUnlockNodes.length === 0 ? (
+        {unlockUnitGroups.length === 0 ? (
           <div
             className={`rounded-xl border border-dashed p-5 text-center text-xs ${
               isSlate
@@ -797,94 +1476,222 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
             No curriculum topics match the current filter.
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-96 overflow-y-auto pr-0.5">
-            {visibleUnlockNodes.map((node) => {
-              const bp = blueprintById[node.node_id];
-              const isUnlocked = Boolean(node.teacher_unlocked);
-              const isSaving = Boolean(unlockSavingByNode[node.node_id]);
-              const termNum = node.term ?? bp?.term ?? null;
-              const topicLabel = node.topic || bp?.topic || null;
+          <div className="space-y-2.5">
+            {unlockUnitGroups.map((group) => {
+              const fullUnitNodes =
+                fullNodesByUnlockUnitKey.get(group.unitKey) ?? group.nodes;
+              const unlockedInUnit = fullUnitNodes.filter((n) =>
+                Boolean(classUnlocksByNode[n.node_id] ?? n.teacher_unlocked)
+              ).length;
+              const allUnitUnlocked =
+                fullUnitNodes.length > 0 &&
+                unlockedInUnit === fullUnitNodes.length;
+              const isUnitSaving =
+                Boolean(unlockSavingByUnit[group.unitKey]) ||
+                fullUnitNodes.some((n) => Boolean(unlockSavingByNode[n.node_id]));
+              const isExpanded =
+                autoExpandUnlocks || Boolean(expandedUnlockUnits[group.unitKey]);
 
               return (
                 <div
-                  key={node.node_id}
-                  data-testid={`class-unlock-row-${node.node_id}`}
-                  className={`flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 transition ${
-                    isUnlocked
+                  key={group.unitKey}
+                  data-testid={`class-unlock-unit-${group.unitKey}`}
+                  className={`rounded-xl border transition ${
+                    unlockedInUnit > 0
                       ? isSlate
-                        ? "border-indigo-600/80 bg-indigo-950/30"
-                        : "border-indigo-200 bg-indigo-50/45"
+                        ? "border-indigo-700/80 bg-indigo-950/15"
+                        : "border-indigo-200 bg-indigo-50/25"
                       : isSlate
-                      ? "border-slate-700/80 bg-slate-800/45"
-                      : "border-slate-200 bg-slate-50/60"
+                      ? "border-slate-700/80 bg-slate-800/40"
+                      : "border-slate-200 bg-slate-50/50"
                   }`}
                 >
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <p className="text-xs sm:text-sm font-semibold leading-snug break-words">
-                        {node.title}
-                      </p>
-                      {isUnlocked && (
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                            isSlate
-                              ? "border-indigo-600 bg-indigo-950 text-indigo-200"
-                              : "border-indigo-200 bg-white text-indigo-700"
-                          }`}
-                        >
-                          Unlocked for Class
-                        </span>
-                      )}
-                    </div>
-                    <p className={`text-[11px] truncate ${mutedText}`}>
-                      {termNum ? `Term ${termNum} · ` : ""}
-                      {topicLabel ? `${topicLabel} · ` : ""}
-                      <span className="font-mono">{node.node_id}</span>
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={isUnlocked}
-                    aria-label={`Unlock for Class: ${node.title}`}
-                    data-testid={`class-unlock-toggle-${node.node_id}`}
-                    disabled={isSaving}
-                    onClick={() =>
-                      void handleToggleClassUnlock(
-                        node.node_id,
-                        node.title,
-                        !isUnlocked
-                      )
-                    }
-                    className={`shrink-0 inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${
-                      isUnlocked
-                        ? "border-indigo-500 bg-indigo-600 text-white hover:bg-indigo-500"
-                        : isSlate
-                        ? "border-slate-600 bg-slate-900 text-slate-200 hover:border-indigo-400"
-                        : "border-slate-300 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/50"
-                    }`}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
-                        isUnlocked
-                          ? "bg-white/30 justify-end"
-                          : isSlate
-                          ? "bg-slate-700 justify-start"
-                          : "bg-slate-200 justify-start"
-                      }`}
+                  {/* Accordion Header */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      onClick={() =>
+                        setExpandedUnlockUnits((prev) => ({
+                          ...prev,
+                          [group.unitKey]: !prev[group.unitKey],
+                        }))
+                      }
+                      className="min-w-0 flex-1 flex items-center gap-2.5 text-left cursor-pointer"
                     >
                       <span
-                        className={`h-3 w-3 rounded-full transition-transform ${
-                          isUnlocked ? "bg-white" : "bg-slate-500"
-                        }`}
-                      />
-                    </span>
-                    <span className="whitespace-nowrap">
-                      {isSaving ? "Saving..." : "Unlock for Class"}
-                    </span>
-                  </button>
+                        aria-hidden="true"
+                        className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[11px] font-bold transition-transform ${
+                          isSlate
+                            ? "bg-slate-800 text-slate-300"
+                            : "bg-white border border-slate-200 text-slate-600"
+                        } ${isExpanded ? "rotate-90" : ""}`}
+                      >
+                        ▸
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                              isSlate
+                                ? "bg-slate-700 text-slate-200"
+                                : "bg-slate-200/80 text-slate-700"
+                            }`}
+                          >
+                            Term {group.term}
+                          </span>
+                          <span className="text-xs sm:text-sm font-bold">
+                            {group.unitName}
+                          </span>
+                          <span
+                            className={`text-[11px] font-semibold tabular-nums ${
+                              unlockedInUnit > 0
+                                ? isSlate
+                                  ? "text-indigo-300"
+                                  : "text-indigo-700"
+                                : mutedText
+                            }`}
+                          >
+                            {formatSaNumber(unlockedInUnit)}/
+                            {formatSaNumber(fullUnitNodes.length)} unlocked
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+
+                    {/* One-click Unlock Unit / Lock Unit button */}
+                    <button
+                      type="button"
+                      disabled={isUnitSaving}
+                      onClick={() =>
+                        void handleToggleUnitUnlock(
+                          group.unitKey,
+                          group.unitName,
+                          fullUnitNodes,
+                          !allUnitUnlocked
+                        )
+                      }
+                      className={`shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        allUnitUnlocked
+                          ? isSlate
+                            ? "border-slate-600 bg-slate-900 text-slate-200 hover:border-rose-400 hover:text-rose-200"
+                            : "border-slate-300 bg-white text-slate-700 hover:border-rose-300 hover:text-rose-700"
+                          : "border-indigo-500 bg-indigo-600 text-white hover:bg-indigo-500"
+                      }`}
+                    >
+                      {isUnitSaving
+                        ? "Saving..."
+                        : allUnitUnlocked
+                        ? "Lock Unit"
+                        : "Unlock Unit"}
+                    </button>
+                  </div>
+
+                  {/* Individual Topic Rows Inside Unit */}
+                  {isExpanded && (
+                    <div
+                      className={`border-t px-3.5 py-2.5 space-y-2 ${
+                        isSlate ? "border-slate-700/70" : "border-slate-200/80"
+                      }`}
+                    >
+                      {group.nodes.map((node) => {
+                        const isUnlocked = Boolean(
+                          classUnlocksByNode[node.node_id] ??
+                            node.teacher_unlocked
+                        );
+                        const isSaving = Boolean(
+                          unlockSavingByNode[node.node_id]
+                        );
+
+                        return (
+                          <div
+                            key={node.node_id}
+                            data-testid={`class-unlock-row-${node.node_id}`}
+                            className={`flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 rounded-xl border px-3 py-2 transition ${
+                              isUnlocked
+                                ? isSlate
+                                  ? "border-indigo-600/80 bg-indigo-950/35"
+                                  : "border-indigo-200 bg-white"
+                                : isSlate
+                                ? "border-slate-700/80 bg-slate-900/60"
+                                : "border-slate-200/90 bg-white/85"
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`font-mono text-[10px] font-semibold ${mutedText}`}
+                                >
+                                  #{node.atp_order}
+                                </span>
+                                <p className="text-xs sm:text-sm font-semibold leading-snug break-words">
+                                  {node.title}
+                                </p>
+                                {isUnlocked && (
+                                  <span
+                                    className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                      isSlate
+                                        ? "border-indigo-600 bg-indigo-950 text-indigo-200"
+                                        : "border-indigo-200 bg-indigo-50 text-indigo-700"
+                                    }`}
+                                  >
+                                    Unlocked for Class
+                                  </span>
+                                )}
+                              </div>
+                              <p className={`text-[11px] truncate ${mutedText}`}>
+                                {node.strand_label} ·{" "}
+                                <span className="font-mono">{node.node_id}</span>
+                              </p>
+                            </div>
+
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={isUnlocked}
+                              aria-label={`Unlock for Class: ${node.title}`}
+                              data-testid={`class-unlock-toggle-${node.node_id}`}
+                              disabled={isSaving}
+                              onClick={() =>
+                                void handleToggleClassUnlock(
+                                  node.node_id,
+                                  node.title,
+                                  !isUnlocked
+                                )
+                              }
+                              className={`shrink-0 inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+                                isUnlocked
+                                  ? "border-indigo-500 bg-indigo-600 text-white hover:bg-indigo-500"
+                                  : isSlate
+                                  ? "border-slate-600 bg-slate-900 text-slate-200 hover:border-indigo-400"
+                                  : "border-slate-300 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/50"
+                              }`}
+                            >
+                              <span
+                                aria-hidden="true"
+                                className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
+                                  isUnlocked
+                                    ? "bg-white/30 justify-end"
+                                    : isSlate
+                                    ? "bg-slate-700 justify-start"
+                                    : "bg-slate-200 justify-start"
+                                }`}
+                              >
+                                <span
+                                  className={`h-3 w-3 rounded-full transition-transform ${
+                                    isUnlocked ? "bg-white" : "bg-slate-500"
+                                  }`}
+                                />
+                              </span>
+                              <span className="whitespace-nowrap">
+                                {isSaving ? "Saving..." : "Unlock for Class"}
+                              </span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -903,8 +1710,12 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
               Class-by-Node Mastery Heatmap
             </h2>
             <p className={`text-xs ${mutedText}`}>
-              Select a learner name to open their detail drawer, or select any
-              topic header to open it in Print Studio.
+              Showing{" "}
+              {effectiveAtpTab === "FULL_YEAR"
+                ? "Full Year"
+                : `Term ${effectiveAtpTab}`}
+              {paperFilter !== "ALL" ? ` · ${paperFilter}` : ""} in exact CAPS
+              ATP order. Select a learner or topic header to inspect.
             </p>
           </div>
 
@@ -933,7 +1744,7 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
           </div>
         </div>
 
-        {!data || data.matrix.length === 0 || filteredNodes.length === 0 ? (
+        {!data || data.matrix.length === 0 || pacingFilteredNodes.length === 0 ? (
           <div
             className={`rounded-xl border border-dashed p-6 text-center text-xs ${
               isSlate
@@ -966,7 +1777,7 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
                   >
                     Mastered
                   </th>
-                  {filteredNodes.map((node) => (
+                  {pacingFilteredNodes.map((node) => (
                     <th
                       key={node.node_id}
                       className={`border-b px-1 py-2 text-center align-bottom font-medium ${
@@ -1022,7 +1833,7 @@ export const MasteryTab: React.FC<MasteryTabProps> = ({
                     <td className="px-2 py-1.5 text-center font-bold tabular-nums">
                       {formatSaNumber(row.mastered_count)}
                     </td>
-                    {filteredNodes.map((node) => {
+                    {pacingFilteredNodes.map((node) => {
                       const cell = row.cells[node.node_id];
                       const status = cell?.status ?? "LOCKED";
                       return (

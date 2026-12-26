@@ -4,7 +4,6 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type { WorkspaceTheme } from "../notebook/theme";
 import {
   type CompiledBlueprintSummary,
-  formatStrandLabel,
   groupBlueprintsByTopic,
   resolveBlueprintTerm,
   resolveBlueprintTitle,
@@ -26,6 +25,7 @@ import {
   type PackQuestionItem,
   toSaDecimalText,
 } from "../../lib/teacherApi";
+import { formatCapsStrandLabel } from "../../lib/capsStrand";
 
 interface PrintStudioTabProps {
   blueprints: CompiledBlueprintSummary[];
@@ -322,6 +322,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
   const [seed, setSeed] = useState<number>(1);
   const [studioMode, setStudioMode] = useState<StudioMode>("WORKSHEET_MEMO");
   const [showMemoPreview, setShowMemoPreview] = useState<boolean>(true);
+  const [includeWriteOnLines, setIncludeWriteOnLines] = useState<boolean>(false);
   const [printScope, setPrintScope] = useState<PrintScope>("BOTH");
 
   const [pack, setPack] = useState<CurriculumNodePackResponse | null>(null);
@@ -465,10 +466,13 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
     pack?.title ||
     (activeBlueprint ? resolveBlueprintTitle(activeBlueprint) : selectedNodeId);
   const resolvedTerm =
-    pack?.term || (activeBlueprint ? resolveBlueprintTerm(activeBlueprint) : 0);
-  const resolvedStrand = formatStrandLabel(
-    pack?.macro_strand || activeBlueprint?.macro_strand,
-    selectedNodeId
+    pack?.atp_term ||
+    pack?.term ||
+    (activeBlueprint ? resolveBlueprintTerm(activeBlueprint) : 0);
+  const resolvedStrand = formatCapsStrandLabel(
+    pack?.strand || pack?.macro_strand || activeBlueprint?.macro_strand,
+    selectedNodeId,
+    pack?.grade ?? 9
   );
   const resolvedCalcPolicy = formatCalculatorPolicy(
     pack?.calculator_policy || activeBlueprint?.calculator_policy
@@ -1374,6 +1378,16 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
               <label className="inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer whitespace-nowrap mr-1">
                 <input
                   type="checkbox"
+                  checked={includeWriteOnLines}
+                  onChange={(e) => setIncludeWriteOnLines(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                <span>Include write-on lines</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer whitespace-nowrap mr-1">
+                <input
+                  type="checkbox"
                   checked={showMemoPreview}
                   onChange={(e) => setShowMemoPreview(e.target.checked)}
                   className="rounded border-slate-300"
@@ -1494,9 +1508,19 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
           <article
             className={`${
               printScope === "MEMO" ? "no-print " : ""
-            }print-sheet mx-auto max-w-4xl rounded-2xl border border-slate-200 bg-white p-6 sm:p-10 text-slate-950 shadow-xs space-y-6`}
+            }${
+              !includeWriteOnLines ? "print-workbook-mode " : ""
+            }print-sheet mx-auto max-w-4xl rounded-2xl border border-slate-200 bg-white ${
+              includeWriteOnLines
+                ? "p-6 sm:p-10 space-y-6"
+                : "p-5 sm:p-8 space-y-4"
+            } text-slate-950 shadow-xs`}
           >
-            <header className="border-b-2 border-slate-900 pb-4 space-y-3">
+            <header
+              className={`border-b-2 border-slate-900 ${
+                includeWriteOnLines ? "pb-4 space-y-3" : "pb-3 space-y-2"
+              }`}
+            >
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
                 <span className="font-bold text-slate-950">
                   Harvest Combined School · Grade {pack.grade} CAPS Mathematics
@@ -1515,9 +1539,10 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                   <span className="font-semibold text-slate-800">
                     {activeKpSummary}
                   </span>{" "}
-                  · Show all working clearly with one equals sign per line. Use
-                  decimal commas (e.g. 3,5) and state geometric reasons on the
-                  same line where applicable.
+                  ·{" "}
+                  {includeWriteOnLines
+                    ? "Show all working clearly in the spaces provided with one equals sign per line. Use decimal commas (e.g. 3,5) and state geometric reasons on the same line where applicable."
+                    : "Answer all questions in your mathematics workbook. Show all working clearly."}
                 </p>
               </div>
 
@@ -1535,25 +1560,36 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                 No worksheet questions generated for this topic and KP mix.
               </p>
             ) : (
-              <div className="space-y-6">
+              <div className={includeWriteOnLines ? "space-y-6" : "space-y-3.5"}>
                 {kpSections.map((section) => (
-                  <div key={`ws-section-${section.kp}`} className="space-y-4">
+                  <div
+                    key={`ws-section-${section.kp}`}
+                    className={includeWriteOnLines ? "space-y-4" : "space-y-2"}
+                  >
                     {kpSections.length > 1 && (
                       <h2
                         style={{
                           breakAfter: "avoid",
                           pageBreakAfter: "avoid",
                         }}
-                        className="break-after-avoid border-b border-slate-300 pb-1.5 pt-1 text-sm font-bold text-slate-800"
+                        className="break-after-avoid border-b border-slate-300 pb-1 pt-0.5 text-sm font-bold text-slate-800"
                       >
                         Section {section.letter} — {section.title}
                       </h2>
                     )}
-                    <ol className="space-y-6">
+                    <ol
+                      className={
+                        includeWriteOnLines ? "space-y-6" : "space-y-2.5"
+                      }
+                    >
                       {section.items.map(({ question: q, displayNumber }) => (
                         <li
                           key={`ws-${q.cognitive_level}-${q.seed}-${displayNumber}`}
-                          className="print-question-item print-avoid-break rounded-xl border border-slate-200 p-4 space-y-3"
+                          className={`print-question-item print-avoid-break rounded-xl border border-slate-200 ${
+                            includeWriteOnLines
+                              ? "p-4 space-y-3"
+                              : "px-3.5 py-2.5 space-y-2"
+                          }`}
                         >
                           <div className="flex items-start gap-2.5">
                             <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-slate-400 text-xs font-bold text-slate-900">
@@ -1574,8 +1610,8 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                             presenter: false,
                           })}
 
-                          {/* Bookwork / working space */}
-                          {!q.statement_reason_spec && (
+                          {/* Optional write-on working lines (off by default — Workbook Mode) */}
+                          {includeWriteOnLines && !q.statement_reason_spec && (
                             <div
                               className="pl-8 pt-2 space-y-4"
                               aria-hidden="true"
