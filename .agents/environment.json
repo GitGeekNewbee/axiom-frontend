@@ -1,0 +1,3 @@
+{
+  "install": "if [ -d /opt/nvm/current/bin ]; then case \":$PATH:\" in *\":/opt/nvm/current/bin:\"*) ;; *) export PATH=\"/opt/nvm/current/bin:$PATH\" ;; esac; if [ -f \"$HOME/.bashrc\" ]; then sed -i '/case \\$- in/,/esac/d' \"$HOME/.bashrc\" 2>/dev/null || true; grep -qxF 'export PATH=\"/opt/nvm/current/bin:$PATH\"' \"$HOME/.bashrc\" || echo 'export PATH=\"/opt/nvm/current/bin:$PATH\"' >> \"$HOME/.bashrc\"; fi; fi && node --version && npm --version && npm ci --no-audit --no-fund"
+}
