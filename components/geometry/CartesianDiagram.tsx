@@ -718,7 +718,7 @@ export function CartesianDiagram({
           </g>
         ) : null}
 
-        {/* Layer 2: Axes, arrows, tick marks, tick labels, and axis names */}
+        {/* Layer 2: Axes, arrows, tick marks, and axis names */}
         <g data-layer="axes">
           {/* X-axis */}
           <line
@@ -786,107 +786,43 @@ export function CartesianDiagram({
             </>
           ) : null}
 
-          {/* X-axis tick marks & SA CAPS tick labels */}
+          {/* X-axis tick marks */}
           {xLabelTicks.map((val, idx) => {
             if (originInside && val === 0) {
               return null;
             }
             const sx = projectMathToSvg(val, 0, domain, plotArea).x;
-            const text = formatSaNumber(val, 2);
             return (
-              <g key={`xtick-${idx}`}>
-                <line
-                  x1={fmt(sx)}
-                  y1={fmt(axisY - TICK_HALF_LEN_PX)}
-                  x2={fmt(sx)}
-                  y2={fmt(axisY + TICK_HALF_LEN_PX)}
-                  stroke={AXIS_INK}
-                  strokeWidth={1.2}
-                />
-                {axes.showTickLabels ? (
-                  <text
-                    x={fmt(sx)}
-                    y={fmt(axisY + 13.5)}
-                    textAnchor="middle"
-                    dominantBaseline="central"
-                    fontFamily={LABEL_FONT_FAMILY}
-                    fontSize={CARTESIAN_TICK_FONT_SIZE}
-                    fontWeight={500}
-                    fill={TICK_TEXT_FILL}
-                    stroke={axes.tickLabelHalo ? "#ffffff" : undefined}
-                    strokeWidth={axes.tickLabelHalo ? 3.5 : undefined}
-                    strokeLinejoin={axes.tickLabelHalo ? "round" : undefined}
-                    style={
-                      axes.tickLabelHalo ? { paintOrder: "stroke" } : undefined
-                    }
-                  >
-                    {text}
-                  </text>
-                ) : null}
-              </g>
+              <line
+                key={`xtick-${idx}`}
+                x1={fmt(sx)}
+                y1={fmt(axisY - TICK_HALF_LEN_PX)}
+                x2={fmt(sx)}
+                y2={fmt(axisY + TICK_HALF_LEN_PX)}
+                stroke={AXIS_INK}
+                strokeWidth={1.2}
+              />
             );
           })}
 
-          {/* Y-axis tick marks & SA CAPS tick labels */}
+          {/* Y-axis tick marks */}
           {yLabelTicks.map((val, idx) => {
             if (originInside && val === 0) {
               return null;
             }
             const sy = projectMathToSvg(0, val, domain, plotArea).y;
-            const text = formatSaNumber(val, 2);
             return (
-              <g key={`ytick-${idx}`}>
-                <line
-                  x1={fmt(axisX - TICK_HALF_LEN_PX)}
-                  y1={fmt(sy)}
-                  x2={fmt(axisX + TICK_HALF_LEN_PX)}
-                  y2={fmt(sy)}
-                  stroke={AXIS_INK}
-                  strokeWidth={1.2}
-                />
-                {axes.showTickLabels ? (
-                  <text
-                    x={fmt(axisX - 7.5)}
-                    y={fmt(sy)}
-                    textAnchor="end"
-                    dominantBaseline="central"
-                    fontFamily={LABEL_FONT_FAMILY}
-                    fontSize={CARTESIAN_TICK_FONT_SIZE}
-                    fontWeight={500}
-                    fill={TICK_TEXT_FILL}
-                    stroke={axes.tickLabelHalo ? "#ffffff" : undefined}
-                    strokeWidth={axes.tickLabelHalo ? 3.5 : undefined}
-                    strokeLinejoin={axes.tickLabelHalo ? "round" : undefined}
-                    style={
-                      axes.tickLabelHalo ? { paintOrder: "stroke" } : undefined
-                    }
-                  >
-                    {text}
-                  </text>
-                ) : null}
-              </g>
+              <line
+                key={`ytick-${idx}`}
+                x1={fmt(axisX - TICK_HALF_LEN_PX)}
+                y1={fmt(sy)}
+                x2={fmt(axisX + TICK_HALF_LEN_PX)}
+                y2={fmt(sy)}
+                stroke={AXIS_INK}
+                strokeWidth={1.2}
+              />
             );
           })}
-
-          {/* Origin label */}
-          {originInside && axes.originLabel.trim().length > 0 ? (
-            <text
-              x={fmt(axisX - 8)}
-              y={fmt(axisY + 9.5)}
-              textAnchor="middle"
-              dominantBaseline="central"
-              fontFamily={LABEL_FONT_FAMILY}
-              fontSize={CARTESIAN_ORIGIN_FONT_SIZE}
-              fontWeight={600}
-              fill={TICK_TEXT_FILL}
-              stroke={axes.tickLabelHalo ? "#ffffff" : undefined}
-              strokeWidth={axes.tickLabelHalo ? 3 : undefined}
-              strokeLinejoin={axes.tickLabelHalo ? "round" : undefined}
-              style={axes.tickLabelHalo ? { paintOrder: "stroke" } : undefined}
-            >
-              {axes.originLabel.trim()}
-            </text>
-          ) : null}
 
           {/* Axis labels */}
           {axes.xLabel.trim().length > 0 ? (
@@ -927,6 +863,91 @@ export function CartesianDiagram({
 
         {/* Layer 4: Linear Graphs */}
         <g data-layer="lines">{lineElements}</g>
+
+        {/* Layer 4.5: Axis Tick Labels and Origin Label (above plotted lines, below points/pills) */}
+        <g data-layer="axis-labels">
+          {axes.showTickLabels
+            ? xLabelTicks.map((val, idx) => {
+                if (originInside && val === 0) {
+                  return null;
+                }
+                const sx = projectMathToSvg(val, 0, domain, plotArea).x;
+                const text = formatSaNumber(val, 2);
+                return (
+                  <text
+                    key={`xtick-label-${idx}`}
+                    x={fmt(sx)}
+                    y={fmt(axisY + 13.5)}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fontFamily={LABEL_FONT_FAMILY}
+                    fontSize={CARTESIAN_TICK_FONT_SIZE}
+                    fontWeight={500}
+                    fill={TICK_TEXT_FILL}
+                    stroke={axes.tickLabelHalo ? "#ffffff" : undefined}
+                    strokeWidth={axes.tickLabelHalo ? 3.5 : undefined}
+                    strokeLinejoin={axes.tickLabelHalo ? "round" : undefined}
+                    style={
+                      axes.tickLabelHalo ? { paintOrder: "stroke" } : undefined
+                    }
+                  >
+                    {text}
+                  </text>
+                );
+              })
+            : null}
+
+          {axes.showTickLabels
+            ? yLabelTicks.map((val, idx) => {
+                if (originInside && val === 0) {
+                  return null;
+                }
+                const sy = projectMathToSvg(0, val, domain, plotArea).y;
+                const text = formatSaNumber(val, 2);
+                return (
+                  <text
+                    key={`ytick-label-${idx}`}
+                    x={fmt(axisX - 7.5)}
+                    y={fmt(sy)}
+                    textAnchor="end"
+                    dominantBaseline="central"
+                    fontFamily={LABEL_FONT_FAMILY}
+                    fontSize={CARTESIAN_TICK_FONT_SIZE}
+                    fontWeight={500}
+                    fill={TICK_TEXT_FILL}
+                    stroke={axes.tickLabelHalo ? "#ffffff" : undefined}
+                    strokeWidth={axes.tickLabelHalo ? 3.5 : undefined}
+                    strokeLinejoin={axes.tickLabelHalo ? "round" : undefined}
+                    style={
+                      axes.tickLabelHalo ? { paintOrder: "stroke" } : undefined
+                    }
+                  >
+                    {text}
+                  </text>
+                );
+              })
+            : null}
+
+          {/* Origin label tucked cleanly in bottom-left with crisp default halo */}
+          {originInside && axes.originLabel.trim().length > 0 ? (
+            <text
+              x={fmt(axisX - 8)}
+              y={fmt(axisY + 12)}
+              textAnchor="middle"
+              dominantBaseline="central"
+              fontFamily={LABEL_FONT_FAMILY}
+              fontSize={CARTESIAN_ORIGIN_FONT_SIZE}
+              fontWeight={600}
+              fill={TICK_TEXT_FILL}
+              stroke="#ffffff"
+              strokeWidth={3.5}
+              strokeLinejoin="round"
+              style={{ paintOrder: "stroke" }}
+            >
+              {axes.originLabel.trim()}
+            </text>
+          ) : null}
+        </g>
 
         {/* Layer 5: Plotted Points */}
         <g data-layer="points">{pointElements}</g>
