@@ -30,7 +30,7 @@ export type {
   PracticeRetryMode,
   PracticeSubmitRequest,
 };
-import type { DiagramSpec } from "../lib/geometryTypes";
+import type { AnyDiagramSpec } from "../lib/geometryTypes";
 import { GeometryDiagram } from "./geometry/GeometryDiagram";
 import StatementReasonPicker, {
   buildFallbackRetryWorkingPrompt,
@@ -70,7 +70,7 @@ export interface InteractiveWorkedExample {
   /** Optional rich notebook metadata (falls back to modelled_steps). */
   notebook_title?: string | null;
   notebook_steps?: NotebookStep[] | null;
-  diagram_spec?: DiagramSpec | null;
+  diagram_spec?: AnyDiagramSpec | null;
 }
 
 export interface MultipleChoiceOption {
@@ -156,7 +156,7 @@ export interface GeneratedProblemBundle {
   expected_arity?: number;
   expect_integer?: boolean;
   visual_payload?: VisualPayload | null;
-  diagram_spec?: DiagramSpec | null;
+  diagram_spec?: AnyDiagramSpec | null;
   statement_reason_spec?: StatementReasonSpec | null;
   proof_line_prompt?: EuclideanProofLinePrompt | null;
   mc_options?: MultipleChoiceOption[] | null;
@@ -5660,7 +5660,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         topic_title?: string;
         worked_example?: InteractiveWorkedExample | null;
         twin_example?: InteractiveWorkedExample | null;
-        diagram_spec?: DiagramSpec | null;
+        diagram_spec?: AnyDiagramSpec | null;
         lesson_markdown?: string | null;
         ui_input_type?: UiInputType | string | null;
         grading_mode?: string | null;

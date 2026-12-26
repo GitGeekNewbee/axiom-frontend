@@ -3,7 +3,8 @@
 import React, { useMemo, useState } from "react";
 import { SaLatexMath } from "../LessonPlayer";
 import { GeometryDiagram } from "../geometry/GeometryDiagram";
-import type { DiagramSpec } from "../../lib/geometryTypes";
+import { validateCartesianDiagramSpec } from "../../lib/cartesianSpec";
+import type { AnyDiagramSpec, DiagramSpec } from "../../lib/geometryTypes";
 
 interface LessonMarkdownRendererProps {
   markdown: string;
@@ -640,7 +641,7 @@ export const RichMarkdownPrompt: React.FC<{
 };
 
 export type GeometryDiagramParseResult =
-  | { ok: true; spec: DiagramSpec }
+  | { ok: true; spec: AnyDiagramSpec }
   | { ok: false; error: string };
 
 export function parseGeometryDiagramSpec(
@@ -669,6 +670,9 @@ export function parseGeometryDiagramSpec(
     };
   }
   const obj = parsed as Record<string, unknown>;
+  if (obj.kind === "cartesian") {
+    return validateCartesianDiagramSpec(obj);
+  }
   if (obj.version !== "1.0" && obj.version !== "1.1") {
     return {
       ok: false,
@@ -818,6 +822,10 @@ function matchFenceOpen(
   return { fenceLen: m[1].length, lang: m[2].toLowerCase() };
 }
 
+function isDiagramFenceLang(lang: string | undefined): boolean {
+  return lang === "geometry-diagram" || lang === "cartesian-diagram";
+}
+
 function isFenceClose(trimmedLine: string, fenceLen: number): boolean {
   const m = trimmedLine.match(/^(`{3,})\s*$/);
   return Boolean(m && m[1].length >= fenceLen);
@@ -909,11 +917,11 @@ function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
       continue;
     }
 
-    // Fenced code block (including ```geometry-diagram JSON blocks)
+    // Fenced code block (including ```geometry-diagram / ```cartesian-diagram JSON blocks)
     const fenceOpen = matchFenceOpen(trimmed);
     if (fenceOpen) {
       const consumed = consumeFencedCodeBlock(lines, i);
-      if (consumed.lang === "geometry-diagram") {
+      if (isDiagramFenceLang(consumed.lang)) {
         blocks.push({ kind: "geometry-diagram", rawJson: consumed.body });
       } else {
         blocks.push({
@@ -978,7 +986,7 @@ function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
           if (
             nextIndent > baseIndent &&
             items.length > 0 &&
-            matchFenceOpen(nextTrim)?.lang === "geometry-diagram"
+            isDiagramFenceLang(matchFenceOpen(nextTrim)?.lang)
           ) {
             const consumed = consumeFencedCodeBlock(lines, look);
             items[items.length - 1].diagramBlocks.push(consumed.body);
@@ -1001,7 +1009,7 @@ function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
             i = consumed.nextIdx;
             continue;
           }
-          if (matchFenceOpen(lt)?.lang === "geometry-diagram") {
+          if (isDiagramFenceLang(matchFenceOpen(lt)?.lang)) {
             const consumed = consumeFencedCodeBlock(lines, i);
             items[items.length - 1].diagramBlocks.push(consumed.body);
             i = consumed.nextIdx;
@@ -1071,7 +1079,7 @@ function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
 
           if (
             items.length > 0 &&
-            matchFenceOpen(nextTrim)?.lang === "geometry-diagram"
+            isDiagramFenceLang(matchFenceOpen(nextTrim)?.lang)
           ) {
             const consumed = consumeFencedCodeBlock(lines, look);
             let afterDiagram = consumed.nextIdx;
@@ -1148,7 +1156,7 @@ function parseMarkdownBlocks(lines: string[], depth = 0): MdBlock[] {
             i++;
             continue;
           }
-          if (matchFenceOpen(lt)?.lang === "geometry-diagram") {
+          if (isDiagramFenceLang(matchFenceOpen(lt)?.lang)) {
             const consumed = consumeFencedCodeBlock(lines, i);
             items[items.length - 1].diagramBlocks.push(consumed.body);
             i = consumed.nextIdx;

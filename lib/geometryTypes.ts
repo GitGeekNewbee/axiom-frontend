@@ -1,3 +1,7 @@
+import type { CartesianDiagramSpec } from "./cartesianSpec";
+
+export type { CartesianDiagramSpec };
+
 export interface DiagramViewBox {
   width: number;
   height: number;
@@ -99,19 +103,36 @@ export interface DiagramSpec {
   captions?: DiagramCaption[];
 }
 
+export type AnyDiagramSpec = DiagramSpec | CartesianDiagramSpec;
+
 export interface GeometryPreviewItem {
   id: string;
   title: string;
   concept_tag: string;
   seed: number;
   topology?: string;
-  diagram_spec: DiagramSpec;
+  diagram_spec: AnyDiagramSpec;
   validation_errors: string[];
 }
 
 export interface GeometryPreviewResponse {
   seed: number;
   diagrams: GeometryPreviewItem[];
+}
+
+export interface CartesianPreviewItem {
+  id: string;
+  title: string;
+  concept_tag: string;
+  seed: number;
+  topology?: string;
+  diagram_spec: CartesianDiagramSpec;
+  validation_errors: string[];
+}
+
+export interface CartesianPreviewResponse {
+  seed: number;
+  diagrams: CartesianPreviewItem[];
 }
 
 export interface GeometryContactSheetTelemetry {

@@ -1,5 +1,5 @@
 // Additive, fully optional notebook contracts (mirror app/generators/base.py).
-import type { DiagramSpec } from "../../lib/geometryTypes";
+import type { AnyDiagramSpec } from "../../lib/geometryTypes";
 
 export type BadgeTone = "green" | "pink" | "amber" | "blue";
 
@@ -49,7 +49,7 @@ export interface NotebookSource {
   notebook_steps?: NotebookStep[] | null;
   faded_step_prompt_latex?: string;
   faded_step_canonical_answer?: string;
-  diagram_spec?: DiagramSpec | null;
+  diagram_spec?: AnyDiagramSpec | null;
 }
 
 export interface NotebookExample {
@@ -61,7 +61,7 @@ export interface NotebookExample {
   /** Faded final step pieces; the notebook reveals the completed line after I Do. */
   faded_prompt_latex?: string;
   faded_answer_raw?: string;
-  diagram_spec?: DiagramSpec | null;
+  diagram_spec?: AnyDiagramSpec | null;
 }
 
 const KNOWN_BADGES: [RegExp, MarginBadge][] = [
