@@ -1,0 +1,25 @@
+{
+  "axiom-safety-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .agents/scripts/axiom_safety_guard.mjs",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  },
+  "axiom-stop-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node .agents/scripts/axiom_stop_gate.mjs",
+        "timeout": 180
+      }
+    ]
+  }
+}
