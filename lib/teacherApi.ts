@@ -15,7 +15,7 @@ import type {
   StatementReasonSpec,
   VisualPayload,
 } from "../components/LessonPlayer";
-import type { DiagramSpec } from "./geometryTypes";
+import type { AnyDiagramSpec } from "./geometryTypes";
 import { formatCapsStrandLabel } from "./capsStrand";
 
 // ---------------------------------------------------------------------------
@@ -599,7 +599,7 @@ export interface PackQuestionItem {
   cognitive_level: number;
   prompt_sa_latex: string;
   ui_input_type?: string | null;
-  diagram_spec?: DiagramSpec | null;
+  diagram_spec?: AnyDiagramSpec | null;
   visual_payload?: VisualPayload | null;
   mc_options?: MultipleChoiceOption[] | null;
   statement_reason_spec?: StatementReasonSpec | null;
@@ -1371,7 +1371,7 @@ function normalisePackQuestion(
     ),
     prompt_sa_latex: asString(ws.prompt_sa_latex ?? ws.prompt),
     ui_input_type: asString(ws.ui_input_type ?? memo.ui_input_type) || null,
-    diagram_spec: (ws.diagram_spec as DiagramSpec | null | undefined) ?? null,
+    diagram_spec: (ws.diagram_spec as AnyDiagramSpec | null | undefined) ?? null,
     visual_payload:
       (ws.visual_payload as VisualPayload | null | undefined) ?? null,
     mc_options:

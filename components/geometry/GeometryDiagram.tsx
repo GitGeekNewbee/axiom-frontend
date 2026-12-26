@@ -1,15 +1,26 @@
 import React from "react";
+import { CartesianDiagram } from "@/components/geometry/CartesianDiagram";
+import { isCartesianDiagramSpec } from "@/lib/cartesianSpec";
 import type {
+  AnyDiagramSpec,
+  CartesianDiagramSpec,
   DiagramCaption,
   DiagramDot,
   DiagramPoint,
   DiagramSpec,
 } from "@/lib/geometryTypes";
 
-export type { DiagramCaption, DiagramDot, DiagramPoint, DiagramSpec };
+export type {
+  AnyDiagramSpec,
+  CartesianDiagramSpec,
+  DiagramCaption,
+  DiagramDot,
+  DiagramPoint,
+  DiagramSpec,
+};
 
 export interface GeometryDiagramProps {
-  spec: DiagramSpec;
+  spec: AnyDiagramSpec;
   className?: string;
   activeHighlightIds?: string[];
   theme?: "light" | "slate";
@@ -187,6 +198,17 @@ export function GeometryDiagram({
   activeHighlightIds,
   theme = "light",
 }: GeometryDiagramProps) {
+  if (isCartesianDiagramSpec(spec)) {
+    return (
+      <CartesianDiagram
+        spec={spec}
+        className={className}
+        activeHighlightIds={activeHighlightIds}
+        theme={theme}
+      />
+    );
+  }
+
   if (
     !spec ||
     !spec.viewBox ||

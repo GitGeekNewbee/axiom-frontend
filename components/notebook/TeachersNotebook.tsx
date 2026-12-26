@@ -17,7 +17,7 @@ import { GeometryDiagram } from "../geometry/GeometryDiagram";
 import type { WorkspaceTheme } from "./theme";
 import { getApiBaseUrl } from "../../lib/api";
 import { getAuthHeaders, handleUnauthorizedResponse } from "../../lib/auth";
-import type { DiagramSpec } from "../../lib/geometryTypes";
+import type { AnyDiagramSpec } from "../../lib/geometryTypes";
 import {
   adaptLatexColorsForTheme,
   type DecimalHopSpec,
@@ -598,7 +598,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
         topic_title?: string;
         worked_example?: NotebookSource | null;
         twin_example?: NotebookSource | null;
-        diagram_spec?: DiagramSpec | null;
+        diagram_spec?: AnyDiagramSpec | null;
         lesson_markdown?: string | null;
       } = await res.json();
       if (controller.signal.aborted || seq !== tabFetchSeqRef.current) {
