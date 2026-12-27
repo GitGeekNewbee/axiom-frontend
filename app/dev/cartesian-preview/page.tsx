@@ -1,578 +1,35 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { CartesianDiagram } from "@/components/geometry/CartesianDiagram";
 import { getApiBaseUrl } from "@/lib/api";
 import { getAuthHeaders, isDevRoutesEnvEnabled } from "@/lib/auth";
+import type { CartesianDiagramSpec } from "@/lib/cartesianSpec";
+import { extractCartesianDiagramsFromMarkdown } from "./cartesianMarkdownParser";
 import {
-  DEFAULT_CARTESIAN_PLOT_AREA,
-  DEFAULT_CARTESIAN_VIEWBOX,
-  type CartesianDiagramSpec,
-} from "@/lib/cartesianSpec";
-import type {
-  CartesianPreviewItem,
-  CartesianPreviewResponse,
-} from "@/lib/geometryTypes";
+  WAVE6_NODES,
+  buildWave6Fixtures,
+  type CartesianWorkbenchItem,
+  type Wave6NodeId,
+} from "./wave6Fixtures";
 
+type PreviewMode = "live" | "fixtures";
 type ViewportMode = "desktop" | "mobile";
-type DataSourceMode = "backend" | "local";
+type NodeFilter = "all" | Wave6NodeId;
 
-interface FetchState {
-  fetchedKey: string | null;
-  items: CartesianPreviewItem[];
+interface LiveNodeFetchResult {
+  nodeId: Wave6NodeId;
+  ok: boolean;
+  diagramCount: number;
   error: string | null;
 }
 
-function buildLocalSampleTopologies(): CartesianPreviewItem[] {
-  const baseViewBox = { ...DEFAULT_CARTESIAN_VIEWBOX };
-  const basePlotArea = { ...DEFAULT_CARTESIAN_PLOT_AREA };
-
-  const positiveGradient: CartesianDiagramSpec = {
-    version: "1.0",
-    kind: "cartesian",
-    viewBox: baseViewBox,
-    plotArea: basePlotArea,
-    domain: { xMin: -5, xMax: 5, yMin: -6, yMax: 6, xStep: 1, yStep: 2 },
-    axes: {
-      xLabel: "x",
-      yLabel: "y",
-      originLabel: "0",
-      arrows: true,
-      showGrid: true,
-      showMinorGrid: false,
-      showTickLabels: true,
-      tickLabelHalo: true,
-      xTickStep: 1,
-      yTickStep: 2,
-    },
-    lines: [
-      {
-        id: "line-main",
-        slope: 2,
-        yIntercept: -4,
-        points: [
-          { x: -1, y: -6 },
-          { x: 5, y: 6 },
-        ],
-        label: "y = 2x - 4",
-        labelPosition: { x: 266, y: 54 },
-        labelHalo: true,
-        style: "solid",
-        colorRole: "primary",
-        arrows: true,
-        highlightId: "line-main",
-      },
-    ],
-    points: [
-      {
-        id: "pt-y-int",
-        x: 0,
-        y: -4,
-        label: "(0 ; -4)",
-        showCoords: true,
-        marker: "filled",
-        colorRole: "primary",
-        labelX: 138,
-        labelY: 256,
-        labelHalo: true,
-        highlightId: "y-intercept",
-      },
-      {
-        id: "pt-x-int",
-        x: 2,
-        y: 0,
-        label: "(2 ; 0)",
-        showCoords: true,
-        marker: "filled",
-        colorRole: "secondary",
-        labelX: 252,
-        labelY: 138,
-        labelHalo: true,
-        highlightId: "x-intercept",
-      },
-    ],
-    annotations: [
-      {
-        type: "gradient_triangle",
-        id: "grad-tri",
-        fromPoint: { x: 0, y: -4 },
-        toPoint: { x: 2, y: 0 },
-        corner: "horizontal_first",
-        riseLabel: "+4",
-        runLabel: "+2",
-        riseLabelPosition: { x: 252, y: 199 },
-        runLabelPosition: { x: 210, y: 256 },
-        labelHalo: true,
-        showRightAngle: true,
-        colorRole: "accent",
-        highlightId: "gradient",
-      },
-    ],
-    altText:
-      "Cartesian plane showing the straight line y = 2x - 4 with y-intercept (0 ; -4), x-intercept (2 ; 0), and a gradient triangle.",
-    caption: "Positive gradient with intercepts and gradient triangle",
-  };
-
-  const negativeThroughOrigin: CartesianDiagramSpec = {
-    version: "1.0",
-    kind: "cartesian",
-    viewBox: baseViewBox,
-    plotArea: basePlotArea,
-    domain: { xMin: -4, xMax: 4, yMin: -6, yMax: 6, xStep: 1, yStep: 2 },
-    axes: {
-      xLabel: "x",
-      yLabel: "y",
-      originLabel: "0",
-      arrows: true,
-      showGrid: true,
-      showMinorGrid: false,
-      showTickLabels: true,
-      tickLabelHalo: true,
-      xTickStep: 1,
-      yTickStep: 2,
-    },
-    lines: [
-      {
-        id: "line-neg",
-        slope: -3,
-        yIntercept: 0,
-        points: [
-          { x: -2, y: 6 },
-          { x: 2, y: -6 },
-        ],
-        label: "y = -3x",
-        labelPosition: { x: 102, y: 66 },
-        labelHalo: true,
-        style: "solid",
-        colorRole: "primary",
-        arrows: true,
-        highlightId: "line-neg",
-      },
-    ],
-    points: [
-      {
-        id: "pt-a",
-        x: -1,
-        y: 3,
-        label: "A(-1 ; 3)",
-        showCoords: true,
-        marker: "filled",
-        colorRole: "primary",
-        labelX: 112,
-        labelY: 96,
-        labelHalo: true,
-        highlightId: "pt-a",
-      },
-      {
-        id: "pt-b",
-        x: 1,
-        y: -3,
-        label: "B(1 ; -3)",
-        showCoords: true,
-        marker: "filled",
-        colorRole: "primary",
-        labelX: 252,
-        labelY: 222,
-        labelHalo: true,
-        highlightId: "pt-b",
-      },
-    ],
-    annotations: [],
-    altText:
-      "Cartesian plane showing y = -3x passing through the origin with points A(-1 ; 3) and B(1 ; -3).",
-    caption: "Negative gradient passing through the origin",
-  };
-
-  const horizontalAndVertical: CartesianDiagramSpec = {
-    version: "1.0",
-    kind: "cartesian",
-    viewBox: baseViewBox,
-    plotArea: basePlotArea,
-    domain: { xMin: -5, xMax: 5, yMin: -5, yMax: 5, xStep: 1, yStep: 1 },
-    axes: {
-      xLabel: "x",
-      yLabel: "y",
-      originLabel: "0",
-      arrows: true,
-      showGrid: true,
-      showMinorGrid: false,
-      showTickLabels: true,
-      tickLabelHalo: true,
-      xTickStep: 1,
-      yTickStep: 1,
-    },
-    lines: [
-      {
-        id: "line-horiz",
-        slope: 0,
-        yIntercept: 3,
-        points: [
-          { x: -5, y: 3 },
-          { x: 5, y: 3 },
-        ],
-        label: "y = 3",
-        labelPosition: { x: 274, y: 64 },
-        labelHalo: true,
-        style: "solid",
-        colorRole: "primary",
-        arrows: true,
-        highlightId: "line-horiz",
-      },
-      {
-        id: "line-vert",
-        verticalX: -2,
-        points: [
-          { x: -2, y: -5 },
-          { x: -2, y: 5 },
-        ],
-        label: "x = -2",
-        labelPosition: { x: 96, y: 244 },
-        labelHalo: true,
-        style: "dashed",
-        colorRole: "secondary",
-        arrows: true,
-        highlightId: "line-vert",
-      },
-    ],
-    points: [
-      {
-        id: "pt-cross",
-        x: -2,
-        y: 3,
-        label: "(-2 ; 3)",
-        showCoords: true,
-        marker: "filled",
-        colorRole: "accent",
-        labelX: 96,
-        labelY: 64,
-        labelHalo: true,
-        highlightId: "pt-cross",
-      },
-    ],
-    annotations: [],
-    altText:
-      "Cartesian plane showing the horizontal line y = 3 and vertical line x = -2 intersecting at (-2 ; 3).",
-    caption: "Horizontal and vertical lines",
-  };
-
-  const intersectingSystem: CartesianDiagramSpec = {
-    version: "1.0",
-    kind: "cartesian",
-    viewBox: baseViewBox,
-    plotArea: basePlotArea,
-    domain: { xMin: -2, xMax: 6, yMin: -2, yMax: 8, xStep: 1, yStep: 2 },
-    axes: {
-      xLabel: "x",
-      yLabel: "y",
-      originLabel: "0",
-      arrows: true,
-      showGrid: true,
-      showMinorGrid: false,
-      showTickLabels: true,
-      tickLabelHalo: true,
-      xTickStep: 1,
-      yTickStep: 2,
-    },
-    lines: [
-      {
-        id: "line-f",
-        slope: 1,
-        yIntercept: 1,
-        points: [
-          { x: -2, y: -1 },
-          { x: 6, y: 7 },
-        ],
-        label: "y = x + 1",
-        labelPosition: { x: 274, y: 80 },
-        labelHalo: true,
-        style: "solid",
-        colorRole: "primary",
-        arrows: true,
-        highlightId: "line-f",
-      },
-      {
-        id: "line-g",
-        slope: -2,
-        yIntercept: 7,
-        points: [
-          { x: -0.5, y: 8 },
-          { x: 4.5, y: -2 },
-        ],
-        label: "y = -2x + 7",
-        labelPosition: { x: 272, y: 204 },
-        labelHalo: true,
-        style: "solid",
-        colorRole: "secondary",
-        arrows: true,
-        highlightId: "line-g",
-      },
-    ],
-    points: [
-      {
-        id: "pt-int",
-        x: 2,
-        y: 3,
-        label: "P(2 ; 3)",
-        showCoords: true,
-        marker: "filled",
-        colorRole: "accent",
-        labelX: 136,
-        labelY: 136,
-        labelHalo: true,
-        highlightId: "intersection",
-      },
-    ],
-    annotations: [
-      {
-        type: "callout",
-        id: "callout-int",
-        text: "Point of intersection",
-        position: { x: 244, y: 126 },
-        anchorMath: { x: 2, y: 3 },
-        labelHalo: true,
-        colorRole: "accent",
-        highlightId: "intersection",
-      },
-    ],
-    altText:
-      "Cartesian plane showing y = x + 1 and y = -2x + 7 intersecting at P(2 ; 3).",
-    caption: "Intersecting linear system",
-  };
-
-  const decimalCommaIntercepts: CartesianDiagramSpec = {
-    version: "1.0",
-    kind: "cartesian",
-    viewBox: baseViewBox,
-    plotArea: basePlotArea,
-    domain: { xMin: -4, xMax: 4, yMin: -4, yMax: 4, xStep: 1, yStep: 1 },
-    axes: {
-      xLabel: "x",
-      yLabel: "y",
-      originLabel: "0",
-      arrows: true,
-      showGrid: true,
-      showMinorGrid: true,
-      showTickLabels: true,
-      tickLabelHalo: true,
-      xTickStep: 1,
-      yTickStep: 1,
-    },
-    lines: [
-      {
-        id: "line-dec",
-        slope: 1.5,
-        yIntercept: -3,
-        points: [
-          { x: -0.67, y: -4 },
-          { x: 4, y: 3 },
-        ],
-        label: "y = 1,5x - 3",
-        labelPosition: { x: 266, y: 102 },
-        labelHalo: true,
-        style: "solid",
-        colorRole: "primary",
-        arrows: true,
-        highlightId: "line-dec",
-      },
-    ],
-    points: [
-      {
-        id: "pt-dec-1",
-        x: 1,
-        y: -1.5,
-        label: "(1 ; -1,5)",
-        showCoords: true,
-        marker: "filled",
-        colorRole: "primary",
-        labelX: 256,
-        labelY: 222,
-        labelHalo: true,
-        highlightId: "pt-dec-1",
-      },
-      {
-        id: "pt-dec-2",
-        x: 2,
-        y: 0,
-        label: "(2 ; 0)",
-        showCoords: true,
-        marker: "hollow",
-        colorRole: "secondary",
-        labelX: 254,
-        labelY: 138,
-        labelHalo: true,
-        highlightId: "pt-dec-2",
-      },
-    ],
-    annotations: [],
-    altText:
-      "Cartesian plane showing y = 1,5x - 3 with South African decimal comma coordinate (1 ; -1,5) and hollow marker at (2 ; 0).",
-    caption: "South African decimal comma and hollow marker",
-  };
-
-  const denseTablePlot: CartesianDiagramSpec = {
-    version: "1.0",
-    kind: "cartesian",
-    viewBox: baseViewBox,
-    plotArea: basePlotArea,
-    domain: { xMin: -4, xMax: 4, yMin: -6, yMax: 6, xStep: 1, yStep: 2 },
-    axes: {
-      xLabel: "x",
-      yLabel: "y",
-      originLabel: "0",
-      arrows: true,
-      showGrid: true,
-      showMinorGrid: false,
-      showTickLabels: true,
-      tickLabelHalo: true,
-      xTickStep: 1,
-      yTickStep: 2,
-    },
-    lines: [
-      {
-        id: "line-table",
-        slope: 1,
-        yIntercept: 1,
-        points: [
-          { x: -4, y: -3 },
-          { x: 4, y: 5 },
-        ],
-        label: "y = x + 1",
-        labelPosition: { x: 266, y: 48 },
-        labelHalo: true,
-        style: "solid",
-        colorRole: "primary",
-        arrows: true,
-        highlightId: "line-table",
-      },
-    ],
-    points: [
-      {
-        id: "t1",
-        x: -2,
-        y: -1,
-        label: "(-2 ; -1)",
-        showCoords: true,
-        marker: "filled",
-        colorRole: "primary",
-        labelX: 98,
-        labelY: 204,
-        labelHalo: true,
-      },
-      {
-        id: "t2",
-        x: -1,
-        y: 0,
-        label: "(-1 ; 0)",
-        showCoords: true,
-        marker: "filled",
-        colorRole: "primary",
-        labelX: 112,
-        labelY: 136,
-        labelHalo: true,
-      },
-      {
-        id: "t3",
-        x: 0,
-        y: 1,
-        label: "(0 ; 1)",
-        showCoords: true,
-        marker: "filled",
-        colorRole: "primary",
-        labelX: 214,
-        labelY: 122,
-        labelHalo: true,
-      },
-      {
-        id: "t4",
-        x: 2,
-        y: 3,
-        label: "(2 ; 3)",
-        showCoords: true,
-        marker: "filled",
-        colorRole: "primary",
-        labelX: 274,
-        labelY: 108,
-        labelHalo: true,
-      },
-    ],
-    annotations: [],
-    altText:
-      "Cartesian plane showing table-plotted points (-2 ; -1), (-1 ; 0), (0 ; 1), and (2 ; 3) on y = x + 1.",
-    caption: "Multi-point table plot",
-  };
-
-  return [
-    {
-      id: "local-positive-gradient",
-      title: "Positive Gradient with Intercepts",
-      concept_tag: "gr9_linear_graphs_positive",
-      seed: 1,
-      topology: "positive_gradient_intercepts",
-      diagram_spec: positiveGradient,
-      validation_errors: [],
-    },
-    {
-      id: "local-negative-origin",
-      title: "Negative Gradient Through Origin",
-      concept_tag: "gr9_linear_graphs_origin",
-      seed: 1,
-      topology: "negative_gradient_origin",
-      diagram_spec: negativeThroughOrigin,
-      validation_errors: [],
-    },
-    {
-      id: "local-horiz-vert",
-      title: "Horizontal and Vertical Lines",
-      concept_tag: "gr9_linear_graphs_special",
-      seed: 1,
-      topology: "horizontal_vertical_lines",
-      diagram_spec: horizontalAndVertical,
-      validation_errors: [],
-    },
-    {
-      id: "local-intersecting",
-      title: "Intersecting Linear System",
-      concept_tag: "gr9_linear_graphs_intersection",
-      seed: 1,
-      topology: "intersecting_linear_system",
-      diagram_spec: intersectingSystem,
-      validation_errors: [],
-    },
-    {
-      id: "local-decimal-comma",
-      title: "Decimal Comma and Fractional Intercepts",
-      concept_tag: "gr9_linear_graphs_decimals",
-      seed: 1,
-      topology: "decimal_comma_fractional_intercepts",
-      diagram_spec: decimalCommaIntercepts,
-      validation_errors: [],
-    },
-    {
-      id: "local-table-plot",
-      title: "Dense Multi-Point Table Plot",
-      concept_tag: "gr9_linear_graphs_table",
-      seed: 1,
-      topology: "dense_multi_point_table_plot",
-      diagram_spec: denseTablePlot,
-      validation_errors: [],
-    },
-  ];
-}
-
-function extractCartesianPreviewItems(payload: unknown): CartesianPreviewItem[] {
-  if (Array.isArray(payload)) {
-    return payload as CartesianPreviewItem[];
-  }
-  if (payload && typeof payload === "object") {
-    const typed = payload as Partial<CartesianPreviewResponse> &
-      Record<string, unknown>;
-    if (Array.isArray(typed.diagrams)) {
-      return typed.diagrams;
-    }
-  }
-  throw new Error(
-    "Unexpected response format from /v1/dev/cartesian-preview."
-  );
+interface LiveFetchState {
+  fetchedNonce: number | null;
+  items: CartesianWorkbenchItem[];
+  nodeResults: LiveNodeFetchResult[];
+  backendOffline: boolean;
+  offlineDetail: string | null;
 }
 
 function collectHighlightIds(spec: CartesianDiagramSpec): string[] {
@@ -589,57 +46,95 @@ function collectHighlightIds(spec: CartesianDiagramSpec): string[] {
   return Array.from(ids);
 }
 
-interface CartesianPreviewCardProps {
-  item: CartesianPreviewItem;
+interface CartesianWorkbenchCardProps {
+  item: CartesianWorkbenchItem;
   viewportMode: ViewportMode;
 }
 
-function CartesianPreviewCard({
+function CartesianWorkbenchCard({
   item,
   viewportMode,
-}: CartesianPreviewCardProps) {
+}: CartesianWorkbenchCardProps) {
   const [selectedHighlight, setSelectedHighlight] = useState<string | null>(
     null
   );
-  const highlightOptions = collectHighlightIds(item.diagram_spec);
-  const hasErrors = item.validation_errors && item.validation_errors.length > 0;
+  const isMobileViewport = viewportMode === "mobile";
+  const highlightOptions = item.spec ? collectHighlightIds(item.spec) : [];
+  const isValid = item.spec !== null && item.validationError === null;
+  const altText = item.spec?.altText ?? "No altText available";
 
   return (
-    <article className="flex flex-col rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-      <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+    <article
+      className={
+        isMobileViewport
+          ? "mx-auto flex w-full max-w-[360px] flex-col rounded-2xl border-2 border-slate-300 bg-white p-3.5 shadow-md"
+          : "flex flex-col rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+      }
+    >
+      {isMobileViewport ? (
+        <div className="mb-2.5 flex items-center justify-between border-b border-slate-100 pb-2 text-[11px] font-medium text-slate-500">
+          <span>Mobile Audit Frame</span>
+          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700">
+            360 px
+          </span>
+        </div>
+      ) : null}
+
+      <div className="mb-3 flex items-start justify-between gap-2.5">
         <div className="min-w-0">
-          <h2 className="text-sm font-semibold text-slate-900">{item.title}</h2>
-          <p className="text-xs text-slate-500">
-            Seed {item.seed}
-            {item.topology ? ` · ${item.topology}` : ""}
+          <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+            <span className="inline-block rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-xs font-medium text-indigo-700">
+              {item.nodeId}
+            </span>
+            <span className="inline-block rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600">
+              {item.source === "live"
+                ? `Diagram ${item.diagramIndex} of ${item.diagramTotal}`
+                : "Built-In Fixture"}
+            </span>
+          </div>
+          <h2 className="text-sm font-semibold text-slate-900 sm:text-base">
+            {item.title}
+          </h2>
+          <p className="mt-1 text-xs leading-relaxed text-slate-600">
+            {altText}
           </p>
         </div>
+
         <span
-          className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${
-            hasErrors
-              ? "bg-rose-50 text-rose-700 ring-1 ring-rose-200"
-              : "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
-          }`}
+          className={
+            isValid
+              ? "shrink-0 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700"
+              : "shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-xs font-medium text-rose-700"
+          }
         >
-          {hasErrors
-            ? `${item.validation_errors.length} Issues`
-            : "Valid v1.0"}
+          {isValid ? "Valid v1.0" : "Invalid Spec"}
         </span>
       </div>
 
-      <div
-        className={`mx-auto w-full overflow-hidden rounded-lg border border-slate-100 bg-white p-2 ${
-          viewportMode === "mobile" ? "max-w-[336px]" : "max-w-full"
-        }`}
-      >
-        <CartesianDiagram
-          spec={item.diagram_spec}
-          activeHighlightIds={
-            selectedHighlight ? [selectedHighlight] : undefined
+      {item.validationError ? (
+        <div className="mb-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+          <p className="font-semibold text-rose-900">Validation Issue</p>
+          <p className="mt-1">{item.validationError}</p>
+        </div>
+      ) : null}
+
+      {item.spec ? (
+        <div
+          className={
+            isMobileViewport
+              ? "flex flex-1 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-white p-1.5"
+              : "flex flex-1 items-center justify-center overflow-hidden rounded-lg border border-slate-100 bg-slate-50/50 p-3"
           }
-          className="w-full"
-        />
-      </div>
+        >
+          <CartesianDiagram
+            spec={item.spec}
+            activeHighlightIds={
+              selectedHighlight ? [selectedHighlight] : undefined
+            }
+            className="w-full"
+          />
+        </div>
+      ) : null}
 
       {highlightOptions.length > 0 ? (
         <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2.5">
@@ -647,7 +142,7 @@ function CartesianPreviewCard({
           <button
             type="button"
             onClick={() => setSelectedHighlight(null)}
-            className={`rounded-md px-2 py-1 text-xs font-medium transition cursor-pointer ${
+            className={`cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition ${
               selectedHighlight === null
                 ? "bg-indigo-600 text-white"
                 : "bg-slate-100 text-slate-700 hover:bg-slate-200"
@@ -660,7 +155,7 @@ function CartesianPreviewCard({
               key={hid}
               type="button"
               onClick={() => setSelectedHighlight(hid)}
-              className={`rounded-md px-2 py-1 text-xs font-medium transition cursor-pointer ${
+              className={`cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition ${
                 selectedHighlight === hid
                   ? "bg-indigo-600 text-white"
                   : "bg-slate-100 text-slate-700 hover:bg-slate-200"
@@ -672,21 +167,19 @@ function CartesianPreviewCard({
         </div>
       ) : null}
 
-      {hasErrors ? (
-        <ul className="mt-3 list-disc space-y-1 rounded-lg bg-rose-50 px-5 py-2 text-xs text-rose-800">
-          {item.validation_errors.map((err, idx) => (
-            <li key={idx}>{err}</li>
-          ))}
-        </ul>
-      ) : null}
-
-      <details className="mt-3 border-t border-slate-100 pt-2 text-xs text-slate-600">
-        <summary className="cursor-pointer font-medium text-slate-700 hover:text-indigo-700">
-          Inspect diagram_spec JSON
+      <details className="mt-3 rounded-lg border border-slate-200 bg-slate-50">
+        <summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-slate-700 hover:text-indigo-700">
+          Inspect JSON &amp; Alt Text
         </summary>
-        <pre className="mt-2 max-h-60 overflow-auto rounded-lg bg-slate-900 p-3 text-[11px] text-slate-100">
-          {JSON.stringify(item.diagram_spec, null, 2)}
-        </pre>
+        <div className="space-y-2 border-t border-slate-200 p-3">
+          <div className="rounded-md border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-700">
+            <span className="font-semibold text-slate-900">altText: </span>
+            {altText}
+          </div>
+          <pre className="max-h-72 overflow-auto rounded-lg bg-slate-900 p-3 font-mono text-[11px] leading-relaxed text-slate-100">
+            {item.rawJson}
+          </pre>
+        </div>
       </details>
     </article>
   );
@@ -696,7 +189,7 @@ export default function CartesianPreviewPage() {
   if (!isDevRoutesEnvEnabled()) {
     return (
       <main className="flex flex-1 items-center justify-center bg-slate-50 px-4 py-16 text-slate-900">
-        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 text-center shadow-xs space-y-2">
+        <div className="w-full max-w-md space-y-2 rounded-2xl border border-slate-200 bg-white p-6 text-center shadow-xs">
           <h1 className="text-lg font-bold text-slate-900">
             Page Not Available
           </h1>
@@ -711,271 +204,431 @@ export default function CartesianPreviewPage() {
 }
 
 function CartesianPreviewWorkbench() {
-  const [sourceMode, setSourceMode] = useState<DataSourceMode>("backend");
-  const [viewportMode, setViewportMode] = useState<ViewportMode>("mobile");
-  const [seed, setSeed] = useState<number>(1);
-  const [seedInput, setSeedInput] = useState<string>("1");
-  const [nonce, setNonce] = useState<number>(0);
-  const [fetchState, setFetchState] = useState<FetchState>({
-    fetchedKey: null,
+  const [previewMode, setPreviewMode] = useState<PreviewMode>("live");
+  const [viewportMode, setViewportMode] = useState<ViewportMode>("desktop");
+  const [selectedNode, setSelectedNode] = useState<NodeFilter>("all");
+  const [refreshNonce, setRefreshNonce] = useState<number>(0);
+  const [liveState, setLiveState] = useState<LiveFetchState>({
+    fetchedNonce: null,
     items: [],
-    error: null,
+    nodeResults: [],
+    backendOffline: false,
+    offlineDetail: null,
   });
 
-  const localItems = React.useMemo(() => buildLocalSampleTopologies(), []);
-  const requestKey = `${seed}-${nonce}`;
+  const fixtureItems = useMemo(() => buildWave6Fixtures(), []);
 
   useEffect(() => {
-    if (sourceMode !== "backend") {
+    if (previewMode !== "live") {
       return;
     }
+
     const controller = new AbortController();
     const apiBase = getApiBaseUrl();
-    const endpoint = `${apiBase}/v1/dev/cartesian-preview?seed=${encodeURIComponent(String(seed))}`;
 
     (async () => {
-      try {
-        const response = await fetch(endpoint, {
-          signal: controller.signal,
-          headers: getAuthHeaders({ Accept: "application/json" }),
-        });
-        if (!response.ok) {
-          throw new Error(
-            `Backend returned HTTP ${response.status}${response.statusText ? ` (${response.statusText})` : ""}.`
-          );
-        }
-        const payload: unknown = await response.json();
-        const items = extractCartesianPreviewItems(payload);
-        if (!controller.signal.aborted) {
-          setFetchState({
-            fetchedKey: requestKey,
-            items,
-            error: null,
-          });
-        }
-      } catch (err: unknown) {
-        if (controller.signal.aborted) {
-          return;
-        }
-        const detail =
-          err instanceof Error ? err.message : "Unknown network error.";
-        setFetchState({
-          fetchedKey: requestKey,
-          items: [],
-          error: `Unable to load Cartesian previews from ${endpoint}. Switch to Local Fixtures to inspect sample topologies offline. (${detail})`,
-        });
+      const settled = await Promise.all(
+        WAVE6_NODES.map(async (node) => {
+          const endpoint = `${apiBase}/v1/curriculum/nodes/${encodeURIComponent(node.id)}/lesson`;
+          try {
+            const response = await fetch(endpoint, {
+              method: "GET",
+              headers: getAuthHeaders({ Accept: "application/json" }),
+              cache: "no-store",
+              signal: controller.signal,
+            });
+            if (!response.ok) {
+              return {
+                nodeId: node.id,
+                ok: false,
+                items: [] as CartesianWorkbenchItem[],
+                error: `HTTP ${response.status}${response.statusText ? ` (${response.statusText})` : ""}`,
+                networkError: false,
+              };
+            }
+            const payload = (await response.json()) as {
+              lesson_markdown?: string | null;
+            } | null;
+            const markdown = payload?.lesson_markdown ?? "";
+            const extracted = extractCartesianDiagramsFromMarkdown(
+              node.id,
+              markdown
+            );
+            return {
+              nodeId: node.id,
+              ok: true,
+              items: extracted,
+              error: null,
+              networkError: false,
+            };
+          } catch (err: unknown) {
+            const detail =
+              err instanceof Error ? err.message : "Network request failed.";
+            return {
+              nodeId: node.id,
+              ok: false,
+              items: [] as CartesianWorkbenchItem[],
+              error: detail,
+              networkError: true,
+            };
+          }
+        })
+      );
+
+      if (controller.signal.aborted) {
+        return;
       }
+
+      const allItems = settled.flatMap((entry) => entry.items);
+      const nodeResults: LiveNodeFetchResult[] = settled.map((entry) => ({
+        nodeId: entry.nodeId,
+        ok: entry.ok,
+        diagramCount: entry.items.length,
+        error: entry.error,
+      }));
+      const failedCount = settled.filter((entry) => !entry.ok).length;
+      const backendOffline = failedCount === WAVE6_NODES.length;
+      const firstError =
+        settled.find((entry) => entry.error !== null)?.error ?? null;
+
+      setLiveState({
+        fetchedNonce: refreshNonce,
+        items: allItems,
+        nodeResults,
+        backendOffline,
+        offlineDetail: firstError
+          ? `Could not load live Wave 6 lessons from ${apiBase} (${firstError}).`
+          : null,
+      });
     })();
 
     return () => {
       controller.abort();
     };
-  }, [sourceMode, seed, requestKey]);
+  }, [previewMode, refreshNonce]);
 
-  const applySeed = (nextSeed: number) => {
-    const clamped = Math.max(0, Math.floor(nextSeed));
-    setSeed(clamped);
-    setSeedInput(String(clamped));
-  };
+  const isLoadingLive =
+    previewMode === "live" && liveState.fetchedNonce !== refreshNonce;
+  const sourceItems = previewMode === "live" ? liveState.items : fixtureItems;
 
-  const handleSeedInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const raw = e.target.value;
-    setSeedInput(raw);
-    if (raw.trim() === "") {
-      return;
+  const filteredItems = useMemo(() => {
+    if (selectedNode === "all") {
+      return sourceItems;
     }
-    const parsed = Number.parseInt(raw, 10);
-    if (!Number.isNaN(parsed) && parsed >= 0) {
-      setSeed(parsed);
+    return sourceItems.filter((item) => item.nodeId === selectedNode);
+  }, [sourceItems, selectedNode]);
+
+  const countsByNode = useMemo(() => {
+    const counts: Record<Wave6NodeId, number> = {
+      gr9_pfa_014: 0,
+      gr9_pfa_015: 0,
+      gr9_pfa_016: 0,
+      gr9_pfa_017: 0,
+      gr9_pfa_018: 0,
+      gr9_pfa_019: 0,
+    };
+    for (const item of sourceItems) {
+      counts[item.nodeId] += 1;
     }
-  };
+    return counts;
+  }, [sourceItems]);
 
-  const handleSeedInputBlur = () => {
-    const parsed = Number.parseInt(seedInput, 10);
-    if (Number.isNaN(parsed) || parsed < 0) {
-      setSeedInput(String(seed));
-    } else {
-      applySeed(parsed);
-    }
-  };
-
-  const handleRandomiseSeed = () => {
-    const randomSeed = Math.floor(Math.random() * 999999) + 1;
-    applySeed(randomSeed);
-  };
-
-  const isLoading =
-    sourceMode === "backend" && fetchState.fetchedKey !== requestKey;
-  const displayedItems =
-    sourceMode === "local" ? localItems : fetchState.items;
+  const isMobileViewport = viewportMode === "mobile";
+  const failedLiveNodes = liveState.nodeResults.filter((res) => !res.ok);
 
   return (
-    <main className="min-h-screen w-full overflow-x-hidden bg-slate-50 px-3 py-6 text-slate-900 sm:px-6">
-      <div className="mx-auto max-w-6xl space-y-5">
-        <header className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:p-5">
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-            <div className="space-y-1">
-              <h1 className="text-lg font-bold text-slate-900 sm:text-xl">
-                Cartesian Plane Preview Workbench
-              </h1>
-              <p className="text-xs text-slate-600 sm:text-sm">
-                Grade 9 CAPS Linear Graphs · Deterministic{" "}
-                <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs text-indigo-800">
-                  kind: &quot;cartesian&quot;
-                </code>{" "}
-                v1.0 Renderer
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <div
-                role="group"
-                aria-label="Data Source"
-                className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-medium"
-              >
-                <button
-                  type="button"
-                  onClick={() => setSourceMode("backend")}
-                  className={`rounded-md px-3 py-1.5 transition cursor-pointer ${
-                    sourceMode === "backend"
-                      ? "bg-white text-indigo-700 shadow-2xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
-                >
-                  Live Backend
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSourceMode("local")}
-                  className={`rounded-md px-3 py-1.5 transition cursor-pointer ${
-                    sourceMode === "local"
-                      ? "bg-white text-indigo-700 shadow-2xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
-                >
-                  Local Fixtures
-                </button>
-              </div>
-
-              <div
-                role="group"
-                aria-label="Viewport Frame"
-                className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-medium"
-              >
-                <button
-                  type="button"
-                  onClick={() => setViewportMode("mobile")}
-                  className={`rounded-md px-3 py-1.5 transition cursor-pointer ${
-                    viewportMode === "mobile"
-                      ? "bg-white text-indigo-700 shadow-2xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
-                >
-                  360 px Mobile
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setViewportMode("desktop")}
-                  className={`rounded-md px-3 py-1.5 transition cursor-pointer ${
-                    viewportMode === "desktop"
-                      ? "bg-white text-indigo-700 shadow-2xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
-                >
-                  Desktop
-                </button>
-              </div>
-            </div>
+    <main className="min-h-screen w-full overflow-x-hidden bg-slate-50 text-slate-900">
+      <div className="mx-auto max-w-7xl px-3 py-6 sm:px-6 lg:px-8">
+        <header className="mb-6 flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
+              Cartesian Plane Preview
+            </h1>
+            <p className="mt-1 text-sm text-slate-600">
+              Visual contact-sheet workbench for Wave 6 Grade 9 Linear Graphs (
+              <code className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-xs text-slate-800">
+                gr9_pfa_014
+              </code>
+              –
+              <code className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-xs text-slate-800">
+                gr9_pfa_019
+              </code>
+              ) across Desktop and Mobile (360 px) viewports.
+            </p>
           </div>
 
-          {sourceMode === "backend" ? (
-            <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
-              <label
-                htmlFor="cartesian-seed-input"
-                className="text-xs font-medium text-slate-700"
-              >
-                Seed
-              </label>
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* Mode Toggle */}
+            <div
+              role="tablist"
+              aria-label="Preview Source Mode"
+              className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-white p-1 shadow-xs"
+            >
               <button
                 type="button"
-                onClick={() => applySeed(Math.max(0, seed - 1))}
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                role="tab"
+                aria-selected={previewMode === "live"}
+                onClick={() => setPreviewMode("live")}
+                className={
+                  previewMode === "live"
+                    ? "cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition sm:text-sm"
+                    : "cursor-pointer rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 sm:text-sm"
+                }
               >
-                Prev
-              </button>
-              <input
-                id="cartesian-seed-input"
-                type="number"
-                min={0}
-                value={seedInput}
-                onChange={handleSeedInputChange}
-                onBlur={handleSeedInputBlur}
-                className="w-24 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 tabular-nums focus:border-indigo-500 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => applySeed(seed + 1)}
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                Next
+                Live Wave 6 Lessons (gr9_pfa_014–019)
               </button>
               <button
                 type="button"
-                onClick={handleRandomiseSeed}
-                className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 cursor-pointer"
+                role="tab"
+                aria-selected={previewMode === "fixtures"}
+                onClick={() => setPreviewMode("fixtures")}
+                className={
+                  previewMode === "fixtures"
+                    ? "cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition sm:text-sm"
+                    : "cursor-pointer rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 sm:text-sm"
+                }
               >
-                Randomise Seed
-              </button>
-              <button
-                type="button"
-                onClick={() => setNonce((n) => n + 1)}
-                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                Refresh
+                Built-In Fixtures
               </button>
             </div>
-          ) : null}
+
+            {/* Viewport Width Toggle */}
+            <div
+              role="group"
+              aria-label="Viewport Width"
+              className="inline-flex rounded-xl border border-slate-200 bg-white p-1 shadow-xs"
+            >
+              <button
+                type="button"
+                aria-pressed={viewportMode === "desktop"}
+                onClick={() => setViewportMode("desktop")}
+                className={
+                  viewportMode === "desktop"
+                    ? "cursor-pointer rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition sm:text-sm"
+                    : "cursor-pointer rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 sm:text-sm"
+                }
+              >
+                Desktop
+              </button>
+              <button
+                type="button"
+                aria-pressed={viewportMode === "mobile"}
+                onClick={() => setViewportMode("mobile")}
+                className={
+                  viewportMode === "mobile"
+                    ? "cursor-pointer rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition sm:text-sm"
+                    : "cursor-pointer rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 sm:text-sm"
+                }
+              >
+                Mobile (360 px)
+              </button>
+            </div>
+          </div>
         </header>
 
-        {sourceMode === "backend" && fetchState.error ? (
-          <div
-            role="alert"
-            className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900 sm:text-sm"
-          >
-            <p className="font-semibold">Backend Preview Unavailable</p>
-            <p className="mt-1">{fetchState.error}</p>
+        {/* Node Filter Pills & Live Refresh Bar */}
+        <section
+          aria-label="Node Filters"
+          className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5 shadow-xs sm:p-4"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setSourceMode("local")}
-              className="mt-3 rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-800 cursor-pointer"
+              onClick={() => setSelectedNode("all")}
+              className={`cursor-pointer rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                selectedNode === "all"
+                  ? "bg-indigo-600 text-white shadow-2xs"
+                  : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+              }`}
             >
-              Switch to Local Fixtures
+              All ({sourceItems.length})
             </button>
+            {WAVE6_NODES.map((node) => {
+              const count = countsByNode[node.id];
+              const isSelected = selectedNode === node.id;
+              return (
+                <button
+                  key={node.id}
+                  type="button"
+                  onClick={() => setSelectedNode(node.id)}
+                  title={node.title}
+                  className={`cursor-pointer rounded-full px-3 py-1.5 font-mono text-xs font-medium transition ${
+                    isSelected
+                      ? "bg-indigo-600 text-white shadow-2xs"
+                      : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  {node.id}
+                  <span
+                    className={`ml-1 font-sans ${
+                      isSelected ? "text-indigo-100" : "text-slate-500"
+                    }`}
+                  >
+                    ({count})
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {previewMode === "live" ? (
+            <div className="flex items-center gap-2">
+              {isLoadingLive ? (
+                <span className="text-xs text-slate-500" role="status">
+                  Fetching live lessons…
+                </span>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => setRefreshNonce((n) => n + 1)}
+                disabled={isLoadingLive}
+                className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Refresh Live Lessons
+              </button>
+            </div>
+          ) : (
+            <span className="text-xs font-medium text-slate-500">
+              Showing {filteredItems.length} of {fixtureItems.length} Wave 6
+              fixtures
+            </span>
+          )}
+        </section>
+
+        {/* Non-blocking Offline Notice in Live Mode */}
+        {previewMode === "live" && !isLoadingLive && liveState.backendOffline ? (
+          <div
+            role="status"
+            className="mb-6 rounded-xl border border-amber-200 bg-amber-50 p-4 text-amber-900 sm:p-5"
+          >
+            <h2 className="text-sm font-semibold text-amber-950 sm:text-base">
+              Local Backend Offline
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-amber-900 sm:text-sm">
+              {liveState.offlineDetail ??
+                "Unable to reach the Axiom backend lesson endpoints."}{" "}
+              Switch to Built-In Fixtures to inspect all 6 Wave 6 Grade 9 Linear
+              Graphs topologies offline.
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPreviewMode("fixtures")}
+                className="cursor-pointer rounded-lg bg-amber-700 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-amber-800 sm:text-sm"
+              >
+                Switch to Built-In Fixtures
+              </button>
+              <button
+                type="button"
+                onClick={() => setRefreshNonce((n) => n + 1)}
+                className="cursor-pointer rounded-lg border border-amber-300 bg-white px-3.5 py-1.5 text-xs font-medium text-amber-900 transition hover:bg-amber-100 sm:text-sm"
+              >
+                Retry Live Lessons
+              </button>
+            </div>
           </div>
         ) : null}
 
-        {isLoading ? (
-          <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-            Loading Cartesian preview topologies for seed {seed}…
+        {/* Partial Live Fetch Warning (when backend is reachable but some nodes failed) */}
+        {previewMode === "live" &&
+        !isLoadingLive &&
+        !liveState.backendOffline &&
+        failedLiveNodes.length > 0 ? (
+          <div
+            role="status"
+            className="mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900"
+          >
+            <span className="font-semibold">Some lesson nodes were unavailable: </span>
+            {failedLiveNodes
+              .map((res) => `${res.nodeId} (${res.error ?? "error"})`)
+              .join(", ")}
+            .
           </div>
-        ) : (
-          <section
-            aria-label="Cartesian Diagram Previews"
+        ) : null}
+
+        {/* Loading Skeleton */}
+        {isLoadingLive ? (
+          <div
             className={
-              viewportMode === "mobile"
-                ? "grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3"
-                : "grid grid-cols-1 gap-5 md:grid-cols-2"
+              isMobileViewport
+                ? "grid grid-cols-1 gap-6"
+                : "grid grid-cols-1 gap-6 md:grid-cols-2"
             }
           >
-            {displayedItems.map((item) => (
-              <CartesianPreviewCard
-                key={`${sourceMode}-${item.id}-${item.seed}`}
+            {Array.from({ length: 6 }, (_, idx) => (
+              <div
+                key={`cartesian-skeleton-${idx}`}
+                className={
+                  isMobileViewport
+                    ? "mx-auto w-full max-w-[360px] animate-pulse rounded-2xl border-2 border-slate-200 bg-white p-4 shadow-xs"
+                    : "animate-pulse rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+                }
+              >
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <div className="h-5 w-36 rounded bg-slate-200" />
+                  <div className="h-5 w-16 rounded-full bg-slate-200" />
+                </div>
+                <div className="h-60 rounded-lg bg-slate-100" />
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        {/* Empty State (Live mode reachable, but selected filter has 0 diagrams) */}
+        {!isLoadingLive &&
+        !liveState.backendOffline &&
+        filteredItems.length === 0 ? (
+          <div className="rounded-xl border border-slate-200 bg-white p-8 text-center shadow-xs">
+            <h2 className="text-sm font-semibold text-slate-900">
+              No Cartesian Diagrams Found
+            </h2>
+            <p className="mt-1 text-xs text-slate-600 sm:text-sm">
+              {selectedNode === "all"
+                ? "None of the live Wave 6 lessons currently include a fenced cartesian-diagram block."
+                : `No fenced cartesian-diagram blocks were found in ${selectedNode}.`}
+            </p>
+            <div className="mt-4 flex flex-wrap justify-center gap-2">
+              {selectedNode !== "all" ? (
+                <button
+                  type="button"
+                  onClick={() => setSelectedNode("all")}
+                  className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Show All Nodes
+                </button>
+              ) : null}
+              {previewMode === "live" ? (
+                <button
+                  type="button"
+                  onClick={() => setPreviewMode("fixtures")}
+                  className="cursor-pointer rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
+                >
+                  Open Built-In Fixtures
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {/* Contact Sheet Grid */}
+        {!isLoadingLive && filteredItems.length > 0 ? (
+          <section
+            aria-label="Cartesian Diagram Contact Sheet"
+            className={
+              isMobileViewport
+                ? "grid grid-cols-1 gap-6 lg:grid-cols-2 xl:grid-cols-3"
+                : "grid grid-cols-1 gap-6 md:grid-cols-2"
+            }
+          >
+            {filteredItems.map((item) => (
+              <CartesianWorkbenchCard
+                key={`${previewMode}-${item.id}`}
                 item={item}
                 viewportMode={viewportMode}
               />
             ))}
           </section>
-        )}
+        ) : null}
       </div>
     </main>
   );
