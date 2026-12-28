@@ -2,10 +2,20 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import { CartesianDiagram } from "@/components/geometry/CartesianDiagram";
+import { SaLatexMath } from "@/components/LessonPlayer";
+import { sanitizeLatexForSaMath } from "@/components/notebook/LessonMarkdownRenderer";
+import SketchGateCard, {
+  type SketchAnchorValueMap,
+} from "@/components/sketch/SketchGateCard";
 import { getApiBaseUrl } from "@/lib/api";
 import { getAuthHeaders, isDevRoutesEnvEnabled } from "@/lib/auth";
 import type { CartesianDiagramSpec } from "@/lib/cartesianSpec";
+import type { SketchSelfCheckResponse } from "@/lib/practiceApi";
 import { extractCartesianDiagramsFromMarkdown } from "./cartesianMarkdownParser";
+import {
+  buildOptionBSketchFixtures,
+  type OptionBSketchFixture,
+} from "./optionBSketchFixtures";
 import {
   WAVE6_NODES,
   buildWave6Fixtures,
@@ -13,7 +23,7 @@ import {
   type Wave6NodeId,
 } from "./wave6Fixtures";
 
-type PreviewMode = "live" | "fixtures";
+type PreviewMode = "live" | "fixtures" | "option_b";
 type ViewportMode = "desktop" | "mobile";
 type NodeFilter = "all" | Wave6NodeId;
 
@@ -185,6 +195,143 @@ function CartesianWorkbenchCard({
   );
 }
 
+interface OptionBPreviewCardProps {
+  fixture: OptionBSketchFixture;
+  viewportMode: ViewportMode;
+}
+
+function OptionBPreviewCard({
+  fixture,
+  viewportMode,
+}: OptionBPreviewCardProps) {
+  const [values, setValues] = useState<SketchAnchorValueMap>(
+    () => fixture.initialValues
+  );
+  const [selfCheckResult, setSelfCheckResult] =
+    useState<SketchSelfCheckResponse | null>(null);
+  const [previewNote, setPreviewNote] = useState<string | null>(null);
+  const [resetNonce, setResetNonce] = useState<number>(0);
+
+  const isMobileViewport = viewportMode === "mobile";
+
+  const handleResetFixture = () => {
+    setValues(fixture.initialValues);
+    setSelfCheckResult(null);
+    setPreviewNote(null);
+    setResetNonce((n) => n + 1);
+  };
+
+  return (
+    <article
+      data-testid={`option-b-fixture-${fixture.id}`}
+      className={
+        isMobileViewport
+          ? "mx-auto flex w-full max-w-[360px] flex-col rounded-2xl border-2 border-slate-300 bg-white p-3.5 shadow-md"
+          : "flex flex-col rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+      }
+    >
+      {isMobileViewport ? (
+        <div className="mb-2.5 flex items-center justify-between border-b border-slate-100 pb-2 text-[11px] font-medium text-slate-500">
+          <span>Mobile Audit Frame</span>
+          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700">
+            360 px
+          </span>
+        </div>
+      ) : null}
+
+      <div className="mb-3 flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+            <span className="inline-block rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700">
+              {fixture.stageLabel}
+            </span>
+            <span className="inline-block rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-600">
+              {fixture.subVariant}
+            </span>
+            {fixture.misconceptionBadge ? (
+              <span className="inline-block rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-800">
+                {fixture.misconceptionBadge}
+              </span>
+            ) : null}
+          </div>
+          <h2 className="text-sm font-semibold text-slate-900 sm:text-base">
+            {fixture.title}
+          </h2>
+          <p className="mt-1 text-xs leading-relaxed text-slate-600">
+            {fixture.subtitle}
+          </p>
+        </div>
+
+        {(selfCheckResult !== null || previewNote !== null) && (
+          <button
+            type="button"
+            onClick={handleResetFixture}
+            className="shrink-0 cursor-pointer rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Reset
+          </button>
+        )}
+      </div>
+
+      <div className="mb-3 rounded-xl border border-slate-100 bg-slate-50/60 px-3 py-2.5 text-sm font-medium text-slate-900">
+        <SaLatexMath content={sanitizeLatexForSaMath(fixture.promptLatex)} />
+      </div>
+
+      <SketchGateCard
+        key={`${fixture.id}-${resetNonce}`}
+        sketchPrompt={fixture.sketchPrompt}
+        values={values}
+        onChange={setValues}
+        onSubmitAnchors={(answers, isSlipRetry) => {
+          const summary = answers.map((a) => `(${a.x} ; ${a.y})`).join(", ");
+          setPreviewNote(
+            `Simulated submit (is_slip_retry=${String(isSlipRetry)}): ${summary}`
+          );
+        }}
+        onSubmitSelfCheck={({ outcome, checkedIds, failedCheckIds }) => {
+          setSelfCheckResult({
+            session_id: `preview-${fixture.id}`,
+            attempt_id: fixture.submitResult?.event_id ?? "preview-attempt",
+            outcome,
+            checked_ids: checkedIds,
+            failed_check_ids: failedCheckIds,
+            next_action:
+              outcome === "matched" ? "advance" : "spawn_twin_sub_variant",
+            recommended_sub_variant:
+              outcome === "mismatch" ? fixture.subVariant : null,
+            next_problem: null,
+          });
+        }}
+        onAdvanceNext={() =>
+          setPreviewNote("Simulated transition: Next problem unlocked.")
+        }
+        onTrySimilar={() =>
+          setPreviewNote(
+            `Simulated transition: Loading twin problem (${fixture.subVariant}).`
+          )
+        }
+        onProceedToTwin={() =>
+          setPreviewNote(
+            `Simulated transition: Spawning twin sketch (${fixture.subVariant}) with fresh numbers.`
+          )
+        }
+        submitResult={fixture.submitResult}
+        selfCheckResult={selfCheckResult}
+        dark={false}
+      />
+
+      {previewNote ? (
+        <div
+          role="status"
+          className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
+        >
+          {previewNote}
+        </div>
+      ) : null}
+    </article>
+  );
+}
+
 export default function CartesianPreviewPage() {
   if (!isDevRoutesEnvEnabled()) {
     return (
@@ -217,6 +364,7 @@ function CartesianPreviewWorkbench() {
   });
 
   const fixtureItems = useMemo(() => buildWave6Fixtures(), []);
+  const optionBFixtures = useMemo(() => buildOptionBSketchFixtures(), []);
 
   useEffect(() => {
     if (previewMode !== "live") {
@@ -390,6 +538,19 @@ function CartesianPreviewWorkbench() {
               >
                 Built-In Fixtures
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={previewMode === "option_b"}
+                onClick={() => setPreviewMode("option_b")}
+                className={
+                  previewMode === "option_b"
+                    ? "cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition sm:text-sm"
+                    : "cursor-pointer rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 sm:text-sm"
+                }
+              >
+                Option B Sketching (4 States)
+              </button>
             </div>
 
             {/* Viewport Width Toggle */}
@@ -426,7 +587,40 @@ function CartesianPreviewWorkbench() {
           </div>
         </header>
 
+        {/* Option B Pen-and-Paper Sketching Workbench (All 4 States) */}
+        {previewMode === "option_b" ? (
+          <section
+            aria-label="Option B Pen-and-Paper Sketching Fixtures"
+            className="space-y-5"
+          >
+            <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 shadow-xs sm:text-sm">
+              Inspecting all 4 Option B learner states (Working, Attempt 1 Retry
+              with <code className="font-mono text-slate-800">COORDINATE_SWAP</code>,
+              Revealed 3-Point Self-Check, and Retries Exhausted). Toggle{" "}
+              <span className="font-semibold text-slate-800">Mobile (360 px)</span>{" "}
+              above to audit touch targets and spacing.
+            </div>
+            <div
+              className={
+                isMobileViewport
+                  ? "grid grid-cols-1 gap-6 lg:grid-cols-2"
+                  : "grid grid-cols-1 gap-6 xl:grid-cols-2"
+              }
+            >
+              {optionBFixtures.map((fixture) => (
+                <OptionBPreviewCard
+                  key={fixture.id}
+                  fixture={fixture}
+                  viewportMode={viewportMode}
+                />
+              ))}
+            </div>
+          </section>
+        ) : null}
+
         {/* Node Filter Pills & Live Refresh Bar */}
+        {previewMode !== "option_b" ? (
+        <>
         <section
           aria-label="Node Filters"
           className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5 shadow-xs sm:p-4"
@@ -628,6 +822,8 @@ function CartesianPreviewWorkbench() {
               />
             ))}
           </section>
+        ) : null}
+        </>
         ) : null}
       </div>
     </main>

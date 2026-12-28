@@ -15,7 +15,9 @@ import type {
   StatementReasonSpec,
   VisualPayload,
 } from "../components/LessonPlayer";
-import type { AnyDiagramSpec } from "./geometryTypes";
+import type { AnyDiagramSpec, CartesianDiagramSpec } from "./geometryTypes";
+import { validateCartesianDiagramSpec } from "./cartesianSpec";
+import type { CanonicalSketchAnchor } from "./practiceApi";
 import { formatCapsStrandLabel } from "./capsStrand";
 
 // ---------------------------------------------------------------------------
@@ -600,11 +602,13 @@ export interface PackQuestionItem {
   prompt_sa_latex: string;
   ui_input_type?: string | null;
   diagram_spec?: AnyDiagramSpec | null;
+  solution_visual_spec?: CartesianDiagramSpec | null;
   visual_payload?: VisualPayload | null;
   mc_options?: MultipleChoiceOption[] | null;
   statement_reason_spec?: StatementReasonSpec | null;
   proof_line_prompt?: EuclideanProofLinePrompt | null;
   canonical_answers: string[];
+  final_answer_sa?: string | null;
   canonical_answer_sa_latex?: string | null;
   solution_steps_sa_latex: string[];
   socratic_steps?: string[];
@@ -651,6 +655,8 @@ export interface TeacherGodModeAnswerResponse {
   correct_option_label?: string | null;
   expected_reason_code?: string | null;
   solution_steps_sa_latex?: string[] | null;
+  canonical_anchors?: CanonicalSketchAnchor[] | null;
+  solution_visual_spec?: CartesianDiagramSpec | null;
 }
 
 export interface TeacherGodModeResetResponse {
@@ -1320,6 +1326,14 @@ function normaliseSocraticSteps(raw: unknown): string[] {
     .filter(Boolean);
 }
 
+function normaliseCartesianVisualSpec(
+  raw: unknown
+): CartesianDiagramSpec | null {
+  if (!raw || typeof raw !== "object") return null;
+  const validated = validateCartesianDiagramSpec(raw);
+  return validated.ok ? validated.spec : null;
+}
+
 function normalisePackQuestion(
   ws: UnknownRecord,
   memo: UnknownRecord,
@@ -1333,6 +1347,8 @@ function normalisePackQuestion(
       ws.canonical_answers_sa ??
       ws.canonical_answers
   );
+  const explicitFinalAnswer =
+    asString(memo.final_answer_sa ?? ws.final_answer_sa).trim() || null;
   const singleCanon = asString(
     memo.final_answer_sa ??
       memo.canonical_answer_sa_latex ??
@@ -1372,6 +1388,9 @@ function normalisePackQuestion(
     prompt_sa_latex: asString(ws.prompt_sa_latex ?? ws.prompt),
     ui_input_type: asString(ws.ui_input_type ?? memo.ui_input_type) || null,
     diagram_spec: (ws.diagram_spec as AnyDiagramSpec | null | undefined) ?? null,
+    solution_visual_spec: normaliseCartesianVisualSpec(
+      memo.solution_visual_spec
+    ),
     visual_payload:
       (ws.visual_payload as VisualPayload | null | undefined) ?? null,
     mc_options:
@@ -1383,6 +1402,7 @@ function normalisePackQuestion(
       (ws.proof_line_prompt as EuclideanProofLinePrompt | null | undefined) ??
       null,
     canonical_answers: mergedCanon,
+    final_answer_sa: explicitFinalAnswer,
     canonical_answer_sa_latex: singleCanon || mergedCanon.join("; ") || null,
     solution_steps_sa_latex: solutionSteps,
     socratic_steps: socraticSteps,

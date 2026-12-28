@@ -1273,6 +1273,13 @@ function parseMarkdownToSections(markdown: string): MdSection[] {
 function buildKeyCardGroups(sections: MdSection[]): KeyCardGroup[] {
   const groups: KeyCardGroup[] = [];
   let introSection: MdSection | null = null;
+  const idCounts = new Map<string, number>();
+
+  const allocateUniqueId = (baseId: string): string => {
+    const nextCount = (idCounts.get(baseId) ?? 0) + 1;
+    idCounts.set(baseId, nextCount);
+    return nextCount === 1 ? baseId : `${baseId}-${nextCount}`;
+  };
 
   for (const sec of sections) {
     if (sec.heading === null) {
@@ -1284,7 +1291,7 @@ function buildKeyCardGroups(sections: MdSection[]): KeyCardGroup[] {
       const cardSections = introSection ? [introSection, sec] : [sec];
       introSection = null;
       groups.push({
-        id: "key-vocabulary",
+        id: allocateUniqueId("key-vocabulary"),
         label: "Key Vocabulary",
         tone: "vocab",
         sections: cardSections,
@@ -1294,7 +1301,7 @@ function buildKeyCardGroups(sections: MdSection[]): KeyCardGroup[] {
 
     if (sec.tone === "rules") {
       groups.push({
-        id: "core-rules",
+        id: allocateUniqueId("core-rules"),
         label: "Core Rules",
         tone: "rules",
         sections: [sec],
@@ -1308,7 +1315,7 @@ function buildKeyCardGroups(sections: MdSection[]): KeyCardGroup[] {
         existing.sections.push(sec);
       } else {
         groups.push({
-          id: "worked-examples",
+          id: allocateUniqueId("worked-examples"),
           label: "Worked Examples",
           tone: "example",
           sections: [sec],
@@ -1319,7 +1326,7 @@ function buildKeyCardGroups(sections: MdSection[]): KeyCardGroup[] {
 
     if (sec.tone === "watchout") {
       groups.push({
-        id: "watch-out",
+        id: allocateUniqueId("watch-out"),
         label: "Watch Out",
         tone: "watchout",
         sections: [sec],
@@ -1328,7 +1335,7 @@ function buildKeyCardGroups(sections: MdSection[]): KeyCardGroup[] {
     }
 
     groups.push({
-      id: `section-${groups.length}`,
+      id: allocateUniqueId(`section-${groups.length}`),
       label: sec.heading,
       tone: sec.tone,
       sections: [sec],
@@ -1340,7 +1347,7 @@ function buildKeyCardGroups(sections: MdSection[]): KeyCardGroup[] {
       groups[0].sections.unshift(introSection);
     } else {
       groups.push({
-        id: "overview",
+        id: allocateUniqueId("overview"),
         label: "Overview",
         tone: "default",
         sections: [introSection],

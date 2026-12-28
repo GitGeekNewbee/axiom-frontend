@@ -16,13 +16,21 @@ import {
   DEFAULT_SLIP_RETRY_BANNER,
   normalisePracticeSubmitResponse,
   submitPracticeRetryChoice,
+  submitSketchSelfCheck,
+  type CanonicalSketchAnchor,
   type PracticeRetryChoiceRequest,
   type PracticeRetryChoiceResponse,
   type PracticeRetryMode,
   type PracticeSubmitRequest,
+  type SketchAnchorAnswer,
+  type SketchAnchorResult,
+  type SketchPromptPayload,
+  type SketchSelfCheckItem,
+  type SketchSelfCheckResponse,
 } from "../lib/practiceApi";
 import { fetchTeacherGodModeAnswer } from "../lib/teacherApi";
 import { formatCapsStrandLabel } from "../lib/capsStrand";
+import type { CartesianDiagramSpec } from "../lib/cartesianSpec";
 
 export type {
   PracticeRetryChoiceRequest,
@@ -32,6 +40,10 @@ export type {
 };
 import type { AnyDiagramSpec } from "../lib/geometryTypes";
 import { GeometryDiagram } from "./geometry/GeometryDiagram";
+import SketchGateCard, {
+  buildInitialSketchAnchorValues,
+  type SketchAnchorValueMap,
+} from "./sketch/SketchGateCard";
 import StatementReasonPicker, {
   buildFallbackRetryWorkingPrompt,
   buildInitialRetryWorkingSteps,
@@ -67,6 +79,8 @@ export interface InteractiveWorkedExample {
   faded_step_prompt_latex: string;
   faded_step_canonical_answer: string;
   faded_step_choices?: string[] | null;
+  faded_step_input_type?: "numeric" | "coordinate" | "equation" | "mcq" | null;
+  faded_step_options?: MultipleChoiceOption[] | null;
   /** Optional rich notebook metadata (falls back to modelled_steps). */
   notebook_title?: string | null;
   notebook_steps?: NotebookStep[] | null;
@@ -138,7 +152,8 @@ export type UiInputType =
   | "single_select_mcq"
   | "multi_part_inputs"
   | "multi_line_steps"
-  | "statement_reason_picker";
+  | "statement_reason_picker"
+  | "sketch_with_self_check";
 
 export interface GeneratedProblemBundle {
   problem_instance_id?: string | null;
@@ -152,6 +167,9 @@ export interface GeneratedProblemBundle {
   cognitive_level: number;
   fsm_state?: string;
   prompt_sa_latex: string;
+  response_type?: string | null;
+  sketch_prompt?: SketchPromptPayload | null;
+  solution_visual_spec?: CartesianDiagramSpec | null;
   required_ast_form?: string;
   expected_arity?: number;
   expect_integer?: boolean;
@@ -173,6 +191,7 @@ export interface GeneratedProblemBundle {
   mastery_streak_required?: number | null;
   streak_reset_policy?: "hard_reset" | "soft_decrement" | string | null;
   task_id?: string | null;
+  sub_variant?: string | null;
   part_grading_modes?: string[] | null;
   part_labels?: string[] | null;
   variable_ledger?: string[] | null;
@@ -233,6 +252,7 @@ export interface RetryWorkingPrompt {
 export interface PracticeSubmitResponse {
   event_id: string;
   evaluation_status: EvaluationStatus;
+  is_correct?: boolean;
   fsm_state: FSMState;
   feedback_sa_latex: string;
   socratic_prompt?: string | null;
@@ -256,6 +276,13 @@ export interface PracticeSubmitResponse {
   slip_retry_available: boolean;
   used_slip_retry: boolean;
   slip_retry_banner: string | null;
+  /** Wave 6 Option B Pen-and-Paper Sketching fields. */
+  awaiting_self_check?: boolean;
+  reveal_sketch?: boolean;
+  solution_visual_spec?: CartesianDiagramSpec | null;
+  self_check_items?: SketchSelfCheckItem[];
+  anchor_results?: SketchAnchorResult[];
+  sub_variant?: string | null;
 }
 
 export type LessonStage =
@@ -2550,6 +2577,198 @@ function extractDualRootTokens(raw: string): [string, string] | null {
   return null;
 }
 
+function isSaCoordinatePairCanonical(raw: string): boolean {
+  const cleaned = raw
+    .trim()
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/\\left\(/g, "(")
+    .replace(/\\right\)/g, ")")
+    .replace(/\\[;,]/g, " ")
+    .trim();
+  const m = cleaned.match(/^\(\s*([^;()]+?)\s*;\s*([^;()]+?)\s*\)$/);
+  if (!m) return false;
+  const xPart = m[1].trim();
+  const yPart = m[2].trim();
+  if (!xPart || !yPart) return false;
+  if (/[A-Za-z]{2,}/.test((xPart + " " + yPart).replace(/\\[a-zA-Z]+/g, ""))) {
+    return false;
+  }
+  return true;
+}
+
+function parseSaScalarOrFraction(raw: string, allowDecimalPoint = false): number | null {
+  let s = raw
+    .trim()
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/\\left|\\right/g, "")
+    .replace(/\{,\}/g, ",")
+    .replace(/\\,|\\ /g, "")
+    .trim();
+  if (!s) return null;
+  if (!allowDecimalPoint && /\d+\.\d+/.test(s)) return null;
+  s = expandLatexFractionsToSlash(s);
+  s = s.replace(/\s+/g, "");
+  while (hasMatchingOuterParens(s)) {
+    s = s.slice(1, -1);
+  }
+  const fracMatch = s.match(/^([+-]?\d+(?:[.,]\d+)?)\/([+-]?\d+(?:[.,]\d+)?)$/);
+  if (fracMatch) {
+    const num = Number(fracMatch[1].replace(",", "."));
+    const den = Number(fracMatch[2].replace(",", "."));
+    if (Number.isFinite(num) && Number.isFinite(den) && den !== 0) {
+      return num / den;
+    }
+    return null;
+  }
+  const direct = Number(s.replace(",", "."));
+  return Number.isFinite(direct) ? direct : null;
+}
+
+function parseSaCoordinatePair(
+  raw: string,
+  allowDecimalPoint = false
+): [number, number] | null {
+  let s = raw
+    .trim()
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/\\left\(/g, "(")
+    .replace(/\\right\)/g, ")")
+    .replace(/\\[;,]/g, " ")
+    .replace(/\{,\}/g, ",")
+    .trim();
+  if (!s) return null;
+  if (s.startsWith("(") && s.endsWith(")")) {
+    s = s.slice(1, -1).trim();
+  }
+  const parts = s.split(";").map((p) => p.trim());
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const xVal = parseSaScalarOrFraction(parts[0], allowDecimalPoint);
+  const yVal = parseSaScalarOrFraction(parts[1], allowDecimalPoint);
+  if (xVal === null || yVal === null) return null;
+  return [xVal, yVal];
+}
+
+function parseLinearSideCoeffs(
+  rawSide: string,
+  allowDecimalPoint = false
+): [number, number, number] | null {
+  let s = rawSide
+    .trim()
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/\\left|\\right/g, "")
+    .replace(/\{,\}/g, ",")
+    .replace(/\\cdot|\\times|×/g, "*")
+    .trim();
+  if (!s) return null;
+  if (!allowDecimalPoint && /\d+\.\d+/.test(s)) return null;
+  s = expandLatexFractionsToSlash(s);
+  // Normalize "(a/b)*x", "(a/b)x", "a/bx", "x/b"
+  s = s.replace(/\s+/g, "");
+  s = s.replace(/\(([+-]?\d+(?:,\d+)?)\/(\d+(?:,\d+)?)\)\*?([xy])/gi, "$1/$2*$3");
+  s = s.replace(/([+-]?\d+(?:,\d+)?)\/(\d+(?:,\d+)?)\*?([xy])/gi, "$1/$2*$3");
+  s = s.replace(/([+-]?)([xy])\/(\d+(?:,\d+)?)/gi, "$11/$3*$2");
+
+  // Split into top-level additive terms
+  const terms: string[] = [];
+  let cur = "";
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (depth === 0 && (ch === "+" || ch === "-") && i > 0) {
+      if (cur) terms.push(cur);
+      cur = ch;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) terms.push(cur);
+  if (depth !== 0 || terms.length === 0) return null;
+
+  let ax = 0;
+  let by = 0;
+  let c = 0;
+  for (let t of terms) {
+    t = t.replace(/^\+/, "");
+    if (!t) return null;
+    const varMatch = t.match(/^(.*?)\*?([xy])$/i);
+    if (varMatch) {
+      const coeffRaw = varMatch[1];
+      const v = varMatch[2].toLowerCase();
+      let coeffVal: number | null;
+      if (coeffRaw === "" || coeffRaw === "+") coeffVal = 1;
+      else if (coeffRaw === "-") coeffVal = -1;
+      else coeffVal = parseSaScalarOrFraction(coeffRaw, allowDecimalPoint);
+      if (coeffVal === null) return null;
+      if (v === "x") ax += coeffVal;
+      else by += coeffVal;
+    } else {
+      const numVal = parseSaScalarOrFraction(t, allowDecimalPoint);
+      if (numVal === null) return null;
+      c += numVal;
+    }
+  }
+  return [ax, by, c];
+}
+
+function parseLinearEquationCoeffs(
+  raw: string,
+  allowDecimalPoint = false
+): [number, number, number] | null {
+  const cleaned = raw
+    .trim()
+    .replace(/^\$+|\$+$/g, "")
+    .replace(/^(?:∴|\\therefore\b|therefore\b)\s*/i, "")
+    .trim();
+  if (!cleaned || !cleaned.includes("=")) return null;
+  if (/(?:\\text\{\s*or\s*\}|\bor\b)/i.test(cleaned)) return null;
+  const parts = cleaned.split("=");
+  if (parts.length !== 2 || !parts[0].trim() || !parts[1].trim()) return null;
+  const lhs = parseLinearSideCoeffs(parts[0], allowDecimalPoint);
+  const rhs = parseLinearSideCoeffs(parts[1], allowDecimalPoint);
+  if (!lhs || !rhs) return null;
+  const ax = lhs[0] - rhs[0];
+  const by = lhs[1] - rhs[1];
+  const c = lhs[2] - rhs[2];
+  if (Math.abs(ax) < 1e-9 && Math.abs(by) < 1e-9) return null;
+  return [ax, by, c];
+}
+
+function areLinearEquationsEquivalent(
+  a: [number, number, number],
+  b: [number, number, number]
+): boolean {
+  const [a1, b1, c1] = a;
+  const [a2, b2, c2] = b;
+  const eps = 1e-6;
+  const scale =
+    Math.abs(b2) > eps
+      ? b1 / b2
+      : Math.abs(a2) > eps
+      ? a1 / a2
+      : 0;
+  if (Math.abs(scale) <= eps) return false;
+  return (
+    Math.abs(a1 - scale * a2) <= eps &&
+    Math.abs(b1 - scale * b2) <= eps &&
+    Math.abs(c1 - scale * c2) <= eps
+  );
+}
+
+function normalizeMcqLabelCompare(raw: string): string {
+  return (raw || "")
+    .trim()
+    .replace(/\$/g, "")
+    .replace(/\\(?:text|textrm|mathrm)\{([^{}]*)\}/g, "$1")
+    .replace(/\\dfrac/g, "\\frac")
+    .replace(/\{,\}/g, ",")
+    .replace(/\\[;,]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
 export function isFadedStepAnswerCorrect(
   studentInput: string,
   canonicalAnswer: string,
@@ -2557,14 +2776,81 @@ export function isFadedStepAnswerCorrect(
     gradingMode?: string | null;
     uiInputType?: string | null;
     hasChoices?: boolean;
+    fadedStepInputType?: string | null;
+    fadedStepOptions?: MultipleChoiceOption[] | null;
+    fadedStepChoices?: string[] | null;
   }
 ): boolean {
   const sTrim = studentInput.trim();
   const cTrim = canonicalAnswer.trim();
   if (!sTrim || !cTrim) return false;
-  if (opts?.hasChoices) {
-    return sTrim.toLowerCase() === cTrim.toLowerCase();
+
+  const explicitType = (opts?.fadedStepInputType || "").trim().toLowerCase();
+
+  if (
+    explicitType === "mcq" ||
+    opts?.hasChoices ||
+    (opts?.fadedStepOptions && opts.fadedStepOptions.length >= 2)
+  ) {
+    const optionsList: MultipleChoiceOption[] =
+      opts?.fadedStepOptions && opts.fadedStepOptions.length >= 2
+        ? opts.fadedStepOptions
+        : (opts?.fadedStepChoices ?? []).map((lbl, idx) => ({
+            option_id: String.fromCharCode(65 + idx),
+            label_sa_latex: lbl,
+          }));
+    if (optionsList.length > 0) {
+      const matchedCorrect = optionsList.find(
+        (o) =>
+          o.option_id.trim().toUpperCase() === cTrim.toUpperCase() ||
+          normalizeMcqLabelCompare(o.label_sa_latex) ===
+            normalizeMcqLabelCompare(cTrim)
+      );
+      if (matchedCorrect) {
+        if (sTrim.toUpperCase() === matchedCorrect.option_id.trim().toUpperCase()) {
+          return true;
+        }
+        return (
+          normalizeMcqLabelCompare(sTrim) ===
+          normalizeMcqLabelCompare(matchedCorrect.label_sa_latex)
+        );
+      }
+    }
+    return (
+      sTrim.toLowerCase() === cTrim.toLowerCase() ||
+      normalizeMcqLabelCompare(sTrim) === normalizeMcqLabelCompare(cTrim)
+    );
   }
+
+  // 0a. Coordinate pair (x ; y)
+  if (explicitType === "coordinate" || isSaCoordinatePairCanonical(cTrim)) {
+    const tPair = parseSaCoordinatePair(cTrim, true);
+    const sPair = parseSaCoordinatePair(sTrim, false);
+    if (!tPair || !sPair) return false;
+    return (
+      Math.abs(sPair[0] - tPair[0]) <= 1e-6 &&
+      Math.abs(sPair[1] - tPair[1]) <= 1e-6
+    );
+  }
+
+  // 0b. Straight-line equation (y = mx + c, y = mx, y = c, x = k)
+  const targetLineCoeffs = parseLinearEquationCoeffs(cTrim, true);
+  if (
+    explicitType === "equation" ||
+    (targetLineCoeffs !== null &&
+      (Math.abs(targetLineCoeffs[0]) > 1e-9 ||
+        Math.abs(targetLineCoeffs[1]) > 1e-9) &&
+      (cTrim.includes("=") &&
+        (Math.abs(targetLineCoeffs[0]) > 1e-9 && Math.abs(targetLineCoeffs[1]) > 1e-9
+          ? true
+          : sTrim.includes("="))))
+  ) {
+    if (!targetLineCoeffs) return false;
+    const studentLineCoeffs = parseLinearEquationCoeffs(sTrim, false);
+    if (!studentLineCoeffs) return false;
+    return areLinearEquationsEquivalent(studentLineCoeffs, targetLineCoeffs);
+  }
+
   if (sTrim === cTrim) return true;
 
   const mode = (opts?.gradingMode || "").toLowerCase();
@@ -2776,7 +3062,14 @@ const NUMBER_SET_CHIPS: {
 ];
 
 function resolveUiInputType(bundle: GeneratedProblemBundle): UiInputType {
+  const rawResponseType = (bundle.response_type || "").toLowerCase();
   const raw = (bundle.ui_input_type || "").toLowerCase();
+  if (
+    rawResponseType === "sketch_with_self_check" ||
+    raw === "sketch_with_self_check"
+  ) {
+    return "sketch_with_self_check";
+  }
   if (
     raw === "multi_select_chips" ||
     raw === "two_box_bounds" ||
@@ -2790,6 +3083,13 @@ function resolveUiInputType(bundle: GeneratedProblemBundle): UiInputType {
   }
   if (raw === "mcq" || raw === "multiple_choice") {
     return "single_select_mcq";
+  }
+  if (
+    !raw &&
+    bundle.sketch_prompt &&
+    bundle.sketch_prompt.anchors.length > 0
+  ) {
+    return "sketch_with_self_check";
   }
   if (
     !raw &&
@@ -4868,6 +5168,10 @@ export interface LessonPlayerProps {
   streakFreezeActive?: boolean;
   theme?: WorkspaceTheme;
   onProblemCompleted?: (response: PracticeSubmitResponse) => void;
+  onSketchTwinTransition?: (
+    nextProblem: GeneratedProblemBundle | null,
+    recommendedSubVariant: string | null
+  ) => void;
   onSubmissionEvaluated?: (
     response: PracticeSubmitResponse,
     rawInput: string
@@ -4955,6 +5259,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   streakFreezeActive = false,
   theme = "light",
   onProblemCompleted,
+  onSketchTwinTransition,
   onSubmissionEvaluated,
   inspector = false,
   teacherGodMode = false,
@@ -4981,9 +5286,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const effectiveStreakResetPolicy =
     bundle.streak_reset_policy ?? streakResetPolicyProp ?? null;
   const uiInputType = resolveUiInputType(bundle);
+  const isSketchProblem = uiInputType === "sketch_with_self_check";
   const isMcqProblem = isMcqProblemBundle(bundle, uiInputType);
   const initialForkActive = Boolean(
     !isMcqProblem &&
+      !isSketchProblem &&
       bundle.retry_fork_active &&
       bundle.slip_retry_available &&
       !bundle.used_slip_retry
@@ -5117,6 +5424,20 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     useState<StatementReasonValueMap>(() =>
       buildInitialStatementReasonValues(bundle.statement_reason_spec)
     );
+  const [sketchAnchorValues, setSketchAnchorValues] =
+    useState<SketchAnchorValueMap>(() =>
+      buildInitialSketchAnchorValues(bundle.sketch_prompt)
+    );
+  const [sketchSubmitEventId, setSketchSubmitEventId] = useState<string | null>(
+    null
+  );
+  const [sketchSelfCheckResult, setSketchSelfCheckResult] =
+    useState<SketchSelfCheckResponse | null>(null);
+  const [isSubmittingSelfCheck, setIsSubmittingSelfCheck] =
+    useState<boolean>(false);
+  const [sketchSelfCheckError, setSketchSelfCheckError] = useState<
+    string | null
+  >(null);
   const [activeRetryWorkingPrompt, setActiveRetryWorkingPrompt] =
     useState<RetryWorkingPrompt | null>(null);
   const [activeMultiLineRetryHint, setActiveMultiLineRetryHint] = useState<
@@ -5227,6 +5548,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     (HTMLInputElement | HTMLTextAreaElement | null)[]
   >([]);
   const firstStatementReasonInputRef = useRef<HTMLInputElement | null>(null);
+  const firstSketchInputRef = useRef<HTMLInputElement | null>(null);
   const nextProblemBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const problemKey = [
@@ -5234,6 +5556,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     bundle.problem_instance_id ?? "",
     bundle.node_id,
     bundle.task_id ?? "",
+    bundle.sub_variant ?? "",
     uiInputType,
     bundle.expected_arity ?? "",
     bundle.cognitive_level,
@@ -5339,6 +5662,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     setStatementReasonValues(
       buildInitialStatementReasonValues(bundle.statement_reason_spec)
     );
+    setSketchAnchorValues(buildInitialSketchAnchorValues(bundle.sketch_prompt));
+    setSketchSubmitEventId(null);
+    setSketchSelfCheckResult(null);
+    setIsSubmittingSelfCheck(false);
+    setSketchSelfCheckError(null);
     setActiveRetryWorkingPrompt(null);
     setRetryWorkingSteps([]);
     setRetryForkPhase(initialForkActive ? "FORK_DECISION" : "NONE");
@@ -5382,9 +5710,36 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const activeDisplayedWorkedExample: InteractiveWorkedExample | null =
     activeTabWorkedExample ?? activeTabTwinExample ?? null;
 
-  const hasFadedChoices =
-    Array.isArray(activeDisplayedWorkedExample?.faded_step_choices) &&
-    activeDisplayedWorkedExample.faded_step_choices.length >= 2;
+  const fadedChoiceItems: MultipleChoiceOption[] = useMemo(() => {
+    const opts = activeDisplayedWorkedExample?.faded_step_options;
+    if (Array.isArray(opts) && opts.length >= 2) {
+      return opts;
+    }
+    const choices = activeDisplayedWorkedExample?.faded_step_choices;
+    if (Array.isArray(choices) && choices.length >= 2) {
+      return choices.map((choice, idx) => ({
+        option_id: String.fromCharCode(65 + idx),
+        label_sa_latex: choice,
+      }));
+    }
+    return [];
+  }, [activeDisplayedWorkedExample]);
+
+  const hasStructuredFadedOptions =
+    Array.isArray(activeDisplayedWorkedExample?.faded_step_options) &&
+    activeDisplayedWorkedExample.faded_step_options.length >= 2;
+
+  const hasFadedChoices = fadedChoiceItems.length >= 2;
+
+  const activeFadedSemanticType = useMemo(() => {
+    const explicit = activeDisplayedWorkedExample?.faded_step_input_type;
+    if (explicit) return explicit;
+    if (hasFadedChoices) return "mcq";
+    const canon = activeDisplayedWorkedExample?.faded_step_canonical_answer || "";
+    if (isSaCoordinatePairCanonical(canon)) return "coordinate";
+    if (parseLinearEquationCoeffs(canon, true) !== null) return "equation";
+    return "numeric";
+  }, [activeDisplayedWorkedExample, hasFadedChoices]);
 
   const isLoadingActiveExample =
     !isViewingBundleKp && loadingExampleKey === activeExampleCacheKey;
@@ -5506,6 +5861,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
             );
           } else if (uiInputType === "statement_reason_picker") {
             focusDesktopOnly(firstStatementReasonInputRef.current);
+          } else if (uiInputType === "sketch_with_self_check") {
+            focusDesktopOnly(firstSketchInputRef.current);
           } else if (uiInputType === "math_input") {
             focusDesktopOnly(
               practiceTextareaRef.current ?? practiceInputRef.current
@@ -5792,6 +6149,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         gradingMode: activeFadedGradingMode,
         uiInputType: activeFadedUiInputType,
         hasChoices: hasFadedChoices,
+        fadedStepInputType: activeDisplayedWorkedExample.faded_step_input_type,
+        fadedStepOptions: activeDisplayedWorkedExample.faded_step_options,
+        fadedStepChoices: activeDisplayedWorkedExample.faded_step_choices,
       }
     );
 
@@ -5825,15 +6185,21 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       fadedStatus !== "CORRECT"
     ) {
       if (hasFadedChoices) {
-        const choices = activeDisplayedWorkedExample.faded_step_choices ?? [];
         const rawCanon = (
           activeDisplayedWorkedExample.faded_step_canonical_answer || ""
         ).trim();
-        const matchedChoice =
-          choices.find(
-            (c) => c.trim().toLowerCase() === rawCanon.toLowerCase()
-          ) ?? rawCanon;
-        setFadedInput(matchedChoice);
+        const matchedOpt = fadedChoiceItems.find(
+          (o) =>
+            o.option_id.trim().toUpperCase() === rawCanon.toUpperCase() ||
+            normalizeMcqLabelCompare(o.label_sa_latex) ===
+              normalizeMcqLabelCompare(rawCanon)
+        );
+        const fillVal = matchedOpt
+          ? hasStructuredFadedOptions
+            ? matchedOpt.option_id
+            : matchedOpt.label_sa_latex
+          : rawCanon;
+        setFadedInput(fillVal);
         setFadedStatus("IDLE");
         setGodModeNotice("Auto-filled Worked Example step.");
         return;
@@ -5870,6 +6236,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         correct_option_id?: string | null;
         correct_option_label?: string | null;
         expected_reason_code?: string | null;
+        canonical_anchors?: CanonicalSketchAnchor[] | null;
+        solution_visual_spec?: CartesianDiagramSpec | null;
       };
       if (teacherGodMode) {
         data = await fetchTeacherGodModeAnswer({
@@ -6024,6 +6392,33 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         );
         setStatementReasonValues(parsed.values);
         filledDisplay = parsed.display || filledDisplay;
+      } else if (
+        uiInputType === "sketch_with_self_check" &&
+        bundle.sketch_prompt
+      ) {
+        const anchors = bundle.sketch_prompt.anchors;
+        const canonicalList = data.canonical_anchors ?? [];
+        const nextValues = buildInitialSketchAnchorValues(bundle.sketch_prompt);
+        const filledPairs: string[] = [];
+        anchors.forEach((anchor, idx) => {
+          const matchedCanon =
+            canonicalList.find((c) => c.anchor_id === anchor.anchor_id) ??
+            canonicalList[idx];
+          if (matchedCanon) {
+            const xVal =
+              anchor.x_fixed !== null
+                ? anchor.x_fixed
+                : formatSaDecimalInput(String(matchedCanon.canonical_x ?? ""));
+            const yVal =
+              anchor.y_fixed !== null
+                ? anchor.y_fixed
+                : formatSaDecimalInput(String(matchedCanon.canonical_y ?? ""));
+            nextValues[anchor.anchor_id] = { x: xVal, y: yVal };
+            filledPairs.push(`(${xVal} ; ${yVal})`);
+          }
+        });
+        setSketchAnchorValues(nextValues);
+        filledDisplay = filledPairs.join(", ") || filledDisplay;
       } else {
         const rawSource =
           data.raw_input ||
@@ -6069,7 +6464,17 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       const data = await fetchTeacherGodModeAnswer({
         problemInstanceId: bundle.problem_instance_id,
       });
+      const sketchAnchorDisplay =
+        data.canonical_anchors && data.canonical_anchors.length > 0
+          ? data.canonical_anchors
+              .map(
+                (a) =>
+                  `(${formatSaDecimalInput(String(a.canonical_x ?? ""))} ; ${formatSaDecimalInput(String(a.canonical_y ?? ""))})`
+              )
+              .join(", ")
+          : "";
       const display =
+        sketchAnchorDisplay ||
         data.correct_option_label ||
         formatSaDecimalInput(
           data.raw_input || (data.canonical_answers || []).join("; ")
@@ -6123,6 +6528,127 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       );
     } finally {
       setIsMasteringNode(false);
+    }
+  };
+
+  const handleSketchAnchorSubmit = async (
+    anchorAnswers: SketchAnchorAnswer[],
+    isSlipRetryAttempt: boolean
+  ) => {
+    if (isSubmitting || !bundle.problem_instance_id) return;
+
+    setIsSubmitting(true);
+    setNetworkError(null);
+    setSketchSelfCheckError(null);
+
+    const nowMs = Date.now();
+    const rawElapsed =
+      problemStartTimeRef.current !== null
+        ? nowMs - problemStartTimeRef.current
+        : 0;
+    const responseTimeMs = Math.max(0, Math.round(rawElapsed));
+    const eventId =
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : "00000000-0000-4000-8000-" +
+          Math.random().toString(16).substring(2, 14).padEnd(12, "0");
+
+    try {
+      const resolvedApiBase = apiBaseUrl || getApiBaseUrl();
+      const submitBody: PracticeSubmitRequest = {
+        learner_id: learnerId,
+        problem_instance_id: bundle.problem_instance_id,
+        raw_input: "",
+        anchor_answers: anchorAnswers,
+        is_slip_retry: isSlipRetryAttempt,
+        response_time_ms: responseTimeMs,
+        event_id: eventId,
+        client_timestamp: new Date().toISOString(),
+        hint_assisted: hintAssistedForProblem || hintTier > 0,
+      };
+      const res = await fetch(`${resolvedApiBase}/v1/practice/submit`, {
+        method: "POST",
+        headers: getAuthHeaders({
+          "Content-Type": "application/json",
+        }),
+        body: JSON.stringify(submitBody),
+      });
+
+      if (handleUnauthorizedResponse(res.status)) {
+        throw new Error("Your session has expired. Please sign in again.");
+      }
+
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(
+          errBody.detail || `Server responded with status ${res.status}`
+        );
+      }
+
+      const data = normalisePracticeSubmitResponse(await res.json());
+      markKpExampleDone();
+      setSubmitResult(data);
+      setSketchSubmitEventId(data.event_id || eventId);
+      setSketchSelfCheckResult(null);
+      setFeedbackSeq((prev) => prev + 1);
+      problemStartTimeRef.current = Date.now();
+
+      if (data.evaluation_status === "CORRECT" || data.is_correct) {
+        setFadedStatus("CORRECT");
+      }
+
+      if (onSubmissionEvaluated) {
+        const summary = anchorAnswers
+          .map((a) => `(${a.x} ; ${a.y})`)
+          .join("; ");
+        onSubmissionEvaluated(data, summary);
+      }
+    } catch (err) {
+      setNetworkError(
+        err instanceof Error
+          ? err.message
+          : "Unable to reach the Axiom grading server."
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSketchSelfCheck = async (params: {
+    outcome: "matched" | "mismatch";
+    checkedIds: string[];
+    failedCheckIds: string[];
+  }) => {
+    if (isSubmittingSelfCheck || !bundle.problem_instance_id) return;
+    const attemptId = submitResult?.event_id || sketchSubmitEventId || "";
+    if (!attemptId) {
+      setSketchSelfCheckError(
+        "Missing attempt reference. Please try submitting again."
+      );
+      return;
+    }
+
+    setIsSubmittingSelfCheck(true);
+    setSketchSelfCheckError(null);
+    try {
+      const res = await submitSketchSelfCheck({
+        sessionId: bundle.problem_instance_id,
+        attemptId,
+        outcome: params.outcome,
+        checkedIds: params.checkedIds,
+        failedCheckIds: params.failedCheckIds,
+        learnerId,
+        apiBaseUrl,
+      });
+      setSketchSelfCheckResult(res);
+    } catch (err) {
+      setSketchSelfCheckError(
+        err instanceof Error
+          ? err.message
+          : "Could not save your self-check. Please try again."
+      );
+    } finally {
+      setIsSubmittingSelfCheck(false);
     }
   };
 
@@ -6581,7 +7107,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         return lo && hi ? `${lo}; ${hi}` : "";
       }
       case "single_select_mcq":
-        return selectedMcqLabel.trim();
+        return (selectedMcqOptionId || selectedMcqLabel).trim();
       case "multi_part_inputs": {
         const expectedCount = multiPartFields.length;
         const vals = Array.from({ length: expectedCount }, (_, idx) => {
@@ -6649,6 +7175,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const isPracticeStage = stage === "STAGE_3_PRACTICE";
   const hasActiveSlipForkInResult = Boolean(
     !isMcqProblem &&
+      !isSketchProblem &&
       submitResult &&
       submitResult.evaluation_status === "INCORRECT" &&
       submitResult.retry_fork_active &&
@@ -6709,13 +7236,37 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       !isBookFirstDirectAttempt
   );
 
+  const resolvedFadedPreviewInput = useMemo(() => {
+    if (!hasFadedChoices || !fadedInput.trim()) return fadedInput;
+    const matched = fadedChoiceItems.find(
+      (o) =>
+        o.option_id.trim().toUpperCase() === fadedInput.trim().toUpperCase() ||
+        normalizeMcqLabelCompare(o.label_sa_latex) ===
+          normalizeMcqLabelCompare(fadedInput)
+    );
+    return matched ? matched.label_sa_latex : fadedInput;
+  }, [hasFadedChoices, fadedInput, fadedChoiceItems]);
+
+  const resolvedFadedPreviewCanonical = useMemo(() => {
+    const rawCanon =
+      activeDisplayedWorkedExample?.faded_step_canonical_answer || "";
+    if (!hasFadedChoices || !rawCanon) return rawCanon;
+    const matched = fadedChoiceItems.find(
+      (o) =>
+        o.option_id.trim().toUpperCase() === rawCanon.trim().toUpperCase() ||
+        normalizeMcqLabelCompare(o.label_sa_latex) ===
+          normalizeMcqLabelCompare(rawCanon)
+    );
+    return matched ? matched.label_sa_latex : rawCanon;
+  }, [hasFadedChoices, activeDisplayedWorkedExample, fadedChoiceItems]);
+
   const fadedEquationLatex =
     !isLoadingActiveExample && activeDisplayedWorkedExample
       ? buildDynamicFadedPromptLatex(
           activeDisplayedWorkedExample.faded_step_prompt_latex,
-          fadedInput,
+          resolvedFadedPreviewInput,
           fadedStatus,
-          activeDisplayedWorkedExample.faded_step_canonical_answer,
+          resolvedFadedPreviewCanonical,
           hasFadedChoices
         )
       : "";
@@ -6879,7 +7430,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
   const currentRoundCorrect = Boolean(
     submitResult?.evaluation_status === "CORRECT" &&
-      submitResult?.counted_for_mastery
+      submitResult?.counted_for_mastery &&
+      (!submitResult?.awaiting_self_check ||
+        sketchSelfCheckResult?.outcome === "matched")
   );
 
   const progressFadedStatus: "IDLE" | "CORRECT" | "INCORRECT" =
@@ -7473,67 +8026,60 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         aria-label="Worked example final step choices"
                         className="grid grid-cols-1 sm:grid-cols-2 gap-2"
                       >
-                        {(activeDisplayedWorkedExample.faded_step_choices ?? []).map(
-                          (choice, idx) => {
-                            const isSelected =
-                              fadedInput.trim().toLowerCase() ===
-                              choice.trim().toLowerCase();
-                            return (
-                              <button
-                                key={`${idx}-${choice}`}
-                                type="button"
-                                role="radio"
-                                aria-checked={isSelected}
-                                data-testid="faded-step-choice-btn"
-                                onClick={() => {
-                                  setFadedInput(choice);
-                                  if (fadedStatus === "INCORRECT") {
-                                    setFadedStatus("IDLE");
-                                  }
-                                }}
-                                className={`flex w-full min-w-0 min-h-[44px] items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left text-sm font-medium leading-snug break-words whitespace-normal transition cursor-pointer ${
+                        {fadedChoiceItems.map((opt, idx) => {
+                          const choiceValue = hasStructuredFadedOptions
+                            ? opt.option_id
+                            : opt.label_sa_latex;
+                          const isSelected =
+                            fadedInput.trim().toLowerCase() ===
+                              choiceValue.trim().toLowerCase() ||
+                            fadedInput.trim().toUpperCase() ===
+                              opt.option_id.trim().toUpperCase();
+                          return (
+                            <button
+                              key={`${idx}-${opt.option_id}`}
+                              type="button"
+                              role="radio"
+                              aria-checked={isSelected}
+                              data-testid="faded-step-choice-btn"
+                              onClick={() => {
+                                setFadedInput(choiceValue);
+                                if (fadedStatus === "INCORRECT") {
+                                  setFadedStatus("IDLE");
+                                }
+                              }}
+                              className={`flex w-full min-w-0 min-h-[44px] items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left text-sm font-medium leading-snug break-words whitespace-normal transition cursor-pointer ${
+                                isSelected
+                                  ? isSlate
+                                    ? "border-indigo-400 bg-indigo-600/30 text-white ring-2 ring-indigo-400/60"
+                                    : "border-indigo-600 bg-indigo-50 text-indigo-950 ring-2 ring-indigo-300"
+                                  : isSlate
+                                  ? "border-slate-700 bg-slate-800/80 text-slate-100 hover:border-indigo-500/70 hover:bg-slate-800"
+                                  : "border-slate-200 bg-white text-slate-900 hover:border-indigo-300 hover:bg-indigo-50/40"
+                              }`}
+                            >
+                              <span
+                                aria-hidden="true"
+                                className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-xs font-bold transition ${
                                   isSelected
-                                    ? isSlate
-                                      ? "border-indigo-400 bg-indigo-600/30 text-white ring-2 ring-indigo-400/60"
-                                      : "border-indigo-600 bg-indigo-50 text-indigo-950 ring-2 ring-indigo-300"
+                                    ? "border-indigo-600 bg-indigo-600 text-white"
                                     : isSlate
-                                    ? "border-slate-700 bg-slate-800/80 text-slate-100 hover:border-indigo-500/70 hover:bg-slate-800"
-                                    : "border-slate-200 bg-white text-slate-900 hover:border-indigo-300 hover:bg-indigo-50/40"
+                                    ? "border-slate-600 bg-slate-900 text-slate-300"
+                                    : "border-slate-300 bg-slate-50 text-slate-600"
                                 }`}
                               >
-                                <span
-                                  aria-hidden="true"
-                                  className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition ${
-                                    isSelected
-                                      ? "border-indigo-600 bg-indigo-600"
-                                      : isSlate
-                                      ? "border-slate-500 bg-slate-900"
-                                      : "border-slate-300 bg-white"
-                                  }`}
-                                >
-                                  {isSelected && (
-                                    <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                                {opt.option_id}
+                              </span>
+                              <span className="min-w-0 flex-1 break-words not-italic">
+                                <SaLatexMath
+                                  content={formatMcqOptionLabel(
+                                    opt.label_sa_latex
                                   )}
-                                </span>
-                                <span className="min-w-0 flex-1 break-words not-italic">
-                                  {choice.includes("$") ? (
-                                    <SaLatexMath
-                                      content={sanitizeLatexForSaMath(choice)}
-                                    />
-                                  ) : /\\[a-zA-Z]+/.test(choice) ? (
-                                    <SaLatexMath
-                                      content={sanitizeLatexForSaMath(
-                                        "$" + choice + "$"
-                                      )}
-                                    />
-                                  ) : (
-                                    choice
-                                  )}
-                                </span>
-                              </button>
-                            );
-                          }
-                        )}
+                                />
+                              </span>
+                            </button>
+                          );
+                        })}
                       </div>
                       <button
                         type="submit"
@@ -7772,7 +8318,10 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       <MathInputToolbar
                         disabled={false}
                         dark={isSlate}
-                        showEquationTools={bundle.node_id === "gr9_equ_004"}
+                        showEquationTools={
+                          bundle.node_id === "gr9_equ_004" ||
+                          activeFadedSemanticType === "equation"
+                        }
                         equationMode={
                           bundle.node_id === "gr9_equ_004"
                             ? "quadratic_steps"
@@ -7795,10 +8344,14 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                             }
                           }}
                           placeholder={
-                            bundle.required_ast_form === "FACTORED_PRODUCT" ||
-                            ["gr9_alg_006", "gr9_alg_007", "gr9_alg_008", "gr9_alg_009"].includes(
-                              bundle.node_id
-                            )
+                            activeFadedSemanticType === "coordinate"
+                              ? "e.g. (-3 ; 2)"
+                              : activeFadedSemanticType === "equation"
+                              ? "e.g. y = 2x - 3 or x = -2"
+                              : bundle.required_ast_form === "FACTORED_PRODUCT" ||
+                                ["gr9_alg_006", "gr9_alg_007", "gr9_alg_008", "gr9_alg_009"].includes(
+                                  bundle.node_id
+                                )
                               ? "e.g. 3x(x + 2)"
                               : ["gr9_alg_010", "gr9_alg_011", "gr9_alg_012", "gr9_alg_013"].includes(
                                   bundle.node_id
@@ -8192,7 +8745,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   </div>
                 </div>
 
-                {bundle.diagram_spec ? (
+                {!isSketchProblem && bundle.diagram_spec ? (
                   <div
                     data-testid="practice-geometry-diagram"
                     className={`w-full max-w-full overflow-hidden rounded-xl border p-3 sm:p-4 ${
@@ -8206,12 +8759,13 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       className="w-full max-w-full"
                     />
                   </div>
-                ) : !desktopNotebookVisible ? (
+                ) : !isSketchProblem && !desktopNotebookVisible ? (
                   <GeometryCanvas
                     visualPayload={bundle.visual_payload}
                     dark={isSlate}
                   />
-                ) : isMobilePracticeCollapsible &&
+                ) : !isSketchProblem &&
+                  isMobilePracticeCollapsible &&
                   !isMobilePracticeNotebookOpen ? (
                   <div className="lg:hidden">
                     <GeometryCanvas
@@ -8334,6 +8888,120 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       </div>
                     )}
 
+                  {isSketchProblem && bundle.sketch_prompt ? (
+                    <div className="space-y-3 min-w-0 max-w-full">
+                      <SketchGateCard
+                        key={problemKey}
+                        sketchPrompt={bundle.sketch_prompt}
+                        values={sketchAnchorValues}
+                        onChange={setSketchAnchorValues}
+                        onSubmitAnchors={handleSketchAnchorSubmit}
+                        onSubmitSelfCheck={handleSketchSelfCheck}
+                        onAdvanceNext={
+                          submitResult
+                            ? () => {
+                                if (isNodeMasteredNow) {
+                                  onCompleteLesson?.(submitResult);
+                                  setShowMasterySummary(true);
+                                } else if (extraRepsMode) {
+                                  onKeepPracticing?.();
+                                } else if (onProblemCompleted) {
+                                  onProblemCompleted({
+                                    ...submitResult,
+                                    next_problem:
+                                      sketchSelfCheckResult?.next_problem ??
+                                      submitResult.next_problem ??
+                                      null,
+                                  });
+                                }
+                              }
+                            : undefined
+                        }
+                        onTrySimilar={
+                          submitResult && onProblemCompleted
+                            ? () => onProblemCompleted(submitResult)
+                            : undefined
+                        }
+                        onProceedToTwin={() => {
+                          if (onSketchTwinTransition) {
+                            onSketchTwinTransition(
+                              sketchSelfCheckResult?.next_problem ?? null,
+                              sketchSelfCheckResult?.recommended_sub_variant ??
+                                bundle.sub_variant ??
+                                null
+                            );
+                          } else if (submitResult && onProblemCompleted) {
+                            onProblemCompleted({
+                              ...submitResult,
+                              evaluation_status: "INCORRECT",
+                              is_correct: false,
+                              counted_for_mastery: false,
+                              next_problem:
+                                sketchSelfCheckResult?.next_problem ?? null,
+                            });
+                          }
+                        }}
+                        advanceButtonLabel={
+                          isNodeMasteredNow
+                            ? "Complete lesson & view summary"
+                            : extraRepsMode
+                            ? "Next extra rep"
+                            : "Next problem"
+                        }
+                        submitResult={submitResult}
+                        selfCheckResult={sketchSelfCheckResult}
+                        fallbackSolutionSteps={bundle.solution_steps_sa_latex}
+                        isSubmitting={isSubmitting}
+                        isSubmittingSelfCheck={isSubmittingSelfCheck}
+                        selfCheckError={sketchSelfCheckError}
+                        networkError={networkError}
+                        dark={isSlate}
+                        firstInputRef={firstSketchInputRef}
+                      />
+
+                      {!submitResult?.reveal_sketch && (
+                        <div className="space-y-2 pt-0.5">
+                          {hintTier > 0 && (
+                            <ol className="space-y-1.5">
+                              {hintTexts.slice(0, hintTier).map((h, i) => (
+                                <li
+                                  key={i}
+                                  className={`rounded-lg border px-3 py-1.5 text-xs ${
+                                    isSlate
+                                      ? "border-indigo-700/70 bg-indigo-950/60 text-indigo-100"
+                                      : "border-indigo-200/80 bg-indigo-50/60 text-indigo-950"
+                                  }`}
+                                >
+                                  <span className="font-bold mr-1">
+                                    Hint {i + 1}:
+                                  </span>
+                                  <SaLatexMath
+                                    content={sanitizeLatexForSaMath(h)}
+                                  />
+                                </li>
+                              ))}
+                            </ol>
+                          )}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={handleNextHint}
+                              disabled={isSubmitting || hintTier >= 4}
+                              className={`inline-flex items-center rounded-lg border px-3 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
+                                isSlate
+                                  ? "border-indigo-700/70 bg-indigo-950/50 text-indigo-200 hover:bg-indigo-900/60"
+                                  : "border-indigo-200 bg-indigo-50/60 text-indigo-800 hover:bg-indigo-100"
+                              }`}
+                            >
+                              {hintTier >= 4
+                                ? "All 4 hints used"
+                                : `Need a nudge? (Hint ${hintTier + 1} of 4)`}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
                   <div
                     className={
                       bundle.variable_ledger && bundle.variable_ledger.length > 0
@@ -9676,15 +10344,17 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         />
                       )}
                   </div>
+                  )}
                 </div>
 
-                {networkError && (
+                {!isSketchProblem && networkError && (
                   <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-800">
                     {networkError}
                   </div>
                 )}
 
-                {submitResult &&
+                {!isSketchProblem &&
+                  submitResult &&
                   !isForkDecisionPending &&
                   !hasActiveSlipForkInResult &&
                   (!isSlipRetryEntryActive ||
@@ -10043,6 +10713,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
                       {/* Post-submission actions */}
                       {submitResult.evaluation_status === "CORRECT" &&
+                        !submitResult.awaiting_self_check &&
                         (isNodeMasteredNow ? (
                           <div className="pt-1.5">
                             <button

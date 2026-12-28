@@ -13,6 +13,7 @@ import LessonMarkdownRenderer, {
   RichMarkdownPrompt,
   sanitizeLatexForSaMath,
 } from "../notebook/LessonMarkdownRenderer";
+import { CartesianDiagram } from "../geometry/CartesianDiagram";
 import { GeometryDiagram } from "../geometry/GeometryDiagram";
 import NotebookDiagram from "../notebook/NotebookDiagram";
 import {
@@ -90,6 +91,7 @@ function formatCalculatorPolicy(policy?: string | null): string {
 }
 
 const MATH_OR_LATEX_SYMBOL_RE = /[\\^_{}=+*/<>√△∠≡°$]/;
+const OPTION_PREFIX_RE = /^(Option\s+[A-Za-z0-9]+\s*:\s*)(.+)$/i;
 const TRAILING_GEOMETRIC_REASON_RE =
   /\s+(?:\([^()]*[A-Za-z∠△≡∥⊥][^()]*\)|\[[^[\]]*[A-Za-z∠△≡∥⊥][^[\]]*\])$/;
 
@@ -119,17 +121,48 @@ function isMcqQuestion(q: PackQuestionItem): boolean {
   );
 }
 
-function shouldShowMcqOptionBadge(q: PackQuestionItem): boolean {
-  return (
-    q.ui_input_type === "single_select_mcq" &&
-    Boolean(q.correct_option_id && q.correct_option_id.trim())
-  );
+function buildMcqFallbackAnswer(
+  optionId?: string | null,
+  optionLabel?: string | null
+): string {
+  const id = (optionId ?? "").trim();
+  const label = (optionLabel ?? "").trim();
+  if (!id && !label) return "";
+  if (!id) return label;
+  if (!label) return `Option ${id}`;
+
+  const escapedId = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (
+    new RegExp(`^option\\s+${escapedId}(?:\\s*[:.\\-–—]|\\s|$)`, "i").test(
+      label
+    )
+  ) {
+    return label;
+  }
+  const bareIdPrefixRe = new RegExp(`^${escapedId}\\s*[:.)]\\s*`, "i");
+  if (bareIdPrefixRe.test(label)) {
+    const stripped = label.replace(bareIdPrefixRe, "").trim();
+    return stripped ? `Option ${id}: ${stripped}` : `Option ${id}`;
+  }
+  if (label.toLowerCase() === id.toLowerCase()) {
+    return `Option ${id}`;
+  }
+  return `Option ${id}: ${label}`;
 }
 
 function wrapIfLatex(text: string): string {
   const cleaned = toSaDecimalText(text.trim());
   if (!cleaned) return "";
   if (cleaned.includes("$")) return cleaned;
+
+  // Preserve plain-English "Option X: " prefix outside KaTeX math mode
+  const optionPrefixMatch = cleaned.match(OPTION_PREFIX_RE);
+  if (optionPrefixMatch) {
+    const prefix = optionPrefixMatch[1];
+    const remainder = optionPrefixMatch[2].trim();
+    if (!remainder) return prefix.trim();
+    return `${prefix}${wrapIfLatex(remainder)}`;
+  }
 
   // Plain-English answers without LaTeX commands or math symbols stay upright plain text
   if (isPlainTextAnswer(cleaned)) {
@@ -173,21 +206,30 @@ interface PreparedMemoAnswer {
   answerText: string;
   isPlainText: boolean;
   reasonText: string | null;
-  showOptionBadge: boolean;
-  optionId: string | null;
 }
 
 function prepareMemoFinalAnswer(
   q: PackQuestionItem
 ): PreparedMemoAnswer | null {
-  const showOptionBadge = shouldShowMcqOptionBadge(q);
-  const rawAnswer = (
-    q.canonical_answer_sa_latex ||
-    (q.ui_input_type === "single_select_mcq"
-      ? q.correct_option_label || q.correct_option_id
-      : q.canonical_answers[0]) ||
-    ""
-  ).trim();
+  const explicitFinalAnswer = (q.final_answer_sa ?? "").trim();
+  let rawAnswer = "";
+
+  if (explicitFinalAnswer) {
+    rawAnswer = explicitFinalAnswer;
+  } else if (q.ui_input_type === "single_select_mcq") {
+    rawAnswer = buildMcqFallbackAnswer(
+      q.correct_option_id,
+      q.correct_option_label ||
+        q.canonical_answer_sa_latex ||
+        q.canonical_answers[0]
+    );
+  } else {
+    rawAnswer = (
+      q.canonical_answer_sa_latex ||
+      q.canonical_answers[0] ||
+      ""
+    ).trim();
+  }
 
   if (!rawAnswer) return null;
 
@@ -197,8 +239,6 @@ function prepareMemoFinalAnswer(
       answerText: "See worked steps above.",
       isPlainText: true,
       reasonText: null,
-      showOptionBadge: false,
-      optionId: null,
     };
   }
 
@@ -243,8 +283,6 @@ function prepareMemoFinalAnswer(
     answerText,
     isPlainText: isPlainTextAnswer(answerText),
     reasonText,
-    showOptionBadge,
-    optionId: showOptionBadge ? q.correct_option_id?.trim() || null : null,
   };
 }
 
@@ -633,14 +671,6 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
       (lastStepNorm === finalNorm || lastStepNorm.endsWith(`=${finalNorm}`));
 
     if (!alreadyLastStep) {
-      const optionPrefix =
-        preparedAnswer.showOptionBadge &&
-        preparedAnswer.optionId &&
-        !preparedAnswer.answerText
-          .toLowerCase()
-          .startsWith(`option ${preparedAnswer.optionId.toLowerCase()}`)
-          ? `Option ${preparedAnswer.optionId}: `
-          : "";
       const reasonSuffix = preparedAnswer.reasonText
         ? ` (${preparedAnswer.reasonText})`
         : "";
@@ -648,7 +678,7 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
         ? preparedAnswer.answerText
         : wrapIfLatex(preparedAnswer.answerText);
       steps.push({
-        latex: `${optionPrefix}${formattedBody}${reasonSuffix}`,
+        latex: `${formattedBody}${reasonSuffix}`,
         isPlainText: preparedAnswer.isPlainText && !formattedBody.includes("$"),
         explanation: "Final Answer",
       });
@@ -1735,12 +1765,6 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                                 {preparedAnswer && (
                                   <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-slate-950 pt-0.5">
                                     <span>Final Answer:</span>
-                                    {preparedAnswer.showOptionBadge &&
-                                      preparedAnswer.optionId && (
-                                        <span className="rounded bg-slate-100 border border-slate-300 px-1.5 py-0.5 text-xs font-bold">
-                                          Option {preparedAnswer.optionId}
-                                        </span>
-                                      )}
                                     {preparedAnswer.isFallbackNote ||
                                     preparedAnswer.isPlainText ? (
                                       <span className="font-semibold not-italic text-slate-950">
@@ -1758,6 +1782,19 @@ export const PrintStudioTab: React.FC<PrintStudioTabProps> = ({
                                         ({preparedAnswer.reasonText})
                                       </span>
                                     )}
+                                  </div>
+                                )}
+
+                                {q.solution_visual_spec && (
+                                  <div
+                                    data-print-avoid-break="true"
+                                    className="print-avoid-break break-inside-avoid mt-2 w-full max-w-[340px] overflow-hidden rounded-xl border border-slate-200 bg-white p-2 text-slate-900"
+                                  >
+                                    <CartesianDiagram
+                                      spec={q.solution_visual_spec}
+                                      className="w-full max-w-full"
+                                      theme="light"
+                                    />
                                   </div>
                                 )}
                               </div>

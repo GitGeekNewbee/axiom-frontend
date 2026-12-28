@@ -284,9 +284,16 @@ export async function signInWithGoogleCredential(
   return user;
 }
 
+const AUTH_ME_TIMEOUT_MS = 8000;
+
 export async function fetchCurrentAuthUser(): Promise<AuthUser | null> {
   const token = getStoredAccessToken();
   if (!token) return null;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => {
+    controller.abort();
+  }, AUTH_ME_TIMEOUT_MS);
 
   try {
     const apiBase = getApiBaseUrl();
@@ -294,6 +301,7 @@ export async function fetchCurrentAuthUser(): Promise<AuthUser | null> {
       method: "GET",
       headers: getAuthHeaders({ Accept: "application/json" }),
       cache: "no-store",
+      signal: controller.signal,
     });
 
     if (res.status === 401) {
@@ -312,5 +320,7 @@ export async function fetchCurrentAuthUser(): Promise<AuthUser | null> {
     return user;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timeoutId);
   }
 }

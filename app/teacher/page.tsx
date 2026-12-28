@@ -9,6 +9,7 @@ import {
   clearAuthSession,
   fetchCurrentAuthUser,
   getStoredAuthUser,
+  isAuthRequired,
 } from "../../lib/auth";
 import {
   fetchCurriculumBlueprints,
@@ -39,13 +40,26 @@ const TEACHER_TABS: { id: TeacherTabId; label: string }[] = [
   { id: "PRINT_STUDIO", label: "Print Studio & Board Presenter" },
 ];
 
+const LOCAL_DEV_TEACHER_USER: AuthUser = {
+  learner_id: "00000000-0000-4000-8000-000000000000",
+  email: "local-teacher@localhost",
+  display_name: "Local Teacher",
+  role: "teacher",
+  enrolled_grade: 9,
+};
+
 export default function TeacherDashboardPage() {
   const router = useRouter();
+  const authRequired = isAuthRequired();
   const [theme, setTheme] = useWorkspaceTheme();
   const isSlate = theme === "slate";
 
-  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
-  const [authHydrated, setAuthHydrated] = useState<boolean>(false);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(() =>
+    authRequired ? null : LOCAL_DEV_TEACHER_USER
+  );
+  const [authHydrated, setAuthHydrated] = useState<boolean>(
+    () => !authRequired
+  );
 
   const [activeTab, setActiveTab] = useState<TeacherTabId>("MORNING_CHECK");
   const [selectedGrade, setSelectedGrade] = useState<number>(9);
@@ -71,13 +85,15 @@ export default function TeacherDashboardPage() {
       await Promise.resolve();
       if (cancelled) return;
       const stored = getStoredAuthUser();
-      if (stored) {
+      if (stored && (authRequired || isEducatorUser(stored))) {
         setAuthUser(stored);
       }
       const verified = await fetchCurrentAuthUser();
       if (cancelled) return;
-      if (verified) {
+      if (verified && (authRequired || isEducatorUser(verified))) {
         setAuthUser(verified);
+      } else if (!authRequired) {
+        setAuthUser(LOCAL_DEV_TEACHER_USER);
       } else {
         setAuthUser(null);
       }
@@ -87,11 +103,15 @@ export default function TeacherDashboardPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [authRequired]);
 
   // Listen for 401 session expiry events
   useEffect(() => {
     const onUnauthorized = () => {
+      if (!authRequired) {
+        setAuthUser(LOCAL_DEV_TEACHER_USER);
+        return;
+      }
       setAuthUser(null);
       setDrawerLearnerId(null);
       router.replace("/");
@@ -100,16 +120,16 @@ export default function TeacherDashboardPage() {
     return () => {
       window.removeEventListener(AUTH_UNAUTHORIZED_EVENT, onUnauthorized);
     };
-  }, [router]);
+  }, [authRequired, router]);
 
   // Redirect non-educators cleanly to "/" after showing the access-restricted notice
   useEffect(() => {
-    if (!authHydrated || isEducator) return;
+    if (!authRequired || !authHydrated || isEducator) return;
     const timer = setTimeout(() => {
       router.replace("/");
     }, 2200);
     return () => clearTimeout(timer);
-  }, [authHydrated, isEducator, router]);
+  }, [authRequired, authHydrated, isEducator, router]);
 
   // Load compiled CAPS blueprints once authenticated as an educator
   useEffect(() => {
@@ -335,13 +355,16 @@ export default function TeacherDashboardPage() {
                   <span className="max-w-[140px] truncate font-semibold text-slate-100">
                     {authUser.display_name}
                   </span>
-                  <button
-                    type="button"
-                    onClick={handleSignOut}
-                    className="rounded-full bg-slate-700 px-2 py-0.5 text-[11px] font-semibold text-slate-200 transition hover:bg-slate-600 hover:text-white cursor-pointer"
-                  >
-                    Sign Out
-                  </button>
+                  {authUser.learner_id !==
+                    LOCAL_DEV_TEACHER_USER.learner_id && (
+                    <button
+                      type="button"
+                      onClick={handleSignOut}
+                      className="rounded-full bg-slate-700 px-2 py-0.5 text-[11px] font-semibold text-slate-200 transition hover:bg-slate-600 hover:text-white cursor-pointer"
+                    >
+                      Sign Out
+                    </button>
+                  )}
                 </div>
               )}
             </div>
