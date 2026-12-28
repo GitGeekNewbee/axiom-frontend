@@ -226,6 +226,7 @@ async function requestProblemBundle(opts: {
   seed: number;
   nodeId?: string;
   cognitiveLevel?: number;
+  subVariant?: string | null;
   signal?: AbortSignal;
 }): Promise<{
   bundle: GeneratedProblemBundle | null;
@@ -241,6 +242,9 @@ async function requestProblemBundle(opts: {
       params.set("node_id", opts.nodeId.trim());
       if (opts.cognitiveLevel !== undefined) {
         params.set("cognitive_level", String(opts.cognitiveLevel));
+      }
+      if (opts.subVariant && opts.subVariant.trim()) {
+        params.set("sub_variant", opts.subVariant.trim());
       }
     }
     const apiBase = getApiBaseUrl();
@@ -798,12 +802,14 @@ function AxiomPracticeContent() {
       overrideKp?: number,
       overrideSeed?: number,
       overrideLearner?: string,
-      explicitTarget: boolean = false
+      explicitTarget: boolean = false,
+      overrideSubVariant?: string | null
     ) => {
       const useNode = (overrideNode ?? selectedNodeId).trim();
       const useKp = overrideKp ?? selectedKp;
       const useSeed = overrideSeed ?? seedInput;
       const useLearner = overrideLearner ?? learnerId;
+      const useSubVariant = overrideSubVariant?.trim() || null;
 
       const sendTarget = explicitTarget && Boolean(useNode);
       const reqKey = JSON.stringify({
@@ -811,6 +817,7 @@ function AxiomPracticeContent() {
         seed: useSeed,
         nodeId: sendTarget ? useNode : "",
         cognitiveLevel: sendTarget ? useKp : null,
+        subVariant: sendTarget ? useSubVariant : null,
       });
 
       // Strict in-flight lock: never fire duplicate concurrent requests for the same target.
@@ -848,6 +855,7 @@ function AxiomPracticeContent() {
         seed: useSeed,
         nodeId: sendTarget ? useNode : undefined,
         cognitiveLevel: sendTarget ? useKp : undefined,
+        subVariant: sendTarget ? useSubVariant : undefined,
         signal: controller.signal,
       });
 
@@ -929,9 +937,14 @@ function AxiomPracticeContent() {
     const prevPasses = kpMasteryProgress[key] || 0;
     const nextSeed = seedInput + 1;
 
+    const lockSubVariant =
+      response.evaluation_status === "INCORRECT"
+        ? bundle?.sub_variant ?? null
+        : null;
+
     if (reviewReturnKp !== null) {
       setSeedInput(nextSeed);
-      fetchProblem(activeNode, activeKp, nextSeed, learnerId, true);
+      fetchProblem(activeNode, activeKp, nextSeed, learnerId, true, lockSubVariant);
       return;
     }
 
@@ -1002,7 +1015,7 @@ function AxiomPracticeContent() {
     }
 
     setSeedInput(nextSeed);
-    fetchProblem(activeNode, activeKp, nextSeed, learnerId, true);
+    fetchProblem(activeNode, activeKp, nextSeed, learnerId, true, lockSubVariant);
   };
 
   const handleSelectKpForReview = (targetKp: number) => {

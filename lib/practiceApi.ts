@@ -172,6 +172,7 @@ export function normaliseProblemBundle(
     atp_term: asNullableNumber(rec.atp_term),
     atp_unit: asNullableString(rec.atp_unit),
     atp_order: asNullableNumber(rec.atp_order),
+    sub_variant: asNullableString(rec.sub_variant),
     strand: rawStrand ? formatCapsStrandLabel(rawStrand, nodeId, 9) : null,
     allow_direct_final_answer:
       rec.allow_direct_final_answer !== undefined

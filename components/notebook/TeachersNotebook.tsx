@@ -177,10 +177,22 @@ function stripVarAssignmentForSquare(token: string): string {
 function buildCompletedFinalStepLatex(
   fadedPrompt: string,
   rawAnswer: string,
-  dark: boolean
+  dark: boolean,
+  fadedOptions?: { option_id: string; label_sa_latex: string }[] | null
 ): string {
   let trimmed = rawAnswer.trim().replace(/^\$+|\$+$/g, "").trim();
   if (!trimmed) return fadedPrompt;
+  if (fadedOptions && fadedOptions.length > 0) {
+    const matchedOpt = fadedOptions.find(
+      (o) => o.option_id.trim().toUpperCase() === trimmed.toUpperCase()
+    );
+    if (matchedOpt) {
+      trimmed = matchedOpt.label_sa_latex
+        .trim()
+        .replace(/^\$+|\$+$/g, "")
+        .trim();
+    }
+  }
   const color = dark ? "#34d399" : "#047857";
   const squareMatches = fadedPrompt.match(/\\square/g) || [];
 
@@ -475,7 +487,8 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
         latex: buildCompletedFinalStepLatex(
           example.faded_prompt_latex,
           example.faded_answer_raw,
-          dark
+          dark,
+          example.faded_options
         ),
         explanationShort: "Write the final answer neatly.",
         badge: { text: "Final answer", tone: "green" },

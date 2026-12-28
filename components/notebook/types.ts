@@ -49,6 +49,9 @@ export interface NotebookSource {
   notebook_steps?: NotebookStep[] | null;
   faded_step_prompt_latex?: string;
   faded_step_canonical_answer?: string;
+  faded_step_choices?: string[] | null;
+  faded_step_input_type?: "numeric" | "coordinate" | "equation" | "mcq" | null;
+  faded_step_options?: { option_id: string; label_sa_latex: string }[] | null;
   diagram_spec?: AnyDiagramSpec | null;
 }
 
@@ -61,6 +64,7 @@ export interface NotebookExample {
   /** Faded final step pieces; the notebook reveals the completed line after I Do. */
   faded_prompt_latex?: string;
   faded_answer_raw?: string;
+  faded_options?: { option_id: string; label_sa_latex: string }[] | null;
   diagram_spec?: AnyDiagramSpec | null;
 }
 
@@ -122,6 +126,7 @@ export function toNotebookExample(
     steps,
     faded_prompt_latex: src.faded_step_prompt_latex,
     faded_answer_raw: src.faded_step_canonical_answer,
+    faded_options: src.faded_step_options ?? null,
     diagram_spec: src.diagram_spec ?? null,
   };
 }
