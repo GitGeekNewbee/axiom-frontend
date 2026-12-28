@@ -16,13 +16,21 @@ import {
   DEFAULT_SLIP_RETRY_BANNER,
   normalisePracticeSubmitResponse,
   submitPracticeRetryChoice,
+  submitSketchSelfCheck,
+  type CanonicalSketchAnchor,
   type PracticeRetryChoiceRequest,
   type PracticeRetryChoiceResponse,
   type PracticeRetryMode,
   type PracticeSubmitRequest,
+  type SketchAnchorAnswer,
+  type SketchAnchorResult,
+  type SketchPromptPayload,
+  type SketchSelfCheckItem,
+  type SketchSelfCheckResponse,
 } from "../lib/practiceApi";
 import { fetchTeacherGodModeAnswer } from "../lib/teacherApi";
 import { formatCapsStrandLabel } from "../lib/capsStrand";
+import type { CartesianDiagramSpec } from "../lib/cartesianSpec";
 
 export type {
   PracticeRetryChoiceRequest,
@@ -32,6 +40,10 @@ export type {
 };
 import type { AnyDiagramSpec } from "../lib/geometryTypes";
 import { GeometryDiagram } from "./geometry/GeometryDiagram";
+import SketchGateCard, {
+  buildInitialSketchAnchorValues,
+  type SketchAnchorValueMap,
+} from "./sketch/SketchGateCard";
 import StatementReasonPicker, {
   buildFallbackRetryWorkingPrompt,
   buildInitialRetryWorkingSteps,
@@ -140,7 +152,8 @@ export type UiInputType =
   | "single_select_mcq"
   | "multi_part_inputs"
   | "multi_line_steps"
-  | "statement_reason_picker";
+  | "statement_reason_picker"
+  | "sketch_with_self_check";
 
 export interface GeneratedProblemBundle {
   problem_instance_id?: string | null;
@@ -154,6 +167,9 @@ export interface GeneratedProblemBundle {
   cognitive_level: number;
   fsm_state?: string;
   prompt_sa_latex: string;
+  response_type?: string | null;
+  sketch_prompt?: SketchPromptPayload | null;
+  solution_visual_spec?: CartesianDiagramSpec | null;
   required_ast_form?: string;
   expected_arity?: number;
   expect_integer?: boolean;
@@ -236,6 +252,7 @@ export interface RetryWorkingPrompt {
 export interface PracticeSubmitResponse {
   event_id: string;
   evaluation_status: EvaluationStatus;
+  is_correct?: boolean;
   fsm_state: FSMState;
   feedback_sa_latex: string;
   socratic_prompt?: string | null;
@@ -259,6 +276,13 @@ export interface PracticeSubmitResponse {
   slip_retry_available: boolean;
   used_slip_retry: boolean;
   slip_retry_banner: string | null;
+  /** Wave 6 Option B Pen-and-Paper Sketching fields. */
+  awaiting_self_check?: boolean;
+  reveal_sketch?: boolean;
+  solution_visual_spec?: CartesianDiagramSpec | null;
+  self_check_items?: SketchSelfCheckItem[];
+  anchor_results?: SketchAnchorResult[];
+  sub_variant?: string | null;
 }
 
 export type LessonStage =
@@ -3038,7 +3062,14 @@ const NUMBER_SET_CHIPS: {
 ];
 
 function resolveUiInputType(bundle: GeneratedProblemBundle): UiInputType {
+  const rawResponseType = (bundle.response_type || "").toLowerCase();
   const raw = (bundle.ui_input_type || "").toLowerCase();
+  if (
+    rawResponseType === "sketch_with_self_check" ||
+    raw === "sketch_with_self_check"
+  ) {
+    return "sketch_with_self_check";
+  }
   if (
     raw === "multi_select_chips" ||
     raw === "two_box_bounds" ||
@@ -3052,6 +3083,13 @@ function resolveUiInputType(bundle: GeneratedProblemBundle): UiInputType {
   }
   if (raw === "mcq" || raw === "multiple_choice") {
     return "single_select_mcq";
+  }
+  if (
+    !raw &&
+    bundle.sketch_prompt &&
+    bundle.sketch_prompt.anchors.length > 0
+  ) {
+    return "sketch_with_self_check";
   }
   if (
     !raw &&
@@ -5130,6 +5168,10 @@ export interface LessonPlayerProps {
   streakFreezeActive?: boolean;
   theme?: WorkspaceTheme;
   onProblemCompleted?: (response: PracticeSubmitResponse) => void;
+  onSketchTwinTransition?: (
+    nextProblem: GeneratedProblemBundle | null,
+    recommendedSubVariant: string | null
+  ) => void;
   onSubmissionEvaluated?: (
     response: PracticeSubmitResponse,
     rawInput: string
@@ -5217,6 +5259,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   streakFreezeActive = false,
   theme = "light",
   onProblemCompleted,
+  onSketchTwinTransition,
   onSubmissionEvaluated,
   inspector = false,
   teacherGodMode = false,
@@ -5243,9 +5286,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const effectiveStreakResetPolicy =
     bundle.streak_reset_policy ?? streakResetPolicyProp ?? null;
   const uiInputType = resolveUiInputType(bundle);
+  const isSketchProblem = uiInputType === "sketch_with_self_check";
   const isMcqProblem = isMcqProblemBundle(bundle, uiInputType);
   const initialForkActive = Boolean(
     !isMcqProblem &&
+      !isSketchProblem &&
       bundle.retry_fork_active &&
       bundle.slip_retry_available &&
       !bundle.used_slip_retry
@@ -5379,6 +5424,20 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     useState<StatementReasonValueMap>(() =>
       buildInitialStatementReasonValues(bundle.statement_reason_spec)
     );
+  const [sketchAnchorValues, setSketchAnchorValues] =
+    useState<SketchAnchorValueMap>(() =>
+      buildInitialSketchAnchorValues(bundle.sketch_prompt)
+    );
+  const [sketchSubmitEventId, setSketchSubmitEventId] = useState<string | null>(
+    null
+  );
+  const [sketchSelfCheckResult, setSketchSelfCheckResult] =
+    useState<SketchSelfCheckResponse | null>(null);
+  const [isSubmittingSelfCheck, setIsSubmittingSelfCheck] =
+    useState<boolean>(false);
+  const [sketchSelfCheckError, setSketchSelfCheckError] = useState<
+    string | null
+  >(null);
   const [activeRetryWorkingPrompt, setActiveRetryWorkingPrompt] =
     useState<RetryWorkingPrompt | null>(null);
   const [activeMultiLineRetryHint, setActiveMultiLineRetryHint] = useState<
@@ -5489,6 +5548,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     (HTMLInputElement | HTMLTextAreaElement | null)[]
   >([]);
   const firstStatementReasonInputRef = useRef<HTMLInputElement | null>(null);
+  const firstSketchInputRef = useRef<HTMLInputElement | null>(null);
   const nextProblemBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const problemKey = [
@@ -5496,6 +5556,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     bundle.problem_instance_id ?? "",
     bundle.node_id,
     bundle.task_id ?? "",
+    bundle.sub_variant ?? "",
     uiInputType,
     bundle.expected_arity ?? "",
     bundle.cognitive_level,
@@ -5601,6 +5662,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     setStatementReasonValues(
       buildInitialStatementReasonValues(bundle.statement_reason_spec)
     );
+    setSketchAnchorValues(buildInitialSketchAnchorValues(bundle.sketch_prompt));
+    setSketchSubmitEventId(null);
+    setSketchSelfCheckResult(null);
+    setIsSubmittingSelfCheck(false);
+    setSketchSelfCheckError(null);
     setActiveRetryWorkingPrompt(null);
     setRetryWorkingSteps([]);
     setRetryForkPhase(initialForkActive ? "FORK_DECISION" : "NONE");
@@ -5795,6 +5861,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
             );
           } else if (uiInputType === "statement_reason_picker") {
             focusDesktopOnly(firstStatementReasonInputRef.current);
+          } else if (uiInputType === "sketch_with_self_check") {
+            focusDesktopOnly(firstSketchInputRef.current);
           } else if (uiInputType === "math_input") {
             focusDesktopOnly(
               practiceTextareaRef.current ?? practiceInputRef.current
@@ -6168,6 +6236,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         correct_option_id?: string | null;
         correct_option_label?: string | null;
         expected_reason_code?: string | null;
+        canonical_anchors?: CanonicalSketchAnchor[] | null;
+        solution_visual_spec?: CartesianDiagramSpec | null;
       };
       if (teacherGodMode) {
         data = await fetchTeacherGodModeAnswer({
@@ -6322,6 +6392,33 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         );
         setStatementReasonValues(parsed.values);
         filledDisplay = parsed.display || filledDisplay;
+      } else if (
+        uiInputType === "sketch_with_self_check" &&
+        bundle.sketch_prompt
+      ) {
+        const anchors = bundle.sketch_prompt.anchors;
+        const canonicalList = data.canonical_anchors ?? [];
+        const nextValues = buildInitialSketchAnchorValues(bundle.sketch_prompt);
+        const filledPairs: string[] = [];
+        anchors.forEach((anchor, idx) => {
+          const matchedCanon =
+            canonicalList.find((c) => c.anchor_id === anchor.anchor_id) ??
+            canonicalList[idx];
+          if (matchedCanon) {
+            const xVal =
+              anchor.x_fixed !== null
+                ? anchor.x_fixed
+                : formatSaDecimalInput(String(matchedCanon.canonical_x ?? ""));
+            const yVal =
+              anchor.y_fixed !== null
+                ? anchor.y_fixed
+                : formatSaDecimalInput(String(matchedCanon.canonical_y ?? ""));
+            nextValues[anchor.anchor_id] = { x: xVal, y: yVal };
+            filledPairs.push(`(${xVal} ; ${yVal})`);
+          }
+        });
+        setSketchAnchorValues(nextValues);
+        filledDisplay = filledPairs.join(", ") || filledDisplay;
       } else {
         const rawSource =
           data.raw_input ||
@@ -6367,7 +6464,17 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       const data = await fetchTeacherGodModeAnswer({
         problemInstanceId: bundle.problem_instance_id,
       });
+      const sketchAnchorDisplay =
+        data.canonical_anchors && data.canonical_anchors.length > 0
+          ? data.canonical_anchors
+              .map(
+                (a) =>
+                  `(${formatSaDecimalInput(String(a.canonical_x ?? ""))} ; ${formatSaDecimalInput(String(a.canonical_y ?? ""))})`
+              )
+              .join(", ")
+          : "";
       const display =
+        sketchAnchorDisplay ||
         data.correct_option_label ||
         formatSaDecimalInput(
           data.raw_input || (data.canonical_answers || []).join("; ")
@@ -6421,6 +6528,127 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       );
     } finally {
       setIsMasteringNode(false);
+    }
+  };
+
+  const handleSketchAnchorSubmit = async (
+    anchorAnswers: SketchAnchorAnswer[],
+    isSlipRetryAttempt: boolean
+  ) => {
+    if (isSubmitting || !bundle.problem_instance_id) return;
+
+    setIsSubmitting(true);
+    setNetworkError(null);
+    setSketchSelfCheckError(null);
+
+    const nowMs = Date.now();
+    const rawElapsed =
+      problemStartTimeRef.current !== null
+        ? nowMs - problemStartTimeRef.current
+        : 0;
+    const responseTimeMs = Math.max(0, Math.round(rawElapsed));
+    const eventId =
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : "00000000-0000-4000-8000-" +
+          Math.random().toString(16).substring(2, 14).padEnd(12, "0");
+
+    try {
+      const resolvedApiBase = apiBaseUrl || getApiBaseUrl();
+      const submitBody: PracticeSubmitRequest = {
+        learner_id: learnerId,
+        problem_instance_id: bundle.problem_instance_id,
+        raw_input: "",
+        anchor_answers: anchorAnswers,
+        is_slip_retry: isSlipRetryAttempt,
+        response_time_ms: responseTimeMs,
+        event_id: eventId,
+        client_timestamp: new Date().toISOString(),
+        hint_assisted: hintAssistedForProblem || hintTier > 0,
+      };
+      const res = await fetch(`${resolvedApiBase}/v1/practice/submit`, {
+        method: "POST",
+        headers: getAuthHeaders({
+          "Content-Type": "application/json",
+        }),
+        body: JSON.stringify(submitBody),
+      });
+
+      if (handleUnauthorizedResponse(res.status)) {
+        throw new Error("Your session has expired. Please sign in again.");
+      }
+
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(
+          errBody.detail || `Server responded with status ${res.status}`
+        );
+      }
+
+      const data = normalisePracticeSubmitResponse(await res.json());
+      markKpExampleDone();
+      setSubmitResult(data);
+      setSketchSubmitEventId(data.event_id || eventId);
+      setSketchSelfCheckResult(null);
+      setFeedbackSeq((prev) => prev + 1);
+      problemStartTimeRef.current = Date.now();
+
+      if (data.evaluation_status === "CORRECT" || data.is_correct) {
+        setFadedStatus("CORRECT");
+      }
+
+      if (onSubmissionEvaluated) {
+        const summary = anchorAnswers
+          .map((a) => `(${a.x} ; ${a.y})`)
+          .join("; ");
+        onSubmissionEvaluated(data, summary);
+      }
+    } catch (err) {
+      setNetworkError(
+        err instanceof Error
+          ? err.message
+          : "Unable to reach the Axiom grading server."
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSketchSelfCheck = async (params: {
+    outcome: "matched" | "mismatch";
+    checkedIds: string[];
+    failedCheckIds: string[];
+  }) => {
+    if (isSubmittingSelfCheck || !bundle.problem_instance_id) return;
+    const attemptId = submitResult?.event_id || sketchSubmitEventId || "";
+    if (!attemptId) {
+      setSketchSelfCheckError(
+        "Missing attempt reference. Please try submitting again."
+      );
+      return;
+    }
+
+    setIsSubmittingSelfCheck(true);
+    setSketchSelfCheckError(null);
+    try {
+      const res = await submitSketchSelfCheck({
+        sessionId: bundle.problem_instance_id,
+        attemptId,
+        outcome: params.outcome,
+        checkedIds: params.checkedIds,
+        failedCheckIds: params.failedCheckIds,
+        learnerId,
+        apiBaseUrl,
+      });
+      setSketchSelfCheckResult(res);
+    } catch (err) {
+      setSketchSelfCheckError(
+        err instanceof Error
+          ? err.message
+          : "Could not save your self-check. Please try again."
+      );
+    } finally {
+      setIsSubmittingSelfCheck(false);
     }
   };
 
@@ -6947,6 +7175,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const isPracticeStage = stage === "STAGE_3_PRACTICE";
   const hasActiveSlipForkInResult = Boolean(
     !isMcqProblem &&
+      !isSketchProblem &&
       submitResult &&
       submitResult.evaluation_status === "INCORRECT" &&
       submitResult.retry_fork_active &&
@@ -7201,7 +7430,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
   const currentRoundCorrect = Boolean(
     submitResult?.evaluation_status === "CORRECT" &&
-      submitResult?.counted_for_mastery
+      submitResult?.counted_for_mastery &&
+      (!submitResult?.awaiting_self_check ||
+        sketchSelfCheckResult?.outcome === "matched")
   );
 
   const progressFadedStatus: "IDLE" | "CORRECT" | "INCORRECT" =
@@ -8514,7 +8745,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   </div>
                 </div>
 
-                {bundle.diagram_spec ? (
+                {!isSketchProblem && bundle.diagram_spec ? (
                   <div
                     data-testid="practice-geometry-diagram"
                     className={`w-full max-w-full overflow-hidden rounded-xl border p-3 sm:p-4 ${
@@ -8528,12 +8759,13 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       className="w-full max-w-full"
                     />
                   </div>
-                ) : !desktopNotebookVisible ? (
+                ) : !isSketchProblem && !desktopNotebookVisible ? (
                   <GeometryCanvas
                     visualPayload={bundle.visual_payload}
                     dark={isSlate}
                   />
-                ) : isMobilePracticeCollapsible &&
+                ) : !isSketchProblem &&
+                  isMobilePracticeCollapsible &&
                   !isMobilePracticeNotebookOpen ? (
                   <div className="lg:hidden">
                     <GeometryCanvas
@@ -8656,6 +8888,120 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       </div>
                     )}
 
+                  {isSketchProblem && bundle.sketch_prompt ? (
+                    <div className="space-y-3 min-w-0 max-w-full">
+                      <SketchGateCard
+                        key={problemKey}
+                        sketchPrompt={bundle.sketch_prompt}
+                        values={sketchAnchorValues}
+                        onChange={setSketchAnchorValues}
+                        onSubmitAnchors={handleSketchAnchorSubmit}
+                        onSubmitSelfCheck={handleSketchSelfCheck}
+                        onAdvanceNext={
+                          submitResult
+                            ? () => {
+                                if (isNodeMasteredNow) {
+                                  onCompleteLesson?.(submitResult);
+                                  setShowMasterySummary(true);
+                                } else if (extraRepsMode) {
+                                  onKeepPracticing?.();
+                                } else if (onProblemCompleted) {
+                                  onProblemCompleted({
+                                    ...submitResult,
+                                    next_problem:
+                                      sketchSelfCheckResult?.next_problem ??
+                                      submitResult.next_problem ??
+                                      null,
+                                  });
+                                }
+                              }
+                            : undefined
+                        }
+                        onTrySimilar={
+                          submitResult && onProblemCompleted
+                            ? () => onProblemCompleted(submitResult)
+                            : undefined
+                        }
+                        onProceedToTwin={() => {
+                          if (onSketchTwinTransition) {
+                            onSketchTwinTransition(
+                              sketchSelfCheckResult?.next_problem ?? null,
+                              sketchSelfCheckResult?.recommended_sub_variant ??
+                                bundle.sub_variant ??
+                                null
+                            );
+                          } else if (submitResult && onProblemCompleted) {
+                            onProblemCompleted({
+                              ...submitResult,
+                              evaluation_status: "INCORRECT",
+                              is_correct: false,
+                              counted_for_mastery: false,
+                              next_problem:
+                                sketchSelfCheckResult?.next_problem ?? null,
+                            });
+                          }
+                        }}
+                        advanceButtonLabel={
+                          isNodeMasteredNow
+                            ? "Complete lesson & view summary"
+                            : extraRepsMode
+                            ? "Next extra rep"
+                            : "Next problem"
+                        }
+                        submitResult={submitResult}
+                        selfCheckResult={sketchSelfCheckResult}
+                        fallbackSolutionSteps={bundle.solution_steps_sa_latex}
+                        isSubmitting={isSubmitting}
+                        isSubmittingSelfCheck={isSubmittingSelfCheck}
+                        selfCheckError={sketchSelfCheckError}
+                        networkError={networkError}
+                        dark={isSlate}
+                        firstInputRef={firstSketchInputRef}
+                      />
+
+                      {!submitResult?.reveal_sketch && (
+                        <div className="space-y-2 pt-0.5">
+                          {hintTier > 0 && (
+                            <ol className="space-y-1.5">
+                              {hintTexts.slice(0, hintTier).map((h, i) => (
+                                <li
+                                  key={i}
+                                  className={`rounded-lg border px-3 py-1.5 text-xs ${
+                                    isSlate
+                                      ? "border-indigo-700/70 bg-indigo-950/60 text-indigo-100"
+                                      : "border-indigo-200/80 bg-indigo-50/60 text-indigo-950"
+                                  }`}
+                                >
+                                  <span className="font-bold mr-1">
+                                    Hint {i + 1}:
+                                  </span>
+                                  <SaLatexMath
+                                    content={sanitizeLatexForSaMath(h)}
+                                  />
+                                </li>
+                              ))}
+                            </ol>
+                          )}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={handleNextHint}
+                              disabled={isSubmitting || hintTier >= 4}
+                              className={`inline-flex items-center rounded-lg border px-3 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer ${
+                                isSlate
+                                  ? "border-indigo-700/70 bg-indigo-950/50 text-indigo-200 hover:bg-indigo-900/60"
+                                  : "border-indigo-200 bg-indigo-50/60 text-indigo-800 hover:bg-indigo-100"
+                              }`}
+                            >
+                              {hintTier >= 4
+                                ? "All 4 hints used"
+                                : `Need a nudge? (Hint ${hintTier + 1} of 4)`}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
                   <div
                     className={
                       bundle.variable_ledger && bundle.variable_ledger.length > 0
@@ -9998,15 +10344,17 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                         />
                       )}
                   </div>
+                  )}
                 </div>
 
-                {networkError && (
+                {!isSketchProblem && networkError && (
                   <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-800">
                     {networkError}
                   </div>
                 )}
 
-                {submitResult &&
+                {!isSketchProblem &&
+                  submitResult &&
                   !isForkDecisionPending &&
                   !hasActiveSlipForkInResult &&
                   (!isSlipRetryEntryActive ||
@@ -10365,6 +10713,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
                       {/* Post-submission actions */}
                       {submitResult.evaluation_status === "CORRECT" &&
+                        !submitResult.awaiting_self_check &&
                         (isNodeMasteredNow ? (
                           <div className="pt-1.5">
                             <button

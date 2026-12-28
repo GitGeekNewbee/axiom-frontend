@@ -15,7 +15,8 @@ import type {
   StatementReasonSpec,
   VisualPayload,
 } from "../components/LessonPlayer";
-import type { AnyDiagramSpec } from "./geometryTypes";
+import type { AnyDiagramSpec, CartesianDiagramSpec } from "./geometryTypes";
+import type { CanonicalSketchAnchor } from "./practiceApi";
 import { formatCapsStrandLabel } from "./capsStrand";
 
 // ---------------------------------------------------------------------------
@@ -651,6 +652,8 @@ export interface TeacherGodModeAnswerResponse {
   correct_option_label?: string | null;
   expected_reason_code?: string | null;
   solution_steps_sa_latex?: string[] | null;
+  canonical_anchors?: CanonicalSketchAnchor[] | null;
+  solution_visual_spec?: CartesianDiagramSpec | null;
 }
 
 export interface TeacherGodModeResetResponse {

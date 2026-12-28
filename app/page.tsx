@@ -894,13 +894,17 @@ function AxiomPracticeContent() {
     if (
       response.evaluation_status === "CORRECT" &&
       response.counted_for_mastery &&
+      !response.awaiting_self_check &&
       reviewReturnKp === null
     ) {
       pendingCorrectKeyRef.current = key;
       pendingResetKeyRef.current = null;
     } else if (
       response.evaluation_status === "INCORRECT" &&
-      !(response.retry_fork_active && response.slip_retry_available) &&
+      !(
+        response.retry_fork_active &&
+        (response.slip_retry_available || !response.reveal_sketch)
+      ) &&
       reviewReturnKp === null
     ) {
       pendingCorrectKeyRef.current = null;
@@ -1016,6 +1020,38 @@ function AxiomPracticeContent() {
 
     setSeedInput(nextSeed);
     fetchProblem(activeNode, activeKp, nextSeed, learnerId, true, lockSubVariant);
+  };
+
+  const handleSketchTwinTransition = (
+    nextProblem: GeneratedProblemBundle | null,
+    recommendedSubVariant: string | null
+  ) => {
+    pendingCorrectKeyRef.current = null;
+    pendingResetKeyRef.current = null;
+    fetchDashboard();
+    if (nextProblem && nextProblem.node_id) {
+      cancelPendingPracticeFetch();
+      setBundle(nextProblem);
+      setSelectedNodeId(nextProblem.node_id);
+      setSelectedKp(nextProblem.cognitive_level);
+      setLastRawInput("");
+      setLastSubmitResponse(null);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+    const activeNode = bundle?.node_id || selectedNodeId;
+    const activeKp = bundle?.cognitive_level || selectedKp;
+    const nextSeed = seedInput + 1;
+    setSeedInput(nextSeed);
+    fetchProblem(
+      activeNode,
+      activeKp,
+      nextSeed,
+      learnerId,
+      true,
+      recommendedSubVariant ?? bundle?.sub_variant ?? null
+    );
   };
 
   const handleSelectKpForReview = (targetKp: number) => {
@@ -1887,6 +1923,7 @@ function AxiomPracticeContent() {
           streakFreezeActive={dashboardData?.streak_freeze_active}
           theme={theme}
           onProblemCompleted={handleProblemCompleted}
+          onSketchTwinTransition={handleSketchTwinTransition}
           onSubmissionEvaluated={handleSubmissionEvaluated}
           inspector={effectiveInspectorMode}
           teacherGodMode={effectiveTeacherGodMode}

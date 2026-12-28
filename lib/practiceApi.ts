@@ -4,16 +4,113 @@ import {
   formatCapsStrandLabel,
   type SharedLeaderboardWindow,
 } from "./capsStrand";
+import {
+  validateCartesianDiagramSpec,
+  type CartesianDiagramSpec,
+} from "./cartesianSpec";
 import type {
   LearnerDashboardData,
   ModuleLessonCard,
 } from "../components/LearnerDashboard";
 import type {
+  EvaluationStatus,
   FSMState,
   GeneratedProblemBundle,
   PracticeSubmitResponse,
   RetryWorkingPrompt,
 } from "../components/LessonPlayer";
+
+export type PracticeNextResponse = GeneratedProblemBundle;
+
+export interface SketchBoundsSpec {
+  x_min: number;
+  x_max: number;
+  y_min: number;
+  y_max: number;
+  step: number;
+}
+
+export interface SketchAnchorPrompt {
+  anchor_id: string;
+  label_sa_latex: string;
+  x_fixed: string | null;
+  y_fixed: string | null;
+}
+
+export interface SketchPromptPayload {
+  anchor_mode: "single" | "pair";
+  grid_hint: SketchBoundsSpec;
+  anchors: SketchAnchorPrompt[];
+}
+
+export interface SketchAnchorAnswer {
+  anchor_id: string;
+  x: string;
+  y: string;
+}
+
+export interface SketchAnchorResult {
+  anchor_id: string;
+  is_correct: boolean;
+  misconception_code: string | null;
+  hint_sa_latex: string | null;
+}
+
+export type SketchSelfCheckCategory =
+  | "axes"
+  | "points"
+  | "line"
+  | "orientation"
+  | "intersection";
+
+export interface SketchSelfCheckItem {
+  check_id: string;
+  label_sa_latex: string;
+  category: SketchSelfCheckCategory;
+}
+
+export interface SketchSelfCheckRequest {
+  session_id: string;
+  attempt_id: string;
+  outcome: "matched" | "mismatch";
+  checked_ids: string[];
+  failed_check_ids: string[];
+  learner_id?: string;
+}
+
+export interface SketchSelfCheckResponse {
+  session_id: string;
+  attempt_id: string;
+  outcome: "matched" | "mismatch";
+  checked_ids: string[];
+  failed_check_ids: string[];
+  next_action: "advance" | "spawn_twin_sub_variant";
+  recommended_sub_variant: string | null;
+  next_problem: PracticeNextResponse | null;
+}
+
+export interface CanonicalSketchAnchor {
+  anchor_id: string;
+  label_sa_latex: string;
+  rule?: string | null;
+  canonical_x: string;
+  canonical_y: string;
+  x_fixed: string | null;
+  y_fixed: string | null;
+}
+
+export interface PracticeInspectorAnswerResponse {
+  problem_instance_id?: string | null;
+  ui_input_type?: string;
+  canonical_answers: string[];
+  raw_input: string;
+  correct_option_id?: string | null;
+  correct_option_label?: string | null;
+  expected_reason_code?: string | null;
+  solution_steps_sa_latex?: string[] | null;
+  canonical_anchors?: CanonicalSketchAnchor[] | null;
+  solution_visual_spec?: CartesianDiagramSpec | null;
+}
 
 export type PracticeRetryMode = "default" | "step_by_step" | "slip_retry";
 
@@ -24,6 +121,7 @@ export interface PracticeSubmitRequest {
   learner_id: string;
   problem_instance_id?: string | null;
   raw_input: string;
+  anchor_answers?: SketchAnchorAnswer[] | null;
   reason_code?: string | null;
   response_time_ms: number;
   event_id: string;
@@ -144,6 +242,113 @@ function asStringArray(v: unknown): string[] {
     .filter(Boolean);
 }
 
+function normaliseCartesianVisualSpec(
+  raw: unknown
+): CartesianDiagramSpec | null {
+  if (!raw || typeof raw !== "object") return null;
+  const validated = validateCartesianDiagramSpec(raw);
+  return validated.ok ? validated.spec : null;
+}
+
+export function normaliseSketchPrompt(
+  raw: unknown
+): SketchPromptPayload | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = asRecord(raw);
+  const rawAnchors = asArray(rec.anchors);
+  const anchors: SketchAnchorPrompt[] = rawAnchors
+    .map((item, idx) => {
+      const a = asRecord(item);
+      const anchorId = asString(a.anchor_id, `anchor_${idx + 1}`).trim();
+      const label = asString(a.label_sa_latex).trim();
+      if (!anchorId) return null;
+      return {
+        anchor_id: anchorId,
+        label_sa_latex: label || anchorId,
+        x_fixed:
+          a.x_fixed !== null && a.x_fixed !== undefined
+            ? String(a.x_fixed)
+            : null,
+        y_fixed:
+          a.y_fixed !== null && a.y_fixed !== undefined
+            ? String(a.y_fixed)
+            : null,
+      };
+    })
+    .filter((a): a is SketchAnchorPrompt => a !== null);
+
+  if (anchors.length === 0) return null;
+
+  const gh = asRecord(rec.grid_hint);
+  const xMin = asNumber(gh.x_min, -5);
+  const xMax = asNumber(gh.x_max, 5);
+  const yMin = asNumber(gh.y_min, -5);
+  const yMax = asNumber(gh.y_max, 5);
+  const stepRaw = asNumber(gh.step, 1);
+  const step = stepRaw > 0 ? stepRaw : 1;
+
+  const anchorMode: "single" | "pair" =
+    rec.anchor_mode === "single" || anchors.length === 1 ? "single" : "pair";
+
+  return {
+    anchor_mode: anchorMode,
+    grid_hint: {
+      x_min: xMin,
+      x_max: xMax,
+      y_min: yMin,
+      y_max: yMax,
+      step,
+    },
+    anchors,
+  };
+}
+
+function normaliseSketchAnchorResults(raw: unknown): SketchAnchorResult[] {
+  return asArray(raw)
+    .map((item) => {
+      const r = asRecord(item);
+      const anchorId = asString(r.anchor_id).trim();
+      if (!anchorId) return null;
+      return {
+        anchor_id: anchorId,
+        is_correct: Boolean(r.is_correct),
+        misconception_code: asNullableString(r.misconception_code),
+        hint_sa_latex: asNullableString(r.hint_sa_latex),
+      };
+    })
+    .filter((r): r is SketchAnchorResult => r !== null);
+}
+
+const VALID_SELF_CHECK_CATEGORIES = new Set<SketchSelfCheckCategory>([
+  "axes",
+  "points",
+  "line",
+  "orientation",
+  "intersection",
+]);
+
+function normaliseSketchSelfCheckItems(raw: unknown): SketchSelfCheckItem[] {
+  return asArray(raw)
+    .map((item, idx) => {
+      const c = asRecord(item);
+      const checkId = asString(c.check_id, `check_${idx + 1}`).trim();
+      const label = asString(c.label_sa_latex).trim();
+      if (!checkId || !label) return null;
+      const rawCat = asString(c.category, "line").trim() as SketchSelfCheckCategory;
+      const category: SketchSelfCheckCategory = VALID_SELF_CHECK_CATEGORIES.has(
+        rawCat
+      )
+        ? rawCat
+        : "line";
+      return {
+        check_id: checkId,
+        label_sa_latex: label,
+        category,
+      };
+    })
+    .filter((c): c is SketchSelfCheckItem => c !== null);
+}
+
 export function normaliseProblemBundle(
   raw: unknown
 ): GeneratedProblemBundle | null {
@@ -160,15 +365,26 @@ export function normaliseProblemBundle(
       ? Boolean(rec.has_incomplete_prerequisites)
       : incompletePrereqIds.length > 0;
 
+  const responseType = asNullableString(rec.response_type);
+  const sketchPrompt = normaliseSketchPrompt(rec.sketch_prompt);
+  const solutionVisualSpec = normaliseCartesianVisualSpec(
+    rec.solution_visual_spec
+  );
+
   const uiInputType =
     asNullableString(rec.ui_input_type) ??
     asNullableString(rec.input_mode) ??
-    undefined;
+    (responseType === "sketch_with_self_check"
+      ? "sketch_with_self_check"
+      : undefined);
 
   const rawStrand = asNullableString(rec.strand);
   return {
     ...(rec as unknown as GeneratedProblemBundle),
     ...(uiInputType ? { ui_input_type: uiInputType } : {}),
+    response_type: responseType,
+    sketch_prompt: sketchPrompt,
+    solution_visual_spec: solutionVisualSpec,
     atp_term: asNullableNumber(rec.atp_term),
     atp_unit: asNullableString(rec.atp_unit),
     atp_order: asNullableNumber(rec.atp_order),
@@ -214,8 +430,39 @@ export function normalisePracticeSubmitResponse(
   const usedSlipRetry = Boolean(rec.used_slip_retry);
   const rawSlipBanner = asNullableString(rec.slip_retry_banner);
 
+  const rawEvalStatus = asNullableString(rec.evaluation_status);
+  const isCorrect =
+    typeof rec.is_correct === "boolean"
+      ? rec.is_correct
+      : rawEvalStatus === "CORRECT";
+  const evaluationStatus: EvaluationStatus =
+    rawEvalStatus === "CORRECT" ||
+    rawEvalStatus === "INCORRECT" ||
+    rawEvalStatus === "FORMAT_INTERCEPT"
+      ? rawEvalStatus
+      : isCorrect
+      ? "CORRECT"
+      : "INCORRECT";
+
+  const awaitingSelfCheck = Boolean(rec.awaiting_self_check);
+  const revealSketch = Boolean(rec.reveal_sketch);
+  const solutionVisualSpec = normaliseCartesianVisualSpec(
+    rec.solution_visual_spec
+  );
+  const selfCheckItems = normaliseSketchSelfCheckItems(rec.self_check_items);
+  const anchorResults = normaliseSketchAnchorResults(rec.anchor_results);
+  const subVariant = asNullableString(rec.sub_variant);
+
   return {
     ...(rec as unknown as PracticeSubmitResponse),
+    evaluation_status: evaluationStatus,
+    is_correct: isCorrect,
+    awaiting_self_check: awaitingSelfCheck,
+    reveal_sketch: revealSketch,
+    solution_visual_spec: solutionVisualSpec,
+    self_check_items: selfCheckItems,
+    anchor_results: anchorResults,
+    sub_variant: subVariant,
     next_problem: nextProblem,
     retry_fork_active: retryForkActive,
     slip_retry_available: slipRetryAvailable,
@@ -426,6 +673,98 @@ export async function submitPracticeRetryChoice(params: {
 
   const raw = await res.json();
   return normalisePracticeRetryChoiceResponse(raw, params.problemInstanceId);
+}
+
+export function normaliseSketchSelfCheckResponse(
+  raw: unknown,
+  fallback: {
+    sessionId: string;
+    attemptId: string;
+    outcome: "matched" | "mismatch";
+    checkedIds: string[];
+    failedCheckIds: string[];
+  }
+): SketchSelfCheckResponse {
+  const rec = asRecord(raw);
+  const outcome: "matched" | "mismatch" =
+    rec.outcome === "matched" || rec.outcome === "mismatch"
+      ? rec.outcome
+      : fallback.outcome;
+  const nextAction: "advance" | "spawn_twin_sub_variant" =
+    rec.next_action === "advance" || rec.next_action === "spawn_twin_sub_variant"
+      ? rec.next_action
+      : outcome === "matched"
+      ? "advance"
+      : "spawn_twin_sub_variant";
+  const nextProblem =
+    rec.next_problem && typeof rec.next_problem === "object"
+      ? normaliseProblemBundle(rec.next_problem)
+      : null;
+
+  return {
+    session_id: asString(rec.session_id, fallback.sessionId),
+    attempt_id: asString(rec.attempt_id, fallback.attemptId),
+    outcome,
+    checked_ids: Array.isArray(rec.checked_ids)
+      ? asStringArray(rec.checked_ids)
+      : fallback.checkedIds,
+    failed_check_ids: Array.isArray(rec.failed_check_ids)
+      ? asStringArray(rec.failed_check_ids)
+      : fallback.failedCheckIds,
+    next_action: nextAction,
+    recommended_sub_variant: asNullableString(rec.recommended_sub_variant),
+    next_problem: nextProblem,
+  };
+}
+
+export async function submitSketchSelfCheck(params: {
+  sessionId: string;
+  attemptId: string;
+  outcome: "matched" | "mismatch";
+  checkedIds: string[];
+  failedCheckIds: string[];
+  learnerId?: string;
+  apiBaseUrl?: string;
+}): Promise<SketchSelfCheckResponse> {
+  const resolvedApiBase = params.apiBaseUrl || getApiBaseUrl();
+  const payload: SketchSelfCheckRequest = {
+    session_id: params.sessionId,
+    attempt_id: params.attemptId,
+    outcome: params.outcome,
+    checked_ids: params.checkedIds,
+    failed_check_ids: params.failedCheckIds,
+    ...(params.learnerId ? { learner_id: params.learnerId } : {}),
+  };
+
+  const res = await fetch(`${resolvedApiBase}/v1/practice/sketch-self-check`, {
+    method: "POST",
+    headers: getAuthHeaders({
+      "Content-Type": "application/json",
+    }),
+    body: JSON.stringify(payload),
+  });
+
+  if (handleUnauthorizedResponse(res.status)) {
+    throw new Error("Your session has expired. Please sign in again.");
+  }
+
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof errBody?.detail === "string" && errBody.detail.trim()
+        ? errBody.detail.trim()
+        : `Server responded with status ${res.status}`
+    );
+  }
+
+  const raw = await res.json();
+  return normaliseSketchSelfCheckResponse(raw, {
+    sessionId: params.sessionId,
+    attemptId: params.attemptId,
+    outcome: params.outcome,
+    checkedIds: params.checkedIds,
+    failedCheckIds: params.failedCheckIds,
+  });
 }
 
 export async function fetchPracticeLeaderboard(params: {
