@@ -923,14 +923,20 @@ function AxiomPracticeContent() {
         return { ...prev, [key]: nextStreak };
       });
     }
-    fetchDashboard();
+    if (typeof response.total_xp === "number" && Number.isFinite(response.total_xp)) {
+      setDashboardData((prev) =>
+        prev ? { ...prev, total_xp: response.total_xp } : prev
+      );
+    }
   };
 
   const handleProblemCompleted = (response: PracticeSubmitResponse) => {
     pendingCorrectKeyRef.current = null;
     pendingResetKeyRef.current = null;
     setLastSubmitResponse(response);
-    fetchDashboard();
+    if (response?.node_mastered) {
+      fetchDashboard();
+    }
     const activeNode = bundle?.node_id || selectedNodeId;
     const activeKp = bundle?.cognitive_level || selectedKp;
     const targetForNode =
@@ -1028,7 +1034,6 @@ function AxiomPracticeContent() {
   ) => {
     pendingCorrectKeyRef.current = null;
     pendingResetKeyRef.current = null;
-    fetchDashboard();
     if (nextProblem && nextProblem.node_id) {
       cancelPendingPracticeFetch();
       setBundle(nextProblem);
