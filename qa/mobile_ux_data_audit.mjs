@@ -756,20 +756,29 @@ async function runMobileUxAudit(page, { measureLessonWordCount = false } = {}) {
     // 4. Optional visible lesson-card word count audit (03_gr9_num_001_lesson_card.png)
     let lessonWordCount = null;
     if (opts.measureLessonWordCount) {
-      const activeKeyCard = document.querySelector('[data-testid^="key-card-"]');
-      const markdownRoot = document.querySelector(
+      const queryVisible = (selector) =>
+        Array.from(document.querySelectorAll(selector)).find((el) =>
+          isVisible(el)
+        ) || null;
+      const queryAllVisible = (selector) =>
+        Array.from(document.querySelectorAll(selector)).filter((el) =>
+          isVisible(el)
+        );
+
+      const activeKeyCard = queryVisible('[data-testid^="key-card-"]');
+      const markdownRoot = queryVisible(
         '[data-testid="lesson-markdown-content"]'
       );
-      const notebookAside = document.querySelector(
+      const notebookAside = queryVisible(
         'aside[aria-label="Teacher\'s Notebook"]'
       );
-      const fullPageToggle = document.querySelector(
+      const fullPageToggle = queryVisible(
         '[data-testid="lesson-full-page-toggle"]'
       );
 
       const targetEl = activeKeyCard || markdownRoot || notebookAside;
       const countVisibleWords = (root) => {
-        if (!root) return 0;
+        if (!root || !isVisible(root)) return 0;
         const clone = root.cloneNode(true);
         // Strip hidden MathML duplicates, screen-reader-only helpers, and tab/button chrome
         for (const junk of clone.querySelectorAll(
@@ -782,10 +791,10 @@ async function runMobileUxAudit(page, { measureLessonWordCount = false } = {}) {
         return text.split(/\s+/).filter((tok) => /[A-Za-z0-9]/.test(tok)).length;
       };
 
-      const selectedTab = document.querySelector(
+      const selectedTab = queryVisible(
         '[role="tablist"][aria-label="Lesson key cards"] [role="tab"][aria-selected="true"]'
       );
-      const allCardTabs = document.querySelectorAll(
+      const allCardTabs = queryAllVisible(
         '[role="tablist"][aria-label="Lesson key cards"] [role="tab"]'
       );
 
@@ -895,29 +904,40 @@ function recordSkippedScreenshot(records, fileName, label, reason) {
 }
 
 async function waitForDashboard(page, timeoutMs) {
-  const hero = page.locator('[data-testid="up-next-action-card"]');
+  const hero = page
+    .locator('[data-testid="up-next-action-card"]:visible')
+    .first();
   await hero.waitFor({ state: "visible", timeout: timeoutMs });
   await settleUi(page, 400);
 }
 
 async function returnToDashboard(page, timeoutMs) {
-  const hero = page.locator('[data-testid="up-next-action-card"]');
+  const hero = page
+    .locator('[data-testid="up-next-action-card"]:visible')
+    .first();
   if (await hero.isVisible().catch(() => false)) {
     return true;
   }
 
-  const returnBtn = page.getByRole("button", {
-    name: /Return to Learn Dashboard|Return to Dashboard/i,
-  });
-  if (await returnBtn.first().isVisible().catch(() => false)) {
-    await returnBtn.first().click();
+  const returnBtn = page
+    .getByRole("button", {
+      name: /Return to Learn Dashboard|Return to Dashboard/i,
+    })
+    .filter({ visible: true })
+    .first();
+  if (await returnBtn.isVisible().catch(() => false)) {
+    await returnBtn.click();
     await waitForDashboard(page, timeoutMs);
     return true;
   }
 
-  const axiomBrandBtn = page.locator("header").getByRole("button", {
-    name: /^Axiom$/i,
-  });
+  const axiomBrandBtn = page
+    .locator("header")
+    .getByRole("button", {
+      name: /^Axiom$/i,
+    })
+    .filter({ visible: true })
+    .first();
   if (await axiomBrandBtn.isVisible().catch(() => false)) {
     await axiomBrandBtn.click();
     await waitForDashboard(page, timeoutMs);
@@ -931,7 +951,10 @@ async function openNodeFromDashboard(page, nodeId, timeoutMs) {
   await waitForDashboard(page, timeoutMs);
 
   // Ensure "My Path" tab is active
-  const myPathTab = page.getByRole("tab", { name: /My Path/i });
+  const myPathTab = page
+    .getByRole("tab", { name: /My Path/i })
+    .filter({ visible: true })
+    .first();
   if (await myPathTab.isVisible().catch(() => false)) {
     const selected = await myPathTab.getAttribute("aria-selected");
     if (selected !== "true") {
@@ -940,15 +963,18 @@ async function openNodeFromDashboard(page, nodeId, timeoutMs) {
     }
   }
 
-  const cardSelector = `[data-testid="blueprint-card-${nodeId}"]`;
-  const card = page.locator(cardSelector);
+  const cardSelector = `[data-testid="blueprint-card-${nodeId}"]:visible`;
+  const card = page.locator(cardSelector).first();
 
   // Search across Term 1..4 tabs and expand collapsed unit accordions if needed
   const termsToCheck = [1, 2, 3, 4];
   for (const termNum of termsToCheck) {
     if (await card.isVisible().catch(() => false)) break;
 
-    const termTab = page.getByRole("tab", { name: new RegExp(`Term ${termNum}`, "i") });
+    const termTab = page
+      .getByRole("tab", { name: new RegExp(`Term ${termNum}`, "i") })
+      .filter({ visible: true })
+      .first();
     if (await termTab.isVisible().catch(() => false)) {
       await termTab.click();
       await page.waitForTimeout(200);
@@ -958,12 +984,14 @@ async function openNodeFromDashboard(page, nodeId, timeoutMs) {
 
     // Expand collapsed unit accordions inside the selected term
     const collapsedUnits = page.locator(
-      '[data-testid^="path-unit-"] > button[aria-expanded="false"]'
+      '[data-testid^="path-unit-"] > button[aria-expanded="false"]:visible'
     );
     const count = await collapsedUnits.count();
     for (let idx = 0; idx < count; idx += 1) {
       if (await card.isVisible().catch(() => false)) break;
-      await collapsedUnits.nth(0).click();
+      const nextUnitBtn = collapsedUnits.first();
+      if (!(await nextUnitBtn.isVisible().catch(() => false))) break;
+      await nextUnitBtn.click();
       await page.waitForTimeout(150);
     }
   }
@@ -975,9 +1003,10 @@ async function openNodeFromDashboard(page, nodeId, timeoutMs) {
   await card.scrollIntoViewIfNeeded();
   await card.click();
 
-  // Wait for either Guided Lesson, Faded Step, or Practice Question
+  // Wait for any visible Guided Lesson, Faded Step, Practice Question, or Mastery Summary
+  // panel (using :visible so Playwright never matches the lg:block-hidden mobile notebook aside)
   const lessonOrPractice = page.locator(
-    'aside[aria-label="Teacher\'s Notebook"], section[aria-label="Practice Question"], section[aria-label="Concept and Faded Worked Example"]'
+    'section[aria-label="Guided Lesson"]:visible, section[aria-label="Concept and Faded Worked Example"]:visible, section[aria-label="Practice Question"]:visible, section[aria-label="Node Mastery Summary"]:visible, aside[aria-label="Teacher\'s Notebook"]:visible'
   );
   await lessonOrPractice.first().waitFor({ state: "visible", timeout: timeoutMs });
   await settleUi(page, 400);
@@ -985,79 +1014,159 @@ async function openNodeFromDashboard(page, nodeId, timeoutMs) {
 }
 
 async function ensureLessonCardView(page, timeoutMs) {
-  const guidedLesson = page.locator('section[aria-label="Guided Lesson"]');
-  if (await guidedLesson.isVisible().catch(() => false)) {
-    // Ensure Full Lesson Notes tab is selected if available
-    const notesTab = page.getByRole("tab", { name: /Full Lesson Notes/i });
+  const guidedLesson = page
+    .locator('section[aria-label="Guided Lesson"]:visible')
+    .first();
+  const visibleNotebook = page
+    .locator('aside[aria-label="Teacher\'s Notebook"]:visible')
+    .first();
+
+  const selectFullLessonNotesIfAvailable = async () => {
+    const notesTab = page
+      .getByRole("tab", { name: /Full Lesson Notes/i })
+      .filter({ visible: true })
+      .first();
     if (await notesTab.isVisible().catch(() => false)) {
       const selected = await notesTab.getAttribute("aria-selected");
       if (selected !== "true") {
         await notesTab.click();
         await settleUi(page, 300);
       }
+      await page
+        .locator('[data-testid="lesson-markdown-content"]:visible')
+        .first()
+        .waitFor({ state: "visible", timeout: Math.min(timeoutMs, 5000) })
+        .catch(() => {});
     }
+  };
+
+  if (await guidedLesson.isVisible().catch(() => false)) {
+    await selectFullLessonNotesIfAvailable();
+    await guidedLesson.scrollIntoViewIfNeeded().catch(() => {});
     return true;
   }
 
-  // If already in Practice, expand mobile notebook and click "← Review Lesson"
-  const mobileToggle = page.locator('[data-testid="mobile-notebook-toggle"]');
+  // On 360 × 800 Practice Stage, Teacher's Notebook sits inside #mobile-practice-notebook
+  // (hidden lg:block) behind [data-testid="mobile-notebook-toggle"]. Open it explicitly.
+  const mobileToggle = page
+    .locator('[data-testid="mobile-notebook-toggle"]:visible')
+    .first();
   if (await mobileToggle.isVisible().catch(() => false)) {
     const expanded = await mobileToggle.getAttribute("aria-expanded");
     if (expanded !== "true") {
       await mobileToggle.click();
+      await visibleNotebook
+        .waitFor({ state: "visible", timeout: Math.min(timeoutMs, 5000) })
+        .catch(() => {});
       await page.waitForTimeout(250);
     }
   }
 
-  const reviewLessonBtn = page.getByRole("button", { name: /Review Lesson/i });
-  if (await reviewLessonBtn.first().isVisible().catch(() => false)) {
-    await reviewLessonBtn.first().click();
-    await guidedLesson.waitFor({ state: "visible", timeout: timeoutMs }).catch(() => {});
+  // Prefer switching into full-stage Guided Lesson via "← Review Lesson" when available
+  const reviewLessonBtn = page
+    .getByRole("button", { name: /Review Lesson/i })
+    .filter({ visible: true })
+    .first();
+  if (await reviewLessonBtn.isVisible().catch(() => false)) {
+    await reviewLessonBtn.click();
+    await guidedLesson
+      .waitFor({ state: "visible", timeout: timeoutMs })
+      .catch(() => {});
     await settleUi(page, 350);
-    return await guidedLesson.isVisible().catch(() => false);
+    await selectFullLessonNotesIfAvailable();
+    if (await guidedLesson.isVisible().catch(() => false)) {
+      await guidedLesson.scrollIntoViewIfNeeded().catch(() => {});
+      return true;
+    }
   }
 
-  return await page
-    .locator('aside[aria-label="Teacher\'s Notebook"]')
-    .isVisible()
-    .catch(() => false);
+  await selectFullLessonNotesIfAvailable();
+  if (await visibleNotebook.isVisible().catch(() => false)) {
+    await visibleNotebook.scrollIntoViewIfNeeded().catch(() => {});
+    return true;
+  }
+  return false;
 }
 
 async function advanceFromLessonToPractice(page, timeoutMs) {
-  const practiceSection = page.locator('section[aria-label="Practice Question"]');
+  const practiceSection = page
+    .locator('section[aria-label="Practice Question"]:visible')
+    .first();
+
+  const collapseMobileNotebookIfOpen = async () => {
+    const mobileToggle = page
+      .locator('[data-testid="mobile-notebook-toggle"]:visible')
+      .first();
+    if (await mobileToggle.isVisible().catch(() => false)) {
+      const expanded = await mobileToggle.getAttribute("aria-expanded");
+      if (expanded === "true") {
+        await mobileToggle.click();
+        await page.waitForTimeout(250);
+      }
+    }
+  };
+
   if (await practiceSection.isVisible().catch(() => false)) {
+    await collapseMobileNotebookIfOpen();
+    await practiceSection.scrollIntoViewIfNeeded().catch(() => {});
     return true;
   }
 
   // Step 1: Exit full-stage Guided Lesson if open
-  const exitLessonBtn = page.getByRole("button", {
-    name: /Start Practice|Try Final Step/i,
-  });
-  if (await exitLessonBtn.first().isVisible().catch(() => false)) {
-    await exitLessonBtn.first().click();
+  let exitLessonBtn = page
+    .getByRole("button", { name: /Start Practice|Try Final Step/i })
+    .filter({ visible: true })
+    .first();
+  if (!(await exitLessonBtn.isVisible().catch(() => false))) {
+    // Worked-example-only Guided Lesson reveals its exit button once all steps are shown
+    const guidedLesson = page
+      .locator('section[aria-label="Guided Lesson"]:visible')
+      .first();
+    if (await guidedLesson.isVisible().catch(() => false)) {
+      const nextStepBtn = guidedLesson
+        .getByRole("button", { name: /Next Step/i })
+        .filter({ visible: true })
+        .first();
+      for (let i = 0; i < 10; i += 1) {
+        if (await exitLessonBtn.isVisible().catch(() => false)) break;
+        if (!(await nextStepBtn.isVisible().catch(() => false))) break;
+        await nextStepBtn.click();
+        await page.waitForTimeout(150);
+      }
+    }
+  }
+  if (await exitLessonBtn.isVisible().catch(() => false)) {
+    await exitLessonBtn.click();
     await page.waitForTimeout(300);
   }
 
   // Step 2: Skip Stage 2 Faded Worked Example if shown
-  const skipToPracticeBtn = page.getByRole("button", {
-    name: /Skip to Practice/i,
-  });
-  if (await skipToPracticeBtn.first().isVisible().catch(() => false)) {
-    await skipToPracticeBtn.first().click();
+  const skipToPracticeBtn = page
+    .getByRole("button", { name: /Skip to Practice/i })
+    .filter({ visible: true })
+    .first();
+  if (await skipToPracticeBtn.isVisible().catch(() => false)) {
+    await skipToPracticeBtn.click();
     await page.waitForTimeout(300);
   }
 
   await practiceSection
     .waitFor({ state: "visible", timeout: timeoutMs })
     .catch(() => {});
+  await collapseMobileNotebookIfOpen();
   await settleUi(page, 350);
-  return await practiceSection.isVisible().catch(() => false);
+  if (await practiceSection.isVisible().catch(() => false)) {
+    await practiceSection.scrollIntoViewIfNeeded().catch(() => {});
+    return true;
+  }
+  return false;
 }
 
 async function detectActivePracticeWidget(page) {
   if (
     await page
-      .locator('[data-testid="book-first-direct-answer"]')
+      .locator('[data-testid="book-first-direct-answer"]:visible')
+      .first()
       .isVisible()
       .catch(() => false)
   ) {
@@ -1065,7 +1174,8 @@ async function detectActivePracticeWidget(page) {
   }
   if (
     await page
-      .locator("#practice-multiline-input")
+      .locator("#practice-multiline-input:visible")
+      .first()
       .isVisible()
       .catch(() => false)
   ) {
@@ -1073,7 +1183,8 @@ async function detectActivePracticeWidget(page) {
   }
   if (
     await page
-      .locator('[data-testid="widget-two-box-bounds"]')
+      .locator('[data-testid="widget-two-box-bounds"]:visible')
+      .first()
       .isVisible()
       .catch(() => false)
   ) {
@@ -1081,7 +1192,8 @@ async function detectActivePracticeWidget(page) {
   }
   if (
     await page
-      .locator('[data-testid="widget-multi-select-chips"]')
+      .locator('[data-testid="widget-multi-select-chips"]:visible')
+      .first()
       .isVisible()
       .catch(() => false)
   ) {
@@ -1089,7 +1201,8 @@ async function detectActivePracticeWidget(page) {
   }
   if (
     await page
-      .locator('[data-testid="widget-single-select-mcq"]')
+      .locator('[data-testid="widget-single-select-mcq"]:visible')
+      .first()
       .isVisible()
       .catch(() => false)
   ) {
@@ -1097,7 +1210,8 @@ async function detectActivePracticeWidget(page) {
   }
   if (
     await page
-      .locator('[data-testid="widget-multi-part-inputs"]')
+      .locator('[data-testid="widget-multi-part-inputs"]:visible')
+      .first()
       .isVisible()
       .catch(() => false)
   ) {
@@ -1108,7 +1222,9 @@ async function detectActivePracticeWidget(page) {
 
 function getPracticeSubmitButton(page) {
   return page
-    .locator('section[aria-label="Practice Question"] form button[type="submit"]')
+    .locator(
+      'section[aria-label="Practice Question"]:visible form button[type="submit"]:visible'
+    )
     .first();
 }
 
@@ -1116,20 +1232,28 @@ async function fillAndSubmitTextInput(page, rawValue) {
   const widget = await detectActivePracticeWidget(page);
   if (widget === "book_first_text") {
     const input = page
-      .locator("#practice-direct-answer-input, #practice-constructed-input")
+      .locator(
+        "#practice-direct-answer-input:visible, #practice-constructed-input:visible"
+      )
       .first();
     await input.fill(rawValue);
   } else if (widget === "multiline_steps") {
-    await page.locator("#practice-multiline-input").fill(rawValue);
+    await page.locator("#practice-multiline-input:visible").first().fill(rawValue);
   } else if (widget === "two_box_bounds") {
     const parts = rawValue.includes(";")
       ? rawValue.split(";").map((s) => s.trim())
       : [rawValue, rawValue];
-    await page.locator("#bounds-lower-input").fill(parts[0] ?? rawValue);
-    await page.locator("#bounds-upper-input").fill(parts[1] ?? parts[0] ?? rawValue);
+    await page
+      .locator("#bounds-lower-input:visible")
+      .first()
+      .fill(parts[0] ?? rawValue);
+    await page
+      .locator("#bounds-upper-input:visible")
+      .first()
+      .fill(parts[1] ?? parts[0] ?? rawValue);
   } else if (widget === "multi_part_inputs") {
     const inputs = page.locator(
-      '[data-testid^="multipart-field-"] input, [data-testid^="multipart-field-"] textarea'
+      '[data-testid^="multipart-field-"] input:visible, [data-testid^="multipart-field-"] textarea:visible'
     );
     const count = await inputs.count();
     const parts = rawValue.split(";").map((s) => s.trim());
@@ -1207,7 +1331,7 @@ async function submitCanonicalAnswerForActiveQuestion({
         .filter(Boolean)
     );
     const chipButtons = page.locator(
-      '[role="group"][aria-label="Number set classifications"] button'
+      '[role="group"][aria-label="Number set classifications"] button:visible'
     );
     const count = await chipButtons.count();
     for (let i = 0; i < count; i += 1) {
@@ -1244,7 +1368,7 @@ async function submitCanonicalAnswerForActiveQuestion({
 
   if (widget === "single_select_mcq") {
     const radios = page.locator(
-      '[role="radiogroup"][aria-label="Multiple choice options"] [role="radio"]'
+      '[role="radiogroup"][aria-label="Multiple choice options"] [role="radio"]:visible'
     );
     const count = await radios.count();
     let clicked = false;
@@ -1311,20 +1435,26 @@ async function submitCanonicalAnswerForActiveQuestion({
 }
 
 async function advanceAfterQuestionSubmission(page) {
-  const summaryBtn = page.getByRole("button", {
-    name: /Complete Lesson & View Summary/i,
-  });
+  const summaryBtn = page
+    .getByRole("button", {
+      name: /Complete Lesson & View Summary/i,
+    })
+    .filter({ visible: true })
+    .first();
   if (await summaryBtn.isVisible().catch(() => false)) {
     await summaryBtn.click();
     await settleUi(page, 400);
     return "MASTERY_SUMMARY";
   }
 
-  const nextBtn = page.getByRole("button", {
-    name: /Continue to Next Question|Start Transfer Check Question|Try a Similar Problem|Next Extra Rep/i,
-  });
-  if (await nextBtn.first().isVisible().catch(() => false)) {
-    await nextBtn.first().click();
+  const nextBtn = page
+    .getByRole("button", {
+      name: /Continue to Next Question|Start Transfer Check Question|Try a Similar Problem|Next Extra Rep/i,
+    })
+    .filter({ visible: true })
+    .first();
+  if (await nextBtn.isVisible().catch(() => false)) {
+    await nextBtn.click();
     await settleUi(page, 450);
     return "NEXT_QUESTION";
   }
@@ -1694,12 +1824,13 @@ async function runAudit() {
 
     // Wait for either Sign-In Gate or Learn Dashboard hero
     const entryTarget = page.locator(
-      '#axiom-signin-heading, [data-testid="up-next-action-card"]'
+      '#axiom-signin-heading:visible, [data-testid="up-next-action-card"]:visible'
     );
     await entryTarget.first().waitFor({ state: "visible", timeout: opts.timeoutMs });
 
     const signInVisible = await page
-      .locator("#axiom-signin-heading")
+      .locator("#axiom-signin-heading:visible")
+      .first()
       .isVisible()
       .catch(() => false);
 
@@ -1865,10 +1996,12 @@ async function runAudit() {
           activeWidget === "multi_part_inputs"
         ) {
           const fmtRes = await fillAndSubmitTextInput(page, "???");
-          const banner = page.locator(
-            '[data-testid="submit-feedback-banner"], [data-testid="trap-diagnostic-banner"]'
-          );
-          const bannerText = (await banner.first().innerText().catch(() => "")) || "";
+          const banner = page
+            .locator(
+              '[data-testid="submit-feedback-banner"]:visible, [data-testid="trap-diagnostic-banner"]:visible, [data-testid="missing-degree-diagnostic-banner"]:visible'
+            )
+            .first();
+          const bannerText = (await banner.innerText().catch(() => "")) || "";
           if (
             fmtRes?.evaluation_status === "FORMAT_INTERCEPT" ||
             /format|no penalty|bracket|notation/i.test(bannerText)
@@ -1877,8 +2010,7 @@ async function runAudit() {
           } else {
             // Secondary format probe (unmatched bracket) if "???" was treated differently
             const retryFmt = await fillAndSubmitTextInput(page, "(2 + 3");
-            const retryText =
-              (await banner.first().innerText().catch(() => "")) || "";
+            const retryText = (await banner.innerText().catch(() => "")) || "";
             if (
               retryFmt?.evaluation_status === "FORMAT_INTERCEPT" ||
               /format|no penalty|bracket|notation/i.test(retryText)
@@ -1907,7 +2039,8 @@ async function runAudit() {
 
         // 06_one_slip_calm_banner.png — trigger calm 1-slip retry banner
         let slipBannerVisible = await page
-          .locator('[data-testid="slip-retry-fork-banner"]')
+          .locator('[data-testid="slip-retry-fork-banner"]:visible')
+          .first()
           .isVisible()
           .catch(() => false);
 
@@ -1921,7 +2054,8 @@ async function runAudit() {
             activeWidget === "two_box_bounds" ? "999; 1000" : "999999";
           await fillAndSubmitTextInput(page, wrongValue);
           slipBannerVisible = await page
-            .locator('[data-testid="slip-retry-fork-banner"]')
+            .locator('[data-testid="slip-retry-fork-banner"]:visible')
+            .first()
             .isVisible()
             .catch(() => false);
         }
@@ -1945,9 +2079,9 @@ async function runAudit() {
 
         // 07_socratic_recovery.png — trigger Socratic recovery turn
         let socraticVisible = false;
-        const stepByStepBtn = page.locator(
-          '[data-testid="retry-fork-step-by-step-btn"]'
-        );
+        const stepByStepBtn = page
+          .locator('[data-testid="retry-fork-step-by-step-btn"]:visible')
+          .first();
         if (await stepByStepBtn.isVisible().catch(() => false)) {
           const choicePromise = page
             .waitForResponse(
@@ -1962,11 +2096,13 @@ async function runAudit() {
           await settleUi(page, 400);
           socraticVisible = true;
         } else {
-          const feedbackBanner = page.locator(
-            '[data-testid="submit-feedback-banner"], [data-testid="multiline-retry-hint"]'
-          );
-          if (await feedbackBanner.first().isVisible().catch(() => false)) {
-            const text = await feedbackBanner.first().innerText().catch(() => "");
+          const feedbackBanner = page
+            .locator(
+              '[data-testid="submit-feedback-banner"]:visible, [data-testid="multiline-retry-hint"]:visible'
+            )
+            .first();
+          if (await feedbackBanner.isVisible().catch(() => false)) {
+            const text = await feedbackBanner.innerText().catch(() => "");
             if (/guided|step by step|hint|retry|socratic/i.test(text)) {
               socraticVisible = true;
             }
@@ -2021,9 +2157,12 @@ async function runAudit() {
         } else {
           const backToDash = await returnToDashboard(page, opts.timeoutMs);
           if (backToDash) {
-            const progressTab = page.getByRole("tab", {
-              name: /Progress & Ranks/i,
-            });
+            const progressTab = page
+              .getByRole("tab", {
+                name: /Progress & Ranks/i,
+              })
+              .filter({ visible: true })
+              .first();
             if (await progressTab.isVisible().catch(() => false)) {
               await progressTab.click();
               await settleUi(page, 450);
