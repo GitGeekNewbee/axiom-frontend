@@ -308,9 +308,12 @@ function isDesktopFinePointer(): boolean {
   );
 }
 
-function focusDesktopOnly(el: HTMLElement | null | undefined): void {
+function focusDesktopOnly(
+  el: HTMLElement | null | undefined,
+  preventScroll: boolean = false
+): void {
   if (!el || !isDesktopFinePointer()) return;
-  el.focus();
+  el.focus(preventScroll ? { preventScroll: true } : undefined);
 }
 
 function formatFsmState(fsm: FSMState | string): string {
@@ -333,8 +336,8 @@ function wrapDollar(tex: string): string {
 
 const KP_TITLES: Record<number, string> = {
   1: "Foundational",
-  2: "Algebraic",
-  3: "Signed Scope",
+  2: "Standard",
+  3: "Extended",
   4: "Synthesis",
 };
 
@@ -5190,10 +5193,10 @@ export interface LessonPlayerProps {
   /** True if this node has a compiled blueprint lesson.md available via /v1/curriculum/nodes/{id}/lesson. */
   hasBlueprintLesson?: boolean;
   /** Inspector / Teacher God Mode actions (only surfaced when inspector or teacherGodMode is true). */
+  hasTopBar?: boolean;
   onSkipQuestion?: () => void;
   onJumpToStage?: (kp: number) => void;
   onInstantMasterNode?: () => Promise<void> | void;
-  onTeacherResetSelf?: () => Promise<void> | void;
   /** Fallback Class-Level Teacher Unlock flags when absent on bundle. */
   teacherUnlocked?: boolean;
   hasIncompletePrerequisites?: boolean;
@@ -5263,6 +5266,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   onSubmissionEvaluated,
   inspector = false,
   teacherGodMode = false,
+  hasTopBar = false,
   seed,
   topicTitle: topicTitleProp,
   calculatorPolicy: calculatorPolicyProp,
@@ -5271,7 +5275,6 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   onSkipQuestion,
   onJumpToStage,
   onInstantMasterNode,
-  onTeacherResetSelf,
   teacherUnlocked: teacherUnlockedProp,
   hasIncompletePrerequisites: hasIncompletePrerequisitesProp,
   incompletePrerequisiteIds: incompletePrerequisiteIdsProp,
@@ -5407,7 +5410,6 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const [isAutoFilling, setIsAutoFilling] = useState(false);
   const [isRevealingAnswer, setIsRevealingAnswer] = useState(false);
   const [isMasteringNode, setIsMasteringNode] = useState(false);
-  const [isResettingSandbox, setIsResettingSandbox] = useState(false);
   const [godModeNotice, setGodModeNotice] = useState<string | null>(null);
 
   const [practiceInput, setPracticeInput] = useState("");
@@ -5828,6 +5830,22 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     activeDisplayedWorkedExample,
   ]);
 
+  const prevPhaseViewRef = useRef<string>(
+    `${stageMode}__${stage}__${showMasterySummary ? "mastery" : "active"}`
+  );
+
+  useEffect(() => {
+    const nextPhaseView = `${stageMode}__${stage}__${
+      showMasterySummary ? "mastery" : "active"
+    }`;
+    if (prevPhaseViewRef.current !== nextPhaseView) {
+      prevPhaseViewRef.current = nextPhaseView;
+      if (typeof window !== "undefined") {
+        window.scrollTo({ top: 0, behavior: "auto" });
+      }
+    }
+  }, [stageMode, stage, showMasterySummary]);
+
   useEffect(() => {
     if (stageMode !== "practice") return;
     let timerId: ReturnType<typeof setTimeout> | null = null;
@@ -5840,7 +5858,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     ) {
       if (isDesktopFinePointer()) {
         timerId = setTimeout(() => {
-          focusDesktopOnly(fadedInputRef.current);
+          focusDesktopOnly(fadedInputRef.current, true);
         }, 60);
       }
     } else if (stage === "STAGE_3_PRACTICE") {
@@ -5852,24 +5870,31 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       if (isDesktopFinePointer()) {
         timerId = setTimeout(() => {
           if (uiInputType === "two_box_bounds") {
-            focusDesktopOnly(lowerBoundInputRef.current);
+            focusDesktopOnly(lowerBoundInputRef.current, true);
           } else if (uiInputType === "multi_part_inputs") {
-            focusDesktopOnly(firstMultiPartRef.current);
+            focusDesktopOnly(firstMultiPartRef.current, true);
           } else if (uiInputType === "multi_line_steps") {
             focusDesktopOnly(
-              practiceTextareaRef.current ?? practiceInputRef.current
+              practiceTextareaRef.current ?? practiceInputRef.current,
+              true
             );
           } else if (uiInputType === "statement_reason_picker") {
-            focusDesktopOnly(firstStatementReasonInputRef.current);
+            focusDesktopOnly(firstStatementReasonInputRef.current, true);
           } else if (uiInputType === "sketch_with_self_check") {
-            focusDesktopOnly(firstSketchInputRef.current);
+            focusDesktopOnly(firstSketchInputRef.current, true);
           } else if (uiInputType === "math_input") {
             focusDesktopOnly(
-              practiceTextareaRef.current ?? practiceInputRef.current
+              practiceTextareaRef.current ?? practiceInputRef.current,
+              true
             );
           }
         }, 60);
-      } else if (scrolledProblemKeyRef.current !== problemKey) {
+      } else if (
+        !hasTopBar &&
+        !inspector &&
+        !teacherGodMode &&
+        scrolledProblemKeyRef.current !== problemKey
+      ) {
         scrolledProblemKeyRef.current = problemKey;
         timerId = setTimeout(() => {
           practiceCardRef.current?.scrollIntoView({
@@ -5892,6 +5917,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     isLoadingActiveExample,
     activeDisplayedWorkedExample,
     hasFadedChoices,
+    hasTopBar,
+    inspector,
+    teacherGodMode,
   ]);
 
   const insertIntoInput = (
@@ -6492,24 +6520,6 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       );
     } finally {
       setIsRevealingAnswer(false);
-    }
-  };
-
-  const handleTeacherResetSelfClick = async () => {
-    if (!onTeacherResetSelf || isResettingSandbox) return;
-    setIsResettingSandbox(true);
-    setGodModeNotice(null);
-    try {
-      await onTeacherResetSelf();
-      setGodModeNotice("Your teacher sandbox progress has been reset.");
-    } catch (err) {
-      setGodModeNotice(
-        err instanceof Error && err.message
-          ? `Could not reset sandbox (${err.message}).`
-          : "Could not reset teacher sandbox."
-      );
-    } finally {
-      setIsResettingSandbox(false);
     }
   };
 
@@ -7565,13 +7575,19 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const gridClass =
     "grid grid-cols-1 gap-4 items-start lg:[grid-template-columns:var(--nb-cols)] lg:transition-[grid-template-columns] lg:duration-300";
 
+  const notebookStickyClass = teacherGodMode
+    ? "lg:sticky lg:top-36 lg:max-h-[calc(100vh-9.5rem)]"
+    : hasTopBar || inspector
+    ? "lg:sticky lg:top-28 lg:max-h-[calc(100vh-7.5rem)]"
+    : "lg:sticky lg:top-16 lg:max-h-[calc(100vh-4.5rem)]";
+
   const notebookEl = notebookShouldRender ? (
     <div
       id={isMobilePracticeCollapsible ? "mobile-practice-notebook" : undefined}
       className={
         isLessonMode
           ? "w-full min-w-0 rounded-2xl"
-          : `${notebookVisibilityClass} min-w-0 rounded-2xl pt-0.5 lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:overflow-y-auto lg:scroll-pt-3`
+          : `${notebookVisibilityClass} min-w-0 rounded-2xl pt-0.5 ${notebookStickyClass} lg:overflow-y-auto lg:scroll-pt-3`
       }
     >
       <TeachersNotebook
@@ -7625,7 +7641,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
             : undefined
         }
         onCollapse={
-          !isLessonMode && !inspector
+          !isLessonMode
             ? () => {
                 if (isMobilePracticeCollapsible && isBelowLg) {
                   setIsMobilePracticeNotebookOpen(false);
@@ -7639,21 +7655,32 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     </div>
   ) : null;
 
-  const showInspectorBar = inspector && seed !== undefined;
+  const isNotebookCurrentlyCollapsed =
+    isMobilePracticeCollapsible && isBelowLg
+      ? !isMobilePracticeNotebookOpen
+      : isNotebookCollapsed;
   const expandBtn = (
     <button
       type="button"
-      onClick={() => setIsNotebookCollapsed((c) => !c)}
-      aria-expanded={!isNotebookCollapsed}
+      onClick={() => {
+        if (isMobilePracticeCollapsible && isBelowLg) {
+          setIsMobilePracticeNotebookOpen((open) => !open);
+        } else {
+          setIsNotebookCollapsed((c) => !c);
+        }
+      }}
+      aria-expanded={!isNotebookCurrentlyCollapsed}
       className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition cursor-pointer ${
         isSlate
           ? "border-slate-700 bg-slate-800 text-slate-200 hover:border-indigo-400 hover:text-white"
           : "border-slate-200 bg-white text-slate-700 hover:border-indigo-200 hover:bg-indigo-50/60 hover:text-indigo-800"
       }`}
     >
-      {isNotebookCollapsed ? "Expand Notebook" : "Collapse Notebook"}
+      {isNotebookCurrentlyCollapsed ? "Expand Notebook" : "Collapse Notebook"}
     </button>
   );
+  const showPracticeGodModeActions =
+    !isLessonMode && isPracticeStage && !showMasterySummary;
 
   const earnedXpTotal = submitResult?.total_xp ?? totalXp ?? 0;
 
@@ -7734,57 +7761,6 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
               >
                 {teacherGodMode ? "Teacher God Mode" : "God Mode"}
               </span>
-              {showInspectorBar && (
-                <span className="text-[11px] font-mono text-slate-400 mr-1">
-                  Seed: {seed}
-                </span>
-              )}
-
-              {teacherGodMode && (
-                <button
-                  type="button"
-                  disabled={isRevealingAnswer || isSubmitting}
-                  onClick={handleRevealCanonicalAnswer}
-                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 ${
-                    isSlate
-                      ? "border-indigo-600 bg-indigo-950/70 text-indigo-200 hover:bg-indigo-900/80"
-                      : "border-indigo-300 bg-white text-indigo-900 hover:bg-indigo-50"
-                  }`}
-                >
-                  {isRevealingAnswer ? "Revealing..." : "Reveal Answer"}
-                </button>
-              )}
-
-              <button
-                type="button"
-                disabled={
-                  isAutoFilling ||
-                  isSubmitting ||
-                  (isPracticeStage && isPracticeInputDisabled)
-                }
-                onClick={handleInspectorAutoFill}
-                className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 ${
-                  isSlate
-                    ? "border-emerald-700 bg-emerald-950/70 text-emerald-200 hover:bg-emerald-900/80"
-                    : "border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"
-                }`}
-              >
-                {isAutoFilling ? "Filling..." : "Auto-Fill Answer"}
-              </button>
-
-              {onSkipQuestion && (
-                <button
-                  type="button"
-                  onClick={onSkipQuestion}
-                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
-                    isSlate
-                      ? "border-slate-700 bg-slate-800 text-slate-200 hover:border-indigo-400"
-                      : "border-slate-300 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50"
-                  }`}
-                >
-                  Skip Question &rarr;
-                </button>
-              )}
 
               {onJumpToStage && (
                 <div
@@ -7823,28 +7799,61 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       : "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
                   }`}
                 >
-                  {isMasteringNode ? "Mastering..." : "Instant Master Node"}
+                  {isMasteringNode ? "Mastering..." : "Mark Mastered"}
                 </button>
               )}
 
-              {onTeacherResetSelf && (
+              {showPracticeGodModeActions && teacherGodMode && (
                 <button
                   type="button"
-                  disabled={isResettingSandbox}
-                  onClick={handleTeacherResetSelfClick}
+                  disabled={isRevealingAnswer || isSubmitting}
+                  onClick={handleRevealCanonicalAnswer}
                   className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 ${
                     isSlate
-                      ? "border-rose-700 bg-rose-950/70 text-rose-200 hover:bg-rose-900/80"
-                      : "border-rose-300 bg-rose-50 text-rose-900 hover:bg-rose-100"
+                      ? "border-indigo-600 bg-indigo-950/70 text-indigo-200 hover:bg-indigo-900/80"
+                      : "border-indigo-300 bg-white text-indigo-900 hover:bg-indigo-50"
                   }`}
                 >
-                  {isResettingSandbox ? "Resetting..." : "Reset My Sandbox"}
+                  {isRevealingAnswer ? "Revealing..." : "Reveal Answer"}
+                </button>
+              )}
+
+              {showPracticeGodModeActions && (
+                <button
+                  type="button"
+                  disabled={
+                    isAutoFilling ||
+                    isSubmitting ||
+                    isPracticeInputDisabled
+                  }
+                  onClick={handleInspectorAutoFill}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 ${
+                    isSlate
+                      ? "border-emerald-700 bg-emerald-950/70 text-emerald-200 hover:bg-emerald-900/80"
+                      : "border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"
+                  }`}
+                >
+                  {isAutoFilling ? "Filling..." : "Auto-Fill Answer"}
+                </button>
+              )}
+
+              {showPracticeGodModeActions && onSkipQuestion && (
+                <button
+                  type="button"
+                  onClick={onSkipQuestion}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                    isSlate
+                      ? "border-slate-700 bg-slate-800 text-slate-200 hover:border-indigo-400"
+                      : "border-slate-300 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50"
+                  }`}
+                >
+                  Skip Question &rarr;
                 </button>
               )}
             </div>
 
-            <div className="flex items-center gap-2">
-              {godModeNotice && (
+            {godModeNotice && (
+              <div className="flex items-center gap-2">
                 <span
                   className={`text-[11px] font-medium ${
                     isSlate ? "text-emerald-300" : "text-emerald-700"
@@ -7852,9 +7861,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                 >
                   <SaLatexMath content={sanitizeLatexForSaMath(godModeNotice)} />
                 </span>
-              )}
-              {hasNotebook && !isLessonMode && !hideNotebookForMastery && expandBtn}
-            </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -7940,7 +7948,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   {!isViewingBundleKp ? ` (Example ${activeExampleKp})` : ""}
                 </span>
                 <div className="flex items-center gap-2">
-                  {!inspector && isNotebookCollapsed && hasNotebook && expandBtn}
+                  {isNotebookCollapsed &&
+                    hasNotebook &&
+                    !isLessonMode &&
+                    !hideNotebookForMastery &&
+                    expandBtn}
                   {fadedStatus === "CORRECT" ? (
                     <span
                       className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
@@ -8734,9 +8746,14 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2">
-                    {!inspector && isNotebookCollapsed && hasNotebook && (
-                      <span className="hidden lg:inline-flex">{expandBtn}</span>
-                    )}
+                    {isNotebookCollapsed &&
+                      hasNotebook &&
+                      !isLessonMode &&
+                      !hideNotebookForMastery && (
+                        <span className="hidden lg:inline-flex">
+                          {expandBtn}
+                        </span>
+                      )}
                     {phase !== "I_DO" && (
                       <span className="text-[11px] font-semibold text-slate-400">
                         {phase === "WE_DO" ? "We Do" : "You Do"}

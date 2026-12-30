@@ -377,6 +377,9 @@ function AxiomPracticeContent() {
   const effectiveTeacherGodMode = isAuthenticatedEducator && teacherGodMode;
   const effectiveInspectorMode =
     (canUseInspector && inspectorMode) || effectiveTeacherGodMode;
+  const hasConsolidatedTopBar = Boolean(
+    isAuthenticatedEducator || effectiveInspectorMode || teacherResetNotice
+  );
   const canFetchAppData = authHydrated && (!authRequired || Boolean(authUser));
 
   const [kpMasteryProgress, setKpMasteryProgress] = useState<
@@ -1151,13 +1154,16 @@ function AxiomPracticeContent() {
         ? bundle.mastery_streak_required
         : getMasteryTargetForNode(activeNode);
     const apiBase = getApiBaseUrl();
-    const res = await fetch(`${apiBase}/v1/practice/inspector/master`, {
+    const endpoint = effectiveTeacherGodMode
+      ? `${apiBase}/v1/teacher/god-mode/master-self`
+      : `${apiBase}/v1/practice/inspector/master`;
+    const payload = effectiveTeacherGodMode
+      ? { node_id: activeNode }
+      : { learner_id: learnerId, node_id: activeNode };
+    const res = await fetch(endpoint, {
       method: "POST",
       headers: getAuthHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({
-        learner_id: learnerId,
-        node_id: activeNode,
-      }),
+      body: JSON.stringify(payload),
     });
     if (handleUnauthorizedResponse(res.status)) {
       throw new Error("Your session has expired. Please sign in again.");
@@ -1658,42 +1664,45 @@ function AxiomPracticeContent() {
         </div>
       </header>
 
-      {/* Thin Single-Line Teacher Preview Banner (Teachers Only) */}
-      {isAuthenticatedEducator && (
+      {/* Consolidated Teacher Preview / Sandbox Top Bar */}
+      {hasConsolidatedTopBar && (
         <div
-          data-testid="teacher-preview-banner"
-          className="border-b border-indigo-900/60 bg-indigo-950/90 text-indigo-100 px-3.5 sm:px-6 py-1.5 text-xs"
+          data-testid={
+            isAuthenticatedEducator
+              ? "teacher-preview-banner"
+              : "inspector-sandbox-bar"
+          }
+          className="no-print md:sticky md:top-14 md:z-20 border-b border-indigo-900/60 bg-slate-900/95 backdrop-blur-sm text-slate-100 px-3.5 sm:px-6 py-2 text-xs"
         >
-          <div className="max-w-7xl mx-auto flex items-center justify-between gap-2 overflow-x-auto whitespace-nowrap">
-            <div className="flex items-center gap-2 shrink-0">
-              <span className="font-semibold">Teacher Preview</span>
-              <span className="text-indigo-400">·</span>
-              <button
-                type="button"
-                onClick={() => setTeacherGodMode((prev) => !prev)}
-                className={`rounded px-2 py-0.5 text-[11px] font-bold transition cursor-pointer ${
-                  effectiveTeacherGodMode
-                    ? "bg-amber-600 text-white"
-                    : "bg-indigo-900/90 text-indigo-200 hover:bg-indigo-800"
-                }`}
-              >
-                God Mode: {effectiveTeacherGodMode ? "On" : "Off"}
-              </button>
-            </div>
-            <Link
-              href="/teacher"
-              className="shrink-0 font-semibold text-indigo-200 hover:text-white underline underline-offset-2"
-            >
-              &larr; Back to Teacher Dashboard
-            </Link>
-          </div>
-        </div>
-      )}
+          <div className="max-w-7xl mx-auto space-y-2">
+            {isAuthenticatedEducator && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-semibold text-indigo-100">
+                    Teacher Preview
+                  </span>
+                  <span className="text-indigo-400">&middot;</span>
+                  <button
+                    type="button"
+                    onClick={() => setTeacherGodMode((prev) => !prev)}
+                    className={`rounded px-2 py-0.5 text-[11px] font-bold transition cursor-pointer ${
+                      effectiveTeacherGodMode
+                        ? "bg-amber-600 text-white"
+                        : "bg-indigo-900/90 text-indigo-200 hover:bg-indigo-800"
+                    }`}
+                  >
+                    God Mode: {effectiveTeacherGodMode ? "On" : "Off"}
+                  </button>
+                </div>
+                <Link
+                  href="/teacher"
+                  className="shrink-0 font-semibold text-indigo-200 hover:text-white underline underline-offset-2"
+                >
+                  &larr; Back to Teacher Dashboard
+                </Link>
+              </div>
+            )}
 
-      {/* Teacher God Mode / Inspector Node Controls Bar (Only When Active) */}
-      {(effectiveInspectorMode || teacherResetNotice) && (
-        <div className="bg-slate-900/95 text-slate-100 border-b border-slate-800 px-3.5 sm:px-6 py-2 text-xs">
-          <div className="max-w-7xl mx-auto space-y-1.5">
             {effectiveInspectorMode && (
               <form
                 onSubmit={(e) => {
@@ -1708,10 +1717,14 @@ function AxiomPracticeContent() {
                     true
                   );
                 }}
-                className="flex flex-wrap items-center gap-2"
+                className={`flex flex-wrap items-center gap-2 ${
+                  isAuthenticatedEducator
+                    ? "border-t border-slate-800 pt-2"
+                    : ""
+                }`}
               >
-                <label className="flex items-center gap-1">
-                  <span className="text-slate-400">Node:</span>
+                <label className="flex items-center gap-1 min-w-0 max-w-full">
+                  <span className="text-slate-400 shrink-0">Node:</span>
                   <select
                     value={selectedNodeId}
                     onChange={(e) => {
@@ -1722,7 +1735,7 @@ function AxiomPracticeContent() {
                       setActiveView("LESSON");
                       fetchProblem(nextNode, 1, seedInput, learnerId, true);
                     }}
-                    className="max-w-[260px] rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
+                    className="min-w-0 max-w-[230px] sm:max-w-[280px] rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
                   >
                     {groupedBlueprints.map((group) => (
                       <optgroup
@@ -1747,38 +1760,12 @@ function AxiomPracticeContent() {
                 </label>
 
                 <label className="flex items-center gap-1">
-                  <span className="text-slate-400">KP:</span>
-                  <select
-                    value={selectedKp}
-                    onChange={(e) => {
-                      const nextKp = Number(e.target.value);
-                      setReviewReturnKp(null);
-                      setSelectedKp(nextKp);
-                      setActiveView("LESSON");
-                      fetchProblem(
-                        selectedNodeId,
-                        nextKp,
-                        seedInput,
-                        learnerId,
-                        true
-                      );
-                    }}
-                    className="rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs text-white focus:border-indigo-500 focus:outline-hidden"
-                  >
-                    <option value={1}>KP 1 (Foundational / Numerical)</option>
-                    <option value={2}>KP 2 (Symbolic / Algebraic)</option>
-                    <option value={3}>KP 3 (Signed Coefficients / Scope)</option>
-                    <option value={4}>KP 4 (Multi-Step Synthesis)</option>
-                  </select>
-                </label>
-
-                <label className="flex items-center gap-1">
                   <span className="text-slate-400">Seed:</span>
                   <input
                     type="number"
                     value={seedInput}
                     onChange={(e) => setSeedInput(Number(e.target.value) || 1)}
-                    className="w-14 rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs font-mono text-white focus:border-indigo-500 focus:outline-hidden"
+                    className="w-16 rounded bg-slate-800 border border-slate-700 px-2 py-1 text-xs font-mono text-white focus:border-indigo-500 focus:outline-hidden"
                   />
                 </label>
 
@@ -1786,8 +1773,19 @@ function AxiomPracticeContent() {
                   type="submit"
                   className="rounded bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 font-semibold text-white transition cursor-pointer"
                 >
-                  Load Problem
+                  Load
                 </button>
+
+                {canUseInspector && (
+                  <button
+                    type="button"
+                    onClick={handleCopyBugSnapshot}
+                    title="Copy current problem state to clipboard for debugging"
+                    className="rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 font-medium text-slate-200 transition cursor-pointer"
+                  >
+                    {copiedSnapshot ? "Copied!" : "Copy Snapshot"}
+                  </button>
+                )}
 
                 {effectiveTeacherGodMode && (
                   <button
@@ -1807,19 +1805,9 @@ function AxiomPracticeContent() {
                     {teacherResetBusy ? "Resetting..." : "Reset My Sandbox"}
                   </button>
                 )}
-
-                {canUseInspector && (
-                  <button
-                    type="button"
-                    onClick={handleCopyBugSnapshot}
-                    title="Copy current problem state to clipboard for debugging"
-                    className="rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 font-medium text-slate-200 transition cursor-pointer"
-                  >
-                    {copiedSnapshot ? "Copied!" : "Copy Snapshot"}
-                  </button>
-                )}
               </form>
             )}
+
             {teacherResetNotice && (
               <div className="rounded-md border border-emerald-700/60 bg-emerald-950/70 px-3 py-1 text-[11px] font-medium text-emerald-200">
                 {teacherResetNotice}
@@ -1932,14 +1920,14 @@ function AxiomPracticeContent() {
           onSubmissionEvaluated={handleSubmissionEvaluated}
           inspector={effectiveInspectorMode}
           teacherGodMode={effectiveTeacherGodMode}
+          hasTopBar={hasConsolidatedTopBar}
           seed={seedInput}
           onSkipQuestion={handleInspectorSkipQuestion}
           onJumpToStage={handleInspectorJumpToStage}
           onInstantMasterNode={
-            canUseInspector ? handleInspectorInstantMasterNode : undefined
-          }
-          onTeacherResetSelf={
-            effectiveTeacherGodMode ? handleTeacherResetSelf : undefined
+            effectiveTeacherGodMode || canUseInspector
+              ? handleInspectorInstantMasterNode
+              : undefined
           }
           calculatorPolicy={
             bundle.calculator_policy ?? activeBlueprint?.calculator_policy

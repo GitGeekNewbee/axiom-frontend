@@ -1,6 +1,7 @@
 import type { CartesianDiagramSpec } from "./cartesianSpec";
+import type { SolidDiagramSpec } from "./solidSpec";
 
-export type { CartesianDiagramSpec };
+export type { CartesianDiagramSpec, SolidDiagramSpec };
 
 export interface DiagramViewBox {
   width: number;
@@ -103,7 +104,10 @@ export interface DiagramSpec {
   captions?: DiagramCaption[];
 }
 
-export type AnyDiagramSpec = DiagramSpec | CartesianDiagramSpec;
+export type AnyDiagramSpec =
+  | DiagramSpec
+  | CartesianDiagramSpec
+  | SolidDiagramSpec;
 
 export interface GeometryPreviewItem {
   id: string;
