@@ -42,23 +42,23 @@ type KpLevel = 1 | 2 | 3 | 4;
 const KP_LEVELS: readonly KpLevel[] = [1, 2, 3, 4];
 
 const KP_LABELS: Record<number, string> = {
-  1: "KP 1 — Foundational / Numerical",
-  2: "KP 2 — Symbolic / Algebraic",
-  3: "KP 3 — Signed Coefficients / Scope",
-  4: "KP 4 — Multi-Step Synthesis",
+  1: "KP 1 · Foundational",
+  2: "KP 2 · Standard",
+  3: "KP 3 · Extended",
+  4: "KP 4 · Synthesis",
 };
 
 const KP_SECTION_TITLES: Record<number, string> = {
-  1: "KP 1: Foundational / Numerical",
-  2: "KP 2: Symbolic / Algebraic",
-  3: "KP 3: Signed Coefficients / Scope",
-  4: "KP 4: Multi-Step Synthesis",
+  1: "KP 1 · Foundational",
+  2: "KP 2 · Standard",
+  3: "KP 3 · Extended",
+  4: "KP 4 · Synthesis",
 };
 
 const KP_INPUT_META: { level: KpLevel; shortLabel: string }[] = [
   { level: 1, shortLabel: "Foundational" },
-  { level: 2, shortLabel: "Symbolic" },
-  { level: 3, shortLabel: "Signed / Scope" },
+  { level: 2, shortLabel: "Standard" },
+  { level: 3, shortLabel: "Extended" },
   { level: 4, shortLabel: "Synthesis" },
 ];
 

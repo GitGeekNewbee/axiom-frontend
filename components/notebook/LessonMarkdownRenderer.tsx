@@ -4,6 +4,7 @@ import React, { useMemo, useState } from "react";
 import { SaLatexMath } from "../LessonPlayer";
 import { GeometryDiagram } from "../geometry/GeometryDiagram";
 import { validateCartesianDiagramSpec } from "../../lib/cartesianSpec";
+import { validateSolidDiagramSpec } from "../../lib/solidSpec";
 import type { AnyDiagramSpec, DiagramSpec } from "../../lib/geometryTypes";
 
 interface LessonMarkdownRendererProps {
@@ -673,6 +674,16 @@ export function parseGeometryDiagramSpec(
   if (obj.kind === "cartesian") {
     return validateCartesianDiagramSpec(obj);
   }
+  if (obj.kind === "solid") {
+    const solidSpec = validateSolidDiagramSpec(obj);
+    if (!solidSpec) {
+      return {
+        ok: false,
+        error: "Unable to display 3D solid diagram (invalid specification).",
+      };
+    }
+    return { ok: true, spec: solidSpec };
+  }
   if (obj.version !== "1.0" && obj.version !== "1.1") {
     return {
       ok: false,
@@ -823,7 +834,11 @@ function matchFenceOpen(
 }
 
 function isDiagramFenceLang(lang: string | undefined): boolean {
-  return lang === "geometry-diagram" || lang === "cartesian-diagram";
+  return (
+    lang === "geometry-diagram" ||
+    lang === "cartesian-diagram" ||
+    lang === "solid-diagram"
+  );
 }
 
 function isFenceClose(trimmedLine: string, fenceLen: number): boolean {

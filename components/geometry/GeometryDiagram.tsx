@@ -1,6 +1,8 @@
 import React from "react";
 import { CartesianDiagram } from "@/components/geometry/CartesianDiagram";
+import { SolidDiagram } from "@/components/geometry/SolidDiagram";
 import { isCartesianDiagramSpec } from "@/lib/cartesianSpec";
+import { isSolidDiagramSpec } from "@/lib/solidSpec";
 import type {
   AnyDiagramSpec,
   CartesianDiagramSpec,
@@ -8,6 +10,7 @@ import type {
   DiagramDot,
   DiagramPoint,
   DiagramSpec,
+  SolidDiagramSpec,
 } from "@/lib/geometryTypes";
 
 export type {
@@ -17,6 +20,7 @@ export type {
   DiagramDot,
   DiagramPoint,
   DiagramSpec,
+  SolidDiagramSpec,
 };
 
 export interface GeometryDiagramProps {
@@ -201,6 +205,17 @@ export function GeometryDiagram({
   if (isCartesianDiagramSpec(spec)) {
     return (
       <CartesianDiagram
+        spec={spec}
+        className={className}
+        activeHighlightIds={activeHighlightIds}
+        theme={theme}
+      />
+    );
+  }
+
+  if (isSolidDiagramSpec(spec)) {
+    return (
+      <SolidDiagram
         spec={spec}
         className={className}
         activeHighlightIds={activeHighlightIds}
