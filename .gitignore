@@ -12,6 +12,7 @@
 
 # testing
 /coverage
+qa/mobile_audit_artifacts/
 
 # next.js
 /.next/

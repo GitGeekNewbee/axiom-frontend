@@ -1738,7 +1738,7 @@ export const LessonMarkdownRenderer: React.FC<LessonMarkdownRendererProps> = ({
                     setDisplayMode("CARDS");
                     setActiveCardIdx(idx);
                   }}
-                  className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                  className={`inline-flex min-h-[42px] sm:min-h-0 items-center justify-center rounded-full border px-3 py-2 sm:px-2.5 sm:py-1 text-[11px] font-semibold transition cursor-pointer ${
                     isSelected
                       ? card.tone === "watchout"
                         ? "border-amber-500 bg-amber-600 text-white shadow-2xs"

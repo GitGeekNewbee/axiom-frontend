@@ -757,7 +757,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
               onClick={() =>
                 setNotebookViewOverride({ forKey: viewKey, view: "LESSON_MD" })
               }
-              className={`rounded-lg px-3 py-1 text-xs font-semibold transition cursor-pointer ${
+              className={`inline-flex min-h-[42px] sm:min-h-0 items-center justify-center rounded-lg px-3 py-2 sm:py-1 text-xs font-semibold transition cursor-pointer ${
                 activeNotebookView === "LESSON_MD"
                   ? "bg-indigo-600 text-white shadow-2xs"
                   : dark
@@ -777,7 +777,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
                   view: "WORKED_EXAMPLE",
                 })
               }
-              className={`rounded-lg px-3 py-1 text-xs font-semibold transition cursor-pointer ${
+              className={`inline-flex min-h-[42px] sm:min-h-0 items-center justify-center rounded-lg px-3 py-2 sm:py-1 text-xs font-semibold transition cursor-pointer ${
                 activeNotebookView === "WORKED_EXAMPLE"
                   ? "bg-indigo-600 text-white shadow-2xs"
                   : dark
@@ -792,7 +792,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
             <button
               type="button"
               onClick={onExitLesson}
-              className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-500 cursor-pointer"
+              className="inline-flex min-h-[42px] sm:min-h-0 items-center justify-center rounded-lg bg-emerald-600 px-3.5 py-2 sm:px-3 sm:py-1 text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-500 cursor-pointer"
             >
               {exitLessonLabel ?? "Start Practice →"}
             </button>
@@ -914,7 +914,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
                   <button
                     type="button"
                     onClick={onExitLesson}
-                    className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-500 cursor-pointer"
+                    className="inline-flex min-h-[42px] sm:min-h-0 items-center justify-center rounded-lg bg-emerald-600 px-3.5 py-2 sm:py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-500 cursor-pointer"
                   >
                     {exitLessonLabel ?? "Start Practice →"}
                   </button>
@@ -1249,7 +1249,7 @@ export const TeachersNotebook: React.FC<TeachersNotebookProps> = ({
                     <button
                       type="button"
                       onClick={onExitLesson}
-                      className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-500 cursor-pointer"
+                      className="inline-flex min-h-[42px] sm:min-h-0 items-center justify-center rounded-lg bg-emerald-600 px-3.5 py-2 sm:px-3 sm:py-1 text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-500 cursor-pointer"
                     >
                       {exitLessonLabel ?? "Start Practice →"}
                     </button>
