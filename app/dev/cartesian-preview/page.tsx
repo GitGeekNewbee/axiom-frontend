@@ -22,8 +22,12 @@ import {
   type CartesianWorkbenchItem,
   type Wave6NodeId,
 } from "./wave6Fixtures";
+import {
+  buildWave9Fixtures,
+  type Wave9WorkbenchItem,
+} from "./wave9Fixtures";
 
-type PreviewMode = "live" | "fixtures" | "option_b";
+type PreviewMode = "live" | "fixtures" | "wave9" | "option_b";
 type ViewportMode = "desktop" | "mobile";
 type NodeFilter = "all" | Wave6NodeId;
 
@@ -44,6 +48,12 @@ interface LiveFetchState {
 
 function collectHighlightIds(spec: CartesianDiagramSpec): string[] {
   const ids = new Set<string>();
+  for (const poly of spec.polygons ?? []) {
+    if (poly.highlightId) ids.add(poly.highlightId);
+  }
+  for (const vec of spec.vectors ?? []) {
+    if (vec.highlightId) ids.add(vec.highlightId);
+  }
   for (const line of spec.lines ?? []) {
     if (line.highlightId) ids.add(line.highlightId);
   }
@@ -57,7 +67,7 @@ function collectHighlightIds(spec: CartesianDiagramSpec): string[] {
 }
 
 interface CartesianWorkbenchCardProps {
-  item: CartesianWorkbenchItem;
+  item: CartesianWorkbenchItem | Wave9WorkbenchItem;
   viewportMode: ViewportMode;
 }
 
@@ -364,6 +374,7 @@ function CartesianPreviewWorkbench() {
   });
 
   const fixtureItems = useMemo(() => buildWave6Fixtures(), []);
+  const wave9Items = useMemo(() => buildWave9Fixtures(), []);
   const optionBFixtures = useMemo(() => buildOptionBSketchFixtures(), []);
 
   useEffect(() => {
@@ -541,6 +552,19 @@ function CartesianPreviewWorkbench() {
               <button
                 type="button"
                 role="tab"
+                aria-selected={previewMode === "wave9"}
+                onClick={() => setPreviewMode("wave9")}
+                className={
+                  previewMode === "wave9"
+                    ? "cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition sm:text-sm"
+                    : "cursor-pointer rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 sm:text-sm"
+                }
+              >
+                Wave 9 Transformations (3)
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={previewMode === "option_b"}
                 onClick={() => setPreviewMode("option_b")}
                 className={
@@ -618,8 +642,44 @@ function CartesianPreviewWorkbench() {
           </section>
         ) : null}
 
+        {/* Wave 9 Transformations Workbench (3 Phase 0 Fixtures) */}
+        {previewMode === "wave9" ? (
+          <section
+            aria-label="Wave 9 Transformation Fixtures"
+            className="space-y-5"
+          >
+            <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 shadow-xs sm:text-sm">
+              Inspecting all 3 Wave 9 Phase 0 Transformation fixtures
+              (Translation with vector arrows, Reflection in{" "}
+              <code className="font-mono text-slate-800">y = x</code>, and
+              Enlargement from{" "}
+              <code className="font-mono text-slate-800">O(0 ; 0)</code> with
+              cross centre marker and dashed rays). Toggle{" "}
+              <span className="font-semibold text-slate-800">
+                Mobile (360 px)
+              </span>{" "}
+              above to audit legibility and spacing.
+            </div>
+            <div
+              className={
+                isMobileViewport
+                  ? "grid grid-cols-1 gap-6 lg:grid-cols-2 xl:grid-cols-3"
+                  : "grid grid-cols-1 gap-6 md:grid-cols-2"
+              }
+            >
+              {wave9Items.map((item) => (
+                <CartesianWorkbenchCard
+                  key={`wave9-${item.id}`}
+                  item={item}
+                  viewportMode={viewportMode}
+                />
+              ))}
+            </div>
+          </section>
+        ) : null}
+
         {/* Node Filter Pills & Live Refresh Bar */}
-        {previewMode !== "option_b" ? (
+        {previewMode === "live" || previewMode === "fixtures" ? (
         <>
         <section
           aria-label="Node Filters"

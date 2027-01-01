@@ -9,6 +9,7 @@ import {
   type CartesianColorRole,
   type CartesianDiagramSpec,
   type CartesianPoint2D,
+  type CartesianTextAnchor,
 } from "@/lib/cartesianSpec";
 
 export type { CartesianDiagramSpec };
@@ -46,6 +47,7 @@ interface LabelItem {
   halo: boolean;
   pill?: boolean;
   pillBorder?: string;
+  textAnchor?: CartesianTextAnchor;
   opacity?: number;
 }
 
@@ -157,11 +159,18 @@ function clipLeaderToLabelBox(
   labelCenter: Vec2,
   leaderTarget: Vec2,
   labelText: string,
-  fontSize: number
+  fontSize: number,
+  textAnchor: CartesianTextAnchor = "middle"
 ): Vec2 | null {
   const halfW = Math.max(10, estimateLabelWidth(labelText, fontSize) / 2 + 3);
   const halfH = fontSize * 0.65 + 2;
-  const dx = leaderTarget.x - labelCenter.x;
+  const boxCenterX =
+    textAnchor === "start"
+      ? labelCenter.x + halfW
+      : textAnchor === "end"
+        ? labelCenter.x - halfW
+        : labelCenter.x;
+  const dx = leaderTarget.x - boxCenterX;
   const dy = leaderTarget.y - labelCenter.y;
 
   if (Math.abs(dx) <= halfW && Math.abs(dy) <= halfH) {
@@ -175,7 +184,7 @@ function clipLeaderToLabelBox(
   const scale = Math.min(sx, sy);
 
   return {
-    x: labelCenter.x + dx * scale,
+    x: boxCenterX + dx * scale,
     y: labelCenter.y + dy * scale,
   };
 }
@@ -211,6 +220,8 @@ export function CartesianDiagram({
   const lines = spec.lines ?? [];
   const points = spec.points ?? [];
   const annotations = spec.annotations ?? [];
+  const polygons = spec.polygons ?? [];
+  const vectors = spec.vectors ?? [];
 
   const toSvg = (pt: CartesianPoint2D): Vec2 =>
     projectMathToSvg(pt.x, pt.y, domain, plotArea);
@@ -250,6 +261,159 @@ export function CartesianDiagram({
 
   const leaders: LeaderItem[] = [];
   const labels: LabelItem[] = [];
+
+  // Layer 2.5: Polygons (pre-image and image shapes with distinct fill/stroke/dash).
+  const polygonElements = polygons.map((poly, idx) => {
+    if (!poly.vertices || poly.vertices.length < 3) {
+      return null;
+    }
+    const svgVertices = poly.vertices.map((vertex) => toSvg(vertex));
+    const pointsAttr = svgVertices
+      .map((vertex) => `${fmt(vertex.x)},${fmt(vertex.y)}`)
+      .join(" ");
+
+    const isSpotlighted = isHighlightedId(poly.highlightId, poly.id);
+    const isMuted = isSpotlightMode && !isSpotlighted;
+    const rolePalette = resolveRoleColors(poly.colorRole);
+    const strokeColor = isSpotlighted ? SPOTLIGHT_STROKE : rolePalette.stroke;
+    const baseStrokeWidth =
+      typeof poly.strokeWidth === "number" &&
+      Number.isFinite(poly.strokeWidth) &&
+      poly.strokeWidth > 0
+        ? poly.strokeWidth
+        : 2.0;
+    const strokeWidth = isSpotlighted
+      ? Math.max(baseStrokeWidth + 0.7, 2.7)
+      : baseStrokeWidth;
+    const dashArray = poly.style === "dashed" ? "6 4" : undefined;
+    const fillOpacity =
+      typeof poly.fillOpacity === "number" && Number.isFinite(poly.fillOpacity)
+        ? Math.max(0, Math.min(0.5, poly.fillOpacity))
+        : 0.12;
+
+    const polyLabel = poly.label?.trim() ?? "";
+    if (polyLabel.length > 0) {
+      const centroid = svgVertices.reduce(
+        (acc, v) => ({
+          x: acc.x + v.x / svgVertices.length,
+          y: acc.y + v.y / svgVertices.length,
+        }),
+        { x: 0, y: 0 }
+      );
+      const labelPos: Vec2 = poly.labelPosition ?? centroid;
+      labels.push({
+        key: `poly-label-${poly.id}-${idx}`,
+        x: labelPos.x,
+        y: labelPos.y,
+        text: polyLabel,
+        fill: isSpotlighted ? SPOTLIGHT_STROKE : rolePalette.label,
+        fontSize: CARTESIAN_LABEL_FONT_SIZE,
+        fontWeight: 600,
+        halo: poly.labelHalo !== false,
+        opacity: isMuted ? MUTED_OPACITY : undefined,
+      });
+    }
+
+    return (
+      <g
+        key={`poly-${poly.id}-${idx}`}
+        data-polygon-id={poly.id}
+        opacity={isMuted ? MUTED_OPACITY : undefined}
+      >
+        <polygon
+          points={pointsAttr}
+          fill={strokeColor}
+          fillOpacity={fillOpacity}
+          stroke={strokeColor}
+          strokeWidth={strokeWidth}
+          strokeDasharray={dashArray}
+          strokeLinejoin="round"
+        />
+      </g>
+    );
+  });
+
+  // Layer 3.5: Vectors & enlargement rays (unidirectional segments with single end arrowhead).
+  const vectorElements = vectors.map((vecSpec, idx) => {
+    const pFrom = toSvg(vecSpec.fromPoint);
+    const pTo = toSvg(vecSpec.toPoint);
+    const dir = unitVector(pFrom, pTo);
+    if (!dir) {
+      return null;
+    }
+
+    const { u, length } = dir;
+    const isSpotlighted = isHighlightedId(vecSpec.highlightId, vecSpec.id);
+    const isMuted = isSpotlightMode && !isSpotlighted;
+    const rolePalette = resolveRoleColors(vecSpec.colorRole ?? "muted");
+    const strokeColor = isSpotlighted ? SPOTLIGHT_STROKE : rolePalette.stroke;
+    const isDashed = (vecSpec.style ?? "dashed") === "dashed";
+    const defaultWidth = isDashed ? 1.5 : 2.0;
+    const baseWidth =
+      typeof vecSpec.strokeWidth === "number" &&
+      Number.isFinite(vecSpec.strokeWidth) &&
+      vecSpec.strokeWidth > 0
+        ? vecSpec.strokeWidth
+        : defaultWidth;
+    const strokeWidth = isSpotlighted ? baseWidth + 0.6 : baseWidth;
+    const dashArray = isDashed ? "5 3.5" : undefined;
+    const showArrowEnd = vecSpec.arrowEnd !== false;
+
+    const arrowInset = showArrowEnd && length > 12 ? 5.5 : 0;
+    const endPt: Vec2 = {
+      x: pTo.x - u.x * arrowInset,
+      y: pTo.y - u.y * arrowInset,
+    };
+
+    const labelText = vecSpec.label?.trim() ?? "";
+    if (labelText.length > 0) {
+      const midX = (pFrom.x + pTo.x) / 2;
+      const midY = (pFrom.y + pTo.y) / 2;
+      let perpX = -u.y;
+      let perpY = u.x;
+      if (perpY > 1e-6 || (Math.abs(perpY) <= 1e-6 && perpX < 0)) {
+        perpX = -perpX;
+        perpY = -perpY;
+      }
+      const labelOffsetPx = 11;
+      labels.push({
+        key: `vec-label-${vecSpec.id}-${idx}`,
+        x: midX + perpX * labelOffsetPx,
+        y: midY + perpY * labelOffsetPx,
+        text: labelText,
+        fill: isSpotlighted ? SPOTLIGHT_STROKE : rolePalette.label,
+        fontSize: CARTESIAN_LABEL_FONT_SIZE,
+        fontWeight: 600,
+        halo: vecSpec.labelHalo !== false,
+        opacity: isMuted ? MUTED_OPACITY : undefined,
+      });
+    }
+
+    return (
+      <g
+        key={`vec-${vecSpec.id}-${idx}`}
+        data-vector-id={vecSpec.id}
+        opacity={isMuted ? MUTED_OPACITY : undefined}
+      >
+        <line
+          x1={fmt(pFrom.x)}
+          y1={fmt(pFrom.y)}
+          x2={fmt(endPt.x)}
+          y2={fmt(endPt.y)}
+          stroke={strokeColor}
+          strokeWidth={strokeWidth}
+          strokeDasharray={dashArray}
+          strokeLinecap="round"
+        />
+        {showArrowEnd ? (
+          <polygon
+            points={buildArrowheadPoints(pTo, u)}
+            fill={strokeColor}
+          />
+        ) : null}
+      </g>
+    );
+  });
 
   // Layer 3: Gradient triangles (draw dashed legs + right-angle square; queue rise/run labels).
   const gradientTriangleElements = annotations.map((ann, idx) => {
@@ -553,12 +717,15 @@ export function CartesianDiagram({
               }
             : { x: svgPt.x + 14, y: svgPt.y - 12 };
 
+      const textAnchor = pt.textAnchor ?? "middle";
+
       if (pt.leaderTo) {
         const clippedStart = clipLeaderToLabelBox(
           labelPos,
           pt.leaderTo,
           resolvedLabel,
-          CARTESIAN_LABEL_FONT_SIZE
+          CARTESIAN_LABEL_FONT_SIZE,
+          textAnchor
         );
         if (clippedStart) {
           leaders.push({
@@ -581,24 +748,88 @@ export function CartesianDiagram({
         fontSize: CARTESIAN_LABEL_FONT_SIZE,
         fontWeight: isSpotlighted ? 700 : 600,
         halo: pt.labelHalo !== false,
+        textAnchor,
         opacity: isMuted ? MUTED_OPACITY : undefined,
       });
     }
+
+    const markerStyle = pt.marker ?? "filled";
+    const crossArm = isSpotlighted ? 5.5 : 4.8;
 
     return (
       <g
         key={`pt-${pt.id}-${idx}`}
         data-point-id={pt.id}
+        data-point-marker={markerStyle}
         opacity={isMuted ? MUTED_OPACITY : undefined}
       >
-        <circle
-          cx={fmt(svgPt.x)}
-          cy={fmt(svgPt.y)}
-          r={fmt(radius)}
-          fill={pt.marker === "hollow" ? "#ffffff" : color}
-          stroke={pt.marker === "hollow" ? color : "#ffffff"}
-          strokeWidth={pt.marker === "hollow" ? 2 : 1.5}
-        />
+        {markerStyle === "cross" ? (
+          <>
+            <line
+              x1={fmt(svgPt.x - crossArm)}
+              y1={fmt(svgPt.y - crossArm)}
+              x2={fmt(svgPt.x + crossArm)}
+              y2={fmt(svgPt.y + crossArm)}
+              stroke="#ffffff"
+              strokeWidth={4}
+              strokeLinecap="round"
+            />
+            <line
+              x1={fmt(svgPt.x - crossArm)}
+              y1={fmt(svgPt.y + crossArm)}
+              x2={fmt(svgPt.x + crossArm)}
+              y2={fmt(svgPt.y - crossArm)}
+              stroke="#ffffff"
+              strokeWidth={4}
+              strokeLinecap="round"
+            />
+            <line
+              x1={fmt(svgPt.x - crossArm)}
+              y1={fmt(svgPt.y - crossArm)}
+              x2={fmt(svgPt.x + crossArm)}
+              y2={fmt(svgPt.y + crossArm)}
+              stroke={color}
+              strokeWidth={2.2}
+              strokeLinecap="round"
+            />
+            <line
+              x1={fmt(svgPt.x - crossArm)}
+              y1={fmt(svgPt.y + crossArm)}
+              x2={fmt(svgPt.x + crossArm)}
+              y2={fmt(svgPt.y - crossArm)}
+              stroke={color}
+              strokeWidth={2.2}
+              strokeLinecap="round"
+            />
+          </>
+        ) : markerStyle === "ring" ? (
+          <>
+            <circle
+              cx={fmt(svgPt.x)}
+              cy={fmt(svgPt.y)}
+              r={fmt(radius + 2.2)}
+              fill="#ffffff"
+              fillOpacity={0.85}
+              stroke={color}
+              strokeWidth={1.6}
+            />
+            <circle
+              cx={fmt(svgPt.x)}
+              cy={fmt(svgPt.y)}
+              r={fmt(radius * 0.55)}
+              fill={color}
+            />
+          </>
+        ) : (
+          <circle
+            cx={fmt(svgPt.x)}
+            cy={fmt(svgPt.y)}
+            r={fmt(radius)}
+            fill={markerStyle === "hollow" ? "#ffffff" : color}
+            stroke={markerStyle === "hollow" ? color : "#ffffff"}
+            strokeWidth={markerStyle === "hollow" ? 2 : 1.5}
+          />
+        )}
       </g>
     );
   });
@@ -858,8 +1089,18 @@ export function CartesianDiagram({
           ) : null}
         </g>
 
+        {/* Layer 2.5: Polygons (Pre-Image and Image Shapes) */}
+        {polygons.length > 0 ? (
+          <g data-layer="polygons">{polygonElements}</g>
+        ) : null}
+
         {/* Layer 3: Gradient Triangles */}
         <g data-layer="annotations">{gradientTriangleElements}</g>
+
+        {/* Layer 3.5: Vectors & Enlargement Rays */}
+        {vectors.length > 0 ? (
+          <g data-layer="vectors">{vectorElements}</g>
+        ) : null}
 
         {/* Layer 4: Linear Graphs */}
         <g data-layer="lines">{lineElements}</g>
@@ -1022,7 +1263,7 @@ export function CartesianDiagram({
                 x={fmt(lbl.x)}
                 y={fmt(lbl.y)}
                 opacity={lbl.opacity}
-                textAnchor="middle"
+                textAnchor={lbl.textAnchor ?? "middle"}
                 dominantBaseline="central"
                 fontFamily={LABEL_FONT_FAMILY}
                 fontSize={lbl.fontSize}

@@ -1,6 +1,7 @@
 export type CartesianColorRole = "primary" | "secondary" | "accent" | "muted";
 export type CartesianLineStyle = "solid" | "dashed";
-export type CartesianMarkerStyle = "filled" | "hollow";
+export type CartesianMarkerStyle = "filled" | "hollow" | "cross" | "ring";
+export type CartesianTextAnchor = "start" | "middle" | "end";
 
 export interface CartesianPoint2D {
   x: number;
@@ -68,13 +69,41 @@ export interface CartesianPointSpec {
   y: number;
   label?: string;
   showCoords: boolean;
-  marker: CartesianMarkerStyle;
+  marker?: CartesianMarkerStyle;
   colorRole: CartesianColorRole;
   labelOffset?: CartesianOffset;
   labelX?: number;
   labelY?: number;
   leaderTo?: CartesianPoint2D;
   labelHalo: boolean;
+  textAnchor?: CartesianTextAnchor;
+  pinLabel?: boolean;
+  highlightId?: string;
+}
+
+export interface CartesianPolygonSpec {
+  id: string;
+  vertices: CartesianPoint2D[];
+  style?: CartesianLineStyle;
+  colorRole?: CartesianColorRole;
+  fillOpacity?: number;
+  strokeWidth?: number;
+  label?: string;
+  labelPosition?: CartesianPoint2D;
+  labelHalo?: boolean;
+  highlightId?: string;
+}
+
+export interface CartesianVectorSpec {
+  id: string;
+  fromPoint: CartesianPoint2D;
+  toPoint: CartesianPoint2D;
+  style?: CartesianLineStyle;
+  colorRole?: CartesianColorRole;
+  arrowEnd?: boolean;
+  strokeWidth?: number;
+  label?: string;
+  labelHalo?: boolean;
   highlightId?: string;
 }
 
@@ -120,6 +149,8 @@ export interface CartesianDiagramSpec {
   lines: CartesianLineSpec[];
   points: CartesianPointSpec[];
   annotations: CartesianAnnotationSpec[];
+  polygons?: CartesianPolygonSpec[];
+  vectors?: CartesianVectorSpec[];
   altText: string;
   caption?: string;
 }
@@ -150,6 +181,32 @@ function isPoint2D(value: unknown): value is CartesianPoint2D {
     isFiniteNumber(value.x) &&
     isFiniteNumber(value.y)
   );
+}
+
+function isCartesianColorRole(value: unknown): value is CartesianColorRole {
+  return (
+    value === "primary" ||
+    value === "secondary" ||
+    value === "accent" ||
+    value === "muted"
+  );
+}
+
+function isCartesianLineStyle(value: unknown): value is CartesianLineStyle {
+  return value === "solid" || value === "dashed";
+}
+
+function isCartesianMarkerStyle(value: unknown): value is CartesianMarkerStyle {
+  return (
+    value === "filled" ||
+    value === "hollow" ||
+    value === "cross" ||
+    value === "ring"
+  );
+}
+
+function isCartesianTextAnchor(value: unknown): value is CartesianTextAnchor {
+  return value === "start" || value === "middle" || value === "end";
 }
 
 /**
@@ -211,6 +268,12 @@ export function isCartesianDiagramSpec(
     !Array.isArray(value.points) ||
     !Array.isArray(value.annotations)
   ) {
+    return false;
+  }
+  if (value.polygons !== undefined && !Array.isArray(value.polygons)) {
+    return false;
+  }
+  if (value.vectors !== undefined && !Array.isArray(value.vectors)) {
     return false;
   }
   return true;
@@ -393,6 +456,177 @@ export function validateCartesianDiagramSpec(
         error: "Unable to display Cartesian diagram (invalid point entry).",
       };
     }
+    if (pt.marker !== undefined && !isCartesianMarkerStyle(pt.marker)) {
+      return {
+        ok: false,
+        error: "Unable to display Cartesian diagram (invalid point marker).",
+      };
+    }
+    if (pt.textAnchor !== undefined && !isCartesianTextAnchor(pt.textAnchor)) {
+      return {
+        ok: false,
+        error:
+          "Unable to display Cartesian diagram (invalid point textAnchor).",
+      };
+    }
+  }
+
+  let validatedPolygons: CartesianPolygonSpec[] | undefined;
+  if (parsed.polygons !== undefined) {
+    if (!Array.isArray(parsed.polygons)) {
+      return {
+        ok: false,
+        error: "Unable to display Cartesian diagram (invalid polygons array).",
+      };
+    }
+    const normalizedPolygons: CartesianPolygonSpec[] = [];
+    for (const poly of parsed.polygons) {
+      if (
+        !isPlainObject(poly) ||
+        typeof poly.id !== "string" ||
+        !Array.isArray(poly.vertices) ||
+        poly.vertices.length < 3 ||
+        !poly.vertices.every((v) => isPoint2D(v))
+      ) {
+        return {
+          ok: false,
+          error: "Unable to display Cartesian diagram (invalid polygon entry).",
+        };
+      }
+      if (poly.style !== undefined && !isCartesianLineStyle(poly.style)) {
+        return {
+          ok: false,
+          error:
+            "Unable to display Cartesian diagram (invalid polygon style).",
+        };
+      }
+      if (
+        poly.colorRole !== undefined &&
+        !isCartesianColorRole(poly.colorRole)
+      ) {
+        return {
+          ok: false,
+          error:
+            "Unable to display Cartesian diagram (invalid polygon colorRole).",
+        };
+      }
+      if (
+        poly.fillOpacity !== undefined &&
+        (!isFiniteNumber(poly.fillOpacity) ||
+          poly.fillOpacity < 0 ||
+          poly.fillOpacity > 0.5)
+      ) {
+        return {
+          ok: false,
+          error:
+            "Unable to display Cartesian diagram (invalid polygon fillOpacity).",
+        };
+      }
+      if (
+        poly.strokeWidth !== undefined &&
+        (!isFiniteNumber(poly.strokeWidth) || poly.strokeWidth <= 0)
+      ) {
+        return {
+          ok: false,
+          error:
+            "Unable to display Cartesian diagram (invalid polygon strokeWidth).",
+        };
+      }
+      if (poly.labelPosition !== undefined && !isPoint2D(poly.labelPosition)) {
+        return {
+          ok: false,
+          error:
+            "Unable to display Cartesian diagram (invalid polygon labelPosition).",
+        };
+      }
+      normalizedPolygons.push({
+        id: poly.id,
+        vertices: poly.vertices as CartesianPoint2D[],
+        style: poly.style ?? "solid",
+        colorRole: poly.colorRole ?? "primary",
+        fillOpacity: poly.fillOpacity ?? 0.12,
+        ...(poly.strokeWidth !== undefined
+          ? { strokeWidth: poly.strokeWidth }
+          : {}),
+        ...(typeof poly.label === "string" ? { label: poly.label } : {}),
+        ...(poly.labelPosition !== undefined
+          ? { labelPosition: poly.labelPosition }
+          : {}),
+        labelHalo:
+          poly.labelHalo !== undefined ? Boolean(poly.labelHalo) : true,
+        ...(typeof poly.highlightId === "string"
+          ? { highlightId: poly.highlightId }
+          : {}),
+      });
+    }
+    validatedPolygons = normalizedPolygons;
+  }
+
+  let validatedVectors: CartesianVectorSpec[] | undefined;
+  if (parsed.vectors !== undefined) {
+    if (!Array.isArray(parsed.vectors)) {
+      return {
+        ok: false,
+        error: "Unable to display Cartesian diagram (invalid vectors array).",
+      };
+    }
+    const normalizedVectors: CartesianVectorSpec[] = [];
+    for (const vec of parsed.vectors) {
+      if (
+        !isPlainObject(vec) ||
+        typeof vec.id !== "string" ||
+        !isPoint2D(vec.fromPoint) ||
+        !isPoint2D(vec.toPoint)
+      ) {
+        return {
+          ok: false,
+          error: "Unable to display Cartesian diagram (invalid vector entry).",
+        };
+      }
+      if (vec.style !== undefined && !isCartesianLineStyle(vec.style)) {
+        return {
+          ok: false,
+          error: "Unable to display Cartesian diagram (invalid vector style).",
+        };
+      }
+      if (
+        vec.colorRole !== undefined &&
+        !isCartesianColorRole(vec.colorRole)
+      ) {
+        return {
+          ok: false,
+          error:
+            "Unable to display Cartesian diagram (invalid vector colorRole).",
+        };
+      }
+      if (
+        vec.strokeWidth !== undefined &&
+        (!isFiniteNumber(vec.strokeWidth) || vec.strokeWidth <= 0)
+      ) {
+        return {
+          ok: false,
+          error:
+            "Unable to display Cartesian diagram (invalid vector strokeWidth).",
+        };
+      }
+      normalizedVectors.push({
+        id: vec.id,
+        fromPoint: vec.fromPoint,
+        toPoint: vec.toPoint,
+        style: vec.style ?? "dashed",
+        colorRole: vec.colorRole ?? "muted",
+        arrowEnd: vec.arrowEnd !== undefined ? Boolean(vec.arrowEnd) : true,
+        ...(vec.strokeWidth !== undefined
+          ? { strokeWidth: vec.strokeWidth }
+          : {}),
+        ...(typeof vec.label === "string" ? { label: vec.label } : {}),
+        labelHalo: vec.labelHalo !== undefined ? Boolean(vec.labelHalo) : true,
+        ...(typeof vec.highlightId === "string"
+          ? { highlightId: vec.highlightId }
+          : {}),
+      });
+    }
+    validatedVectors = normalizedVectors;
   }
 
   const altText =
@@ -417,6 +651,10 @@ export function validateCartesianDiagramSpec(
       lines: lines as CartesianLineSpec[],
       points: points as CartesianPointSpec[],
       annotations: annotations as CartesianAnnotationSpec[],
+      ...(validatedPolygons !== undefined
+        ? { polygons: validatedPolygons }
+        : {}),
+      ...(validatedVectors !== undefined ? { vectors: validatedVectors } : {}),
       altText,
       ...(caption ? { caption } : {}),
     },
